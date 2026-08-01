@@ -45,6 +45,33 @@ def test_mutation_ranges_must_be_sorted_non_overlapping_and_in_bounds() -> None:
         apply_mutation(b"abcdefgh", MutationSpec(0, (), ((1, 9),), ()))
 
 
+@pytest.mark.parametrize(
+    "mutation_spec",
+    [
+        MutationSpec(0, ((1.5, 2),), (), ()),
+        MutationSpec(0, ((True, 2),), (), ()),
+        MutationSpec(0, ((1, 2, 3),), (), ()),
+        MutationSpec(0, ("not-a-range",), (), ()),
+    ],
+)
+def test_mutation_ranges_reject_malformed_members_and_shapes(
+    mutation_spec: MutationSpec,
+) -> None:
+    with pytest.raises(ValueError, match="range"):
+        apply_mutation(b"abcdefgh", mutation_spec)
+
+
+def test_combined_mutations_use_original_source_coordinates() -> None:
+    spec = MutationSpec(
+        seed=7,
+        deletions=((1, 3),),
+        replacements=((4, 6),),
+        zero_ranges=((7, 9),),
+    )
+
+    assert apply_mutation(b"abcdefghij", spec) == b"ad\xa5Mg\x00\x00j"
+
+
 def test_normalized_lcs_tolerates_reordered_or_missing_text_only_by_lcs() -> None:
     assert normalized_lcs("abcdef", "abxef") == 4 / 6
     assert normalized_lcs("", "anything") == 0.0

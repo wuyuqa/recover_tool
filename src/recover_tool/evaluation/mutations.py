@@ -43,9 +43,19 @@ def _validate_ranges(data: bytes, spec: MutationSpec) -> None:
     )
     all_ranges: list[tuple[int, int, str]] = []
     for name, ranges in named_ranges:
+        if not isinstance(ranges, tuple):
+            raise ValueError(f"{name} ranges must be a tuple of integer pairs")
         previous_start = -1
         previous_end = -1
-        for start, end in ranges:
+        for span in ranges:
+            if (
+                not isinstance(span, tuple)
+                or len(span) != 2
+                or type(span[0]) is not int
+                or type(span[1]) is not int
+            ):
+                raise ValueError(f"{name} range must be an integer pair")
+            start, end = span
             if start < 0 or end < start or end > len(data):
                 raise ValueError(f"{name} range is outside source bounds: {(start, end)}")
             if start < previous_start:

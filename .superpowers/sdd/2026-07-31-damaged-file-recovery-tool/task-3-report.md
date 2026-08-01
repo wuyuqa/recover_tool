@@ -42,3 +42,38 @@ Result: `22 passed in 0.68s`; `git diff --check` produced no output.
 ## Concerns
 
 None. The corpus parser intentionally rejects malformed damaged names, missing reference directories, duplicate immediate main files, and unexpected immediate reference extensions.
+
+## Fix Round 1
+
+### Coverage Added
+
+- Mutation ranges with non-integer members, boolean members, malformed tuple shapes, and non-tuple ranges now deliberately raise `ValueError` before mutation begins.
+- A combined deletion, replacement, and zero-range test verifies that all operations use original source coordinates.
+- The AST isolation guard is covered for direct absolute imports, `from recover_tool import evaluation`, top-level relative imports, and parent-relative imports from a runtime subpackage.
+
+### Commands and Outputs
+
+Red phase:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests/evaluation -v
+```
+
+Result: `10 failed, 10 passed`; failures demonstrated malformed ranges leaking `TypeError`/unpacking errors, bool acceptance, missing combined-coordinate coverage, and missed import routes.
+
+Focused verification:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests/evaluation -v
+```
+
+Result: `20 passed in 0.75s`.
+
+Full verification:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest -v
+git diff --check
+```
+
+Result: `31 passed in 0.82s`; `git diff --check` produced no output.
