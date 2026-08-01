@@ -617,3 +617,105 @@ def test_annex_k_tables_are_the_last_validated_fallback_when_dht_is_fully_missin
     with Image.open(clean_path) as clean_image, Image.open(repaired_path) as repaired_image:
         assert repaired_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
     assert any("Annex K" in assumption for assumption in hard.assumptions)
+
+
+def test_clean_annex_k_candidate_beats_partial_same_key_survivor(tmp_path):
+    clean = baseline_jpeg(size=(32, 24), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    source_tables = tuple(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+    )
+    failing_same_key = b"\x00\x01" + b"\x00" * 15 + b"\x00"
+    surviving_payload = b"".join(
+        bytes([(table.table_class << 4) | table.table_id])
+        + bytes(table.counts)
+        + bytes(table.symbols)
+        for table in source_tables
+        if (table.table_class, table.table_id) != (0, 0)
+    )
+    surviving_segment = (
+        b"\xff\xc4"
+        + (len(surviving_payload) + 2).to_bytes(2, "big")
+        + surviving_payload
+    )
+    damaged = clean
+    for segment in reversed(structure.huffman_segments):
+        damaged = damaged[: segment.offset] + damaged[segment.end_offset :]
+    damaged_structure = parse_jpeg(damaged)
+    damaged_scan = damaged_structure.scans[0]
+    damaged = (
+        damaged[: damaged_scan.offset]
+        + surviving_segment
+        + damaged[damaged_scan.offset : -2]
+        + b"\xff\xc4\x00\x14"
+        + failing_same_key
+        + damaged[-2:]
+    )
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    hard = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
+    repaired = apply_patch_plan(damaged, hard)
+    repaired_path = tmp_path / "annex-over-partial.jpg"
+    clean_path = tmp_path / "clean.jpg"
+    repaired_path.write_bytes(repaired)
+    clean_path.write_bytes(clean)
+
+    from PIL import Image
+
+    with Image.open(clean_path) as clean_image, Image.open(repaired_path) as repaired_image:
+        assert repaired_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+    assert any("Annex K" in assumption for assumption in hard.assumptions)
+
+
+def test_dht_candidate_provenance_order_is_deterministic():
+    clean = baseline_jpeg(size=(32, 24), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    source_tables = tuple(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+    )
+    dc_zero = next(
+        table
+        for table in source_tables
+        if (table.table_class, table.table_id) == (0, 0)
+    )
+    replacement_payload = b"".join(
+        bytes([(table.table_class << 4) | table.table_id])
+        + bytes(table.counts)
+        + bytes(table.symbols)
+        for table in source_tables
+        if (table.table_class, table.table_id) != (0, 0)
+    )
+    replacement = b"\xff\xc4" + (len(replacement_payload) + 2).to_bytes(2, "big") + replacement_payload
+    damaged = clean
+    for segment in reversed(structure.huffman_segments):
+        damaged = damaged[: segment.offset] + damaged[segment.end_offset :]
+    damaged_scan = parse_jpeg(damaged).scans[0]
+    damaged = damaged[: damaged_scan.offset] + replacement + damaged[damaged_scan.offset : -2]
+    same_key = bytes([0x00]) + bytes(dc_zero.counts) + bytes(dc_zero.symbols)
+    damaged += b"\xff\xc4" + (len(same_key) + 2).to_bytes(2, "big") + same_key + b"\xff\xd9"
+
+    first = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    second = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    first_hard = next(plan for plan in first if plan.name == "jpeg.coefficient_recovery")
+    second_hard = next(plan for plan in second if plan.name == "jpeg.coefficient_recovery")
+
+    assert first_hard == second_hard
+    assert any("same-key" in assumption for assumption in first_hard.assumptions)
+
+
+def test_dht_invention_emits_no_candidate_when_every_combination_fails():
+    clean = baseline_jpeg(size=(32, 24), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    damaged = clean
+    for segment in reversed(structure.huffman_segments):
+        damaged = damaged[: segment.offset] + damaged[segment.end_offset :]
+    scan = parse_jpeg(damaged).scans[0]
+    damaged = damaged[: scan.entropy_start + 1] + damaged[scan.entropy_end :]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.coefficient_recovery" for plan in plans)
