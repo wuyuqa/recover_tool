@@ -849,16 +849,20 @@ def _restart_boundary_alignment(markers: tuple[int, ...], interval_count: int) -
             return None
         # Retain only a small deterministic frontier; missing intervals are the cost.
         unique_candidates = set(candidates)
-        if len(unique_candidates) > 8:
-            return None
         candidates = sorted(
             unique_candidates,
             key=lambda item: (
-                sum((item[index] - item[index - 1] - 1) for index in range(1, len(item))),
+                item[0] + sum((item[index] - item[index - 1] - 1) for index in range(1, len(item))),
                 item,
             ),
         )[:8]
         alignments = candidates
+    if len(alignments) > 1:
+        def alignment_cost(item: tuple[int, ...]) -> int:
+            return item[0] + sum((item[index] - item[index - 1] - 1) for index in range(1, len(item)))
+
+        if alignment_cost(alignments[0]) == alignment_cost(alignments[1]):
+            return None
     return alignments[0]
 
 

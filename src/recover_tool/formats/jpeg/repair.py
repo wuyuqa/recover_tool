@@ -33,6 +33,28 @@ _MAX_MARKER_HITS = 256
 _MAX_DIAGNOSTIC_ISSUES = 64
 _MAX_EXIF_IFD_ENTRIES = 64
 
+# Annex K baseline definitions are a last-resort candidate only when no
+# surviving table of the required class exists. They are never selected ahead
+# of a source table and are still required to pass complete coefficient checks.
+_ANNEX_K_TABLE_DEFINITIONS = {
+    (0, 0): bytes.fromhex("0000010501010101010100000000000000000102030405060708090a0b"),
+    (1, 0): bytes.fromhex(
+        "100002010303020403050504040000017d"
+        "01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a"
+        "161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a"
+        "737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9ba"
+        "c2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+    ),
+    (0, 1): bytes.fromhex("0100030101010101010101010000000000000102030405060708090a0b"),
+    (1, 1): bytes.fromhex(
+        "1100020102040403040705040400010277"
+        "000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a"
+        "162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a"
+        "737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9ba"
+        "c2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+    ),
+}
+
 
 @dataclass(frozen=True, slots=True)
 class _App1Metadata:
@@ -1106,11 +1128,10 @@ def generate_hard_jpeg_plans(
         return ()
     candidate_limit = min(max_candidates, 3)
     plans = list(generate_jpeg_plans(data, structure, max_candidates=candidate_limit))
-    if len(plans) >= candidate_limit:
-        return tuple(plans)
 
     from recover_tool.formats.jpeg.coefficients import (
         HuffmanTable,
+        build_huffman_table,
         decode_scan_coefficients,
         encode_scan_coefficients,
         parse_huffman_tables,
@@ -1134,9 +1155,24 @@ def generate_hard_jpeg_plans(
     selected_frame_assumptions: list[str] = []
     scan_contexts: list[tuple[JpegScan, JpegFrame, dict[tuple[int, int], HuffmanTable]]] = []
     surviving_tables: list[tuple[int, HuffmanTable]] = []
-    for segment in structure.huffman_segments:
-        for table in parse_huffman_tables(segment.payload):
-            surviving_tables.append((segment.offset, table))
+    try:
+        for segment in structure.huffman_segments:
+            for table in parse_huffman_tables(segment.payload):
+                surviving_tables.append((segment.offset, table))
+    except ValueError:
+        return tuple(plans)
+    reference_counts: dict[tuple[int, int], int] = {}
+    for source_scan in scans:
+        required = _required_huffman_classes(source_scan, None)
+        if required is None:
+            continue
+        for component in source_scan.components:
+            if 0 in required:
+                key = (0, component.dc_table_id)
+                reference_counts[key] = reference_counts.get(key, 0) + 1
+            if 1 in required:
+                key = (1, component.ac_table_id)
+                reference_counts[key] = reference_counts.get(key, 0) + 1
     injected_tables: dict[tuple[int, int], HuffmanTable] = {}
     dht_insertions: dict[int, dict[tuple[int, int], HuffmanTable]] = {}
     dht_assumptions: list[str] = []
@@ -1162,6 +1198,7 @@ def generate_hard_jpeg_plans(
             required_classes = _required_huffman_classes(scan, active_frame)
             if required_classes is None:
                 return tuple(plans)
+            missing_targets: list[tuple[tuple[int, int], list[tuple[int, HuffmanTable]]]] = []
             for scan_component in scan.components:
                 table_ids = {0: scan_component.dc_table_id, 1: scan_component.ac_table_id}
                 for table_class in required_classes:
@@ -1175,31 +1212,87 @@ def generate_hard_jpeg_plans(
                             if candidate.table_class == table_class
                         ),
                         key=lambda item: (
-                            0 if item[0] < scan.offset else 1,
+                            0
+                            if item[0] < scan.offset
+                            else 1
+                            if reference_counts.get((table_class, item[1].table_id), 0)
+                            else 2,
+                            -reference_counts.get((table_class, item[1].table_id), 0),
                             item[0],
                             item[1].table_id,
                         ),
                     )
                     if not candidates:
+                        annex_definition = _ANNEX_K_TABLE_DEFINITIONS.get(target)
+                        if annex_definition is not None:
+                            candidates = [(-1, build_huffman_table(annex_definition))]
+                    if not candidates:
                         return tuple(plans)
-                    _, selected_table = candidates[0]
-                    tables[target] = selected_table
-                    injected_tables[target] = selected_table
-                    dht_insertions.setdefault(scan.offset, {})[target] = selected_table
-                    assumption = (
-                        f"copied surviving Huffman table class {table_class} to selector {target[1]} "
-                        "after coefficient-domain validation"
-                    )
-                    if assumption not in dht_assumptions:
-                        dht_assumptions.append(assumption)
-            coefficient_grid = decode_scan_coefficients(
-                data[scan.entropy_start : scan.entropy_end],
-                active_frame,
-                scan,
-                tables,
-                structure.restart_interval,
-                prior_grid=coefficient_grid,
-            )
+                    missing_targets.append((target, candidates[:3]))
+            configurations: list[dict[tuple[int, int], tuple[int, HuffmanTable]]] = []
+            if not missing_targets:
+                configurations.append({})
+            else:
+                default = {target: candidates[0] for target, candidates in missing_targets}
+                configurations.append(default)
+                for target, candidates in missing_targets:
+                    for candidate in candidates[1:3]:
+                        variant = dict(default)
+                        variant[target] = candidate
+                        configurations.append(variant)
+                        if len(configurations) >= 3:
+                            break
+                    if len(configurations) >= 3:
+                        break
+            best_grid = None
+            best_tables = None
+            best_config = None
+            best_score = None
+            for configuration in configurations:
+                trial_tables = dict(tables)
+                for target, (_, candidate) in configuration.items():
+                    trial_tables[target] = candidate
+                trial_grid = decode_scan_coefficients(
+                    data[scan.entropy_start : scan.entropy_end],
+                    active_frame,
+                    scan,
+                    trial_tables,
+                    structure.restart_interval,
+                    prior_grid=coefficient_grid,
+                )
+                outcome = trial_grid.scan_outcomes[-1]
+                score = (
+                    outcome.failure is None,
+                    outcome.clean_end,
+                    outcome.preserved_mcus,
+                    -outcome.synthetic_mcus,
+                )
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_grid = trial_grid
+                    best_tables = trial_tables
+                    best_config = configuration
+            if best_grid is None or best_tables is None or best_config is None:
+                return tuple(plans)
+            if missing_targets and not (
+                best_grid.scan_outcomes[-1].failure is None
+                and best_grid.scan_outcomes[-1].clean_end
+                and best_grid.scan_outcomes[-1].preserved_mcus == best_grid.scan_outcomes[-1].expected_mcus
+            ):
+                return tuple(plans)
+            for target, (source_offset, selected_table) in best_config.items():
+                tables[target] = selected_table
+                injected_tables[target] = selected_table
+                dht_insertions.setdefault(scan.offset, {})[target] = selected_table
+                assumption = (
+                    f"Annex K Huffman fallback mapped to selector {target[1]} after bounded structural validation"
+                    if source_offset < 0
+                    else f"copied surviving Huffman table class {target[0]} selector {source_offset} "
+                    f"to selector {target[1]} after bounded structural validation"
+                )
+                if assumption not in dht_assumptions:
+                    dht_assumptions.append(assumption)
+            coefficient_grid = best_grid
             scan_contexts.append((scan, active_frame, dict(tables)))
     except (KeyError, ValueError):
         return tuple(plans)
@@ -1207,6 +1300,7 @@ def generate_hard_jpeg_plans(
         return tuple(plans)
 
     operations: list[PatchOp] = list(selected_frame_operations.values())
+    hard_specific_operations = bool(operations or dht_insertions)
     for insertion_offset, definitions in dht_insertions.items():
         payload = b"".join(
             bytes([(table_class << 4) | table_id]) + bytes(table.counts) + bytes(table.symbols)
@@ -1243,6 +1337,7 @@ def generate_hard_jpeg_plans(
             return tuple(plans)
         original = data[scan.entropy_start : scan.entropy_end]
         if encoded != original:
+            hard_specific_operations = True
             operations.append(
                 PatchOp(
                     PatchOpKind.REPLACE,
@@ -1262,13 +1357,14 @@ def generate_hard_jpeg_plans(
         assumptions.append(f"synthetic neutral MCU contributions: {synthetic}")
     if any(outcome.failure is not None for outcome in outcomes) and not structure.restart_interval:
         assumptions.append("unsynchronized suffix replaced only after the last fully decoded MCU")
-    if operations:
-        plans.append(
-            _plan(
-                tuple(operations),
-                tuple(assumptions),
-                "jpeg.coefficient_recovery",
-                len(data),
-            )
+    if operations and hard_specific_operations:
+        hard_plan = _plan(
+            tuple(operations),
+            tuple(assumptions),
+            "jpeg.coefficient_recovery",
+            len(data),
         )
+        if len(plans) >= candidate_limit:
+            plans = plans[: max(0, candidate_limit - 1)]
+        plans.append(hard_plan)
     return tuple(plans[:candidate_limit])

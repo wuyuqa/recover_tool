@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from io import BytesIO
 
+import recover_tool.formats.jpeg.repair as jpeg_repair
+from recover_tool.core.model import PatchPlan
 from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.jpeg.coefficients import (
     CoefficientGrid,
@@ -340,6 +342,50 @@ def test_restart_intervals_round_trip_and_recover_after_a_damaged_interval(tmp_p
     assert damaged_grid.scan_outcomes[-1].preserved_mcus >= 2
 
 
+def test_progressive_restart_sequences_wrap_without_losing_clean_intervals(tmp_path):
+    clean = _pattern_jpeg(
+        progressive=True,
+        size=(64, 64),
+        restart_marker_blocks=2,
+    )
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    grid = None
+    tables_by_scan = []
+    for scan in structure.scans:
+        tables = {
+            (table.table_class, table.table_id): table
+            for segment in structure.huffman_segments
+            if segment.offset < scan.offset
+            for table in parse_huffman_tables(segment.payload)
+        }
+        tables_by_scan.append(tables)
+        grid = decode_scan_coefficients(
+            clean[scan.entropy_start : scan.entropy_end],
+            frame,
+            scan,
+            tables,
+            structure.restart_interval,
+            prior_grid=grid,
+        )
+
+    assert grid is not None
+    round_tripped = clean
+    for scan, tables in reversed(tuple(zip(structure.scans, tables_by_scan))):
+        encoded = encode_scan_coefficients(grid, frame, scan, tables, structure.restart_interval)
+        round_tripped = round_tripped[: scan.entropy_start] + encoded + round_tripped[scan.entropy_end :]
+    clean_path = tmp_path / "restart-progressive-clean.jpg"
+    round_trip_path = tmp_path / "restart-progressive-round-trip.jpg"
+    clean_path.write_bytes(clean)
+    round_trip_path.write_bytes(round_tripped)
+
+    from PIL import Image
+
+    with Image.open(clean_path) as clean_image, Image.open(round_trip_path) as round_trip_image:
+        assert all(outcome.failure is None for outcome in grid.scan_outcomes)
+        assert round_trip_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+
+
 def test_restart_marker_fill_bytes_are_not_consumed_as_entropy():
     clean = _pattern_jpeg(
         progressive=False,
@@ -500,3 +546,74 @@ def test_in_memory_validation_uses_the_same_strict_decode_contract():
     assert valid.metrics["decoded_pixels"] > 0
     assert invalid.loadable is False
     assert invalid.metrics["warning_count"] == len(invalid.warnings)
+
+
+def test_structural_plan_cap_cannot_suppress_a_coefficient_recovery_candidate(monkeypatch):
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    scan = parse_jpeg(clean).scans[0]
+    damaged = clean[: scan.entropy_start + 8] + clean[scan.entropy_end :]
+    structural = tuple(
+        PatchPlan(f"structural-{index}", (), (), 0.0, 1.0)
+        for index in range(3)
+    )
+    monkeypatch.setattr(jpeg_repair, "generate_jpeg_plans", lambda *args, **kwargs: structural)
+
+    plans = jpeg_repair.generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=3)
+
+    assert len(plans) == 3
+    assert any(plan.name == "jpeg.coefficient_recovery" for plan in plans)
+
+
+def test_dht_recovery_searches_beyond_a_structurally_valid_but_failing_candidate(tmp_path):
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    structure = parse_jpeg(clean)
+    dht_segment = structure.huffman_segments[0]
+    source_tables = parse_huffman_tables(dht_segment.payload)
+    dc_zero = next(table for table in source_tables if table.table_class == 0 and table.table_id == 0)
+    failing_candidate = b"\x02\x01" + b"\x00" * 15 + b"\x00"
+    equivalent_candidate = bytes([0x03]) + bytes(dc_zero.counts) + bytes(dc_zero.symbols)
+    remaining = b"".join(
+        bytes([(table.table_class << 4) | table.table_id])
+        + bytes(table.counts)
+        + bytes(table.symbols)
+        for table in source_tables
+        if not (table.table_class == 0 and table.table_id == 0)
+    )
+    replacement_payload = failing_candidate + equivalent_candidate + remaining
+    replacement = b"\xff\xc4" + (len(replacement_payload) + 2).to_bytes(2, "big") + replacement_payload
+    damaged = clean[: dht_segment.offset] + replacement + clean[dht_segment.end_offset :]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    hard = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
+    repaired = apply_patch_plan(damaged, hard)
+    repaired_path = tmp_path / "dht-search.jpg"
+    clean_path = tmp_path / "clean.jpg"
+    repaired_path.write_bytes(repaired)
+    clean_path.write_bytes(clean)
+
+    from PIL import Image
+
+    with Image.open(clean_path) as clean_image, Image.open(repaired_path) as repaired_image:
+        assert repaired_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+
+
+def test_annex_k_tables_are_the_last_validated_fallback_when_dht_is_fully_missing(tmp_path):
+    clean = baseline_jpeg(size=(32, 24), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    damaged = clean
+    for segment in reversed(structure.huffman_segments):
+        damaged = damaged[: segment.offset] + damaged[segment.end_offset :]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    hard = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
+    repaired = apply_patch_plan(damaged, hard)
+    repaired_path = tmp_path / "annex-k.jpg"
+    clean_path = tmp_path / "clean.jpg"
+    repaired_path.write_bytes(repaired)
+    clean_path.write_bytes(clean)
+
+    from PIL import Image
+
+    with Image.open(clean_path) as clean_image, Image.open(repaired_path) as repaired_image:
+        assert repaired_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+    assert any("Annex K" in assumption for assumption in hard.assumptions)
