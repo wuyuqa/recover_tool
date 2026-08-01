@@ -57,6 +57,9 @@ class _DiscoveryBudget:
         self.search_bytes += length
         return True
 
+    def remaining_search_bytes(self) -> int:
+        return max(0, _MAX_SEARCH_BYTES - self.search_bytes)
+
     def claim_marker_hit(self) -> bool:
         if self.marker_hits >= _MAX_MARKER_HITS:
             return False
@@ -246,11 +249,29 @@ def _segment_fields(source: bytes, marker_offset: int) -> tuple[int, int, int] |
     return marker, length_offset, payload_start
 
 
-def _future_marker_is_plausible(source: bytes, marker_offset: int) -> bool:
-    fields = _segment_fields(source, marker_offset)
-    if fields is None:
-        return False
-    marker, length_offset, payload_start = fields
+def _future_marker_is_plausible(
+    source: bytes,
+    marker_offset: int,
+    code_offset: int | None = None,
+) -> bool:
+    if code_offset is None:
+        fields = _segment_fields(source, marker_offset)
+        if fields is None:
+            return False
+        marker, length_offset, payload_start = fields
+    else:
+        if (
+            marker_offset < 0
+            or marker_offset >= len(source)
+            or source[marker_offset] != 0xFF
+            or code_offset <= marker_offset
+            or code_offset >= len(source)
+            or source[code_offset] not in _LEGAL_MARKERS
+        ):
+            return False
+        marker = source[code_offset]
+        length_offset = code_offset + 1
+        payload_start = length_offset + 2
     if marker in _STANDALONE_MARKERS:
         return True
     if payload_start > len(source):
@@ -275,11 +296,20 @@ def _candidate_marker_offsets(
         code_offset = offset
         # The first fill byte identifies the marker boundary even when the
         # declared segment end falls within the FF fill run.
-        while code_offset < len(source) and source[code_offset] == 0xFF:
+        extension_limit = min(
+            len(source),
+            bounded_end + budget.remaining_search_bytes(),
+        )
+        while code_offset < extension_limit and source[code_offset] == 0xFF:
             code_offset += 1
-        if code_offset >= len(source) or not budget.claim_marker_hit():
+        if code_offset >= extension_limit:
+            budget.consume_span(max(0, extension_limit - bounded_end))
             return
-        if _future_marker_is_plausible(source, offset):
+        if not budget.consume_span(max(0, code_offset + 1 - bounded_end)):
+            return
+        if not budget.claim_marker_hit():
+            return
+        if _future_marker_is_plausible(source, offset, code_offset):
             yield offset
         offset = source.find(b"\xff", code_offset + 1, bounded_end)
 
@@ -443,8 +473,8 @@ def _scans_with_latest_frame(structure: JpegStructure) -> Iterator[tuple[JpegSca
     latest_frame: JpegFrame | None = None
     for scan in sorted(structure.scans, key=lambda item: item.offset):
         while frame_index < len(frames) and frames[frame_index].offset < scan.offset:
-            if frames[frame_index].valid:
-                latest_frame = frames[frame_index]
+            frame = frames[frame_index]
+            latest_frame = frame if frame.valid else None
             frame_index += 1
         yield scan, latest_frame
 

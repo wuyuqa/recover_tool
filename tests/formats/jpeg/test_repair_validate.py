@@ -308,6 +308,30 @@ def test_unscanned_frame_does_not_report_table_availability():
     assert not any(issue.category == "jpeg.missing_quantization_table_reference" for issue in issues)
 
 
+def test_invalid_intervening_frame_clears_stale_exact_scan_context():
+    valid_marker, valid_payload = _sof_payload(component_id=1, quantization_table_id=2)
+    invalid_marker, invalid_payload = _sof_payload(component_id=2)
+    invalid_payload = invalid_payload[:1] + b"\x00\x00" + invalid_payload[3:]
+    source = (
+        b"\xff\xd8"
+        + _segment(valid_marker, valid_payload)
+        + _segment(invalid_marker, invalid_payload)
+        + _segment(0xDA, _sos_payload(component_id=3))
+        + b"\x11\xff\xd9"
+    )
+
+    issues = diagnose_jpeg(source, parse_jpeg(source))
+
+    assert not any(
+        issue.category
+        in {
+            "jpeg.missing_quantization_table_reference",
+            "jpeg.invalid_sos_component_selector",
+        }
+        for issue in issues
+    )
+
+
 @pytest.mark.parametrize(
     "marker,payload",
     [
@@ -402,16 +426,44 @@ def test_filled_resynchronization_marker_uses_first_ff_for_length_repair():
     )
 
 
+def test_over_budget_fill_run_stops_before_marker_plausibility(monkeypatch):
+    invalid_table = _dht_payload(0, 0, b"\x01" + b"\x00" * 15, b"\x10")
+    source = (
+        b"\xff\xd8"
+        + b"\xff\xc4"
+        + (len(invalid_table) + 3).to_bytes(2, "big")
+        + invalid_table
+        + b"\xff" * (jpeg_repair._MAX_SEARCH_BYTES + 1)
+        + b"\xc4\x00\x14"
+        + _minimal_dht(0)
+        + b"\xff\xd9"
+    )
+    calls = 0
+    original = jpeg_repair._future_marker_is_plausible
+
+    def counted(source_bytes: bytes, marker_offset: int, *args: int) -> bool:
+        nonlocal calls
+        calls += 1
+        return original(source_bytes, marker_offset, *args)
+
+    monkeypatch.setattr(jpeg_repair, "_future_marker_is_plausible", counted)
+
+    plans = generate_jpeg_plans(source, parse_jpeg(source))
+
+    assert not any(plan.name == "jpeg.inferred_segment_length_repair" for plan in plans)
+    assert calls == 0
+
+
 def test_marker_dense_discovery_has_deterministic_hit_and_issue_budgets(monkeypatch):
     payload = _dqt_payload(0, b"\x00" + b"\x01" * 63) + b"\xff\xd9" * 1024
     source = b"\xff\xd8" + _segment(0xDB, payload) + b"\xff\xd9"
     calls = 0
     original = jpeg_repair._future_marker_is_plausible
 
-    def counted(source_bytes: bytes, marker_offset: int) -> bool:
+    def counted(source_bytes: bytes, marker_offset: int, *args: int) -> bool:
         nonlocal calls
         calls += 1
-        return original(source_bytes, marker_offset)
+        return original(source_bytes, marker_offset, *args)
 
     monkeypatch.setattr(jpeg_repair, "_future_marker_is_plausible", counted)
 
