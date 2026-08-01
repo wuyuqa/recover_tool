@@ -454,6 +454,32 @@ def test_over_budget_fill_run_stops_before_marker_plausibility(monkeypatch):
     assert calls == 0
 
 
+def test_invalid_length_resynchronization_fill_run_uses_candidate_budget(monkeypatch):
+    source = (
+        b"\xff\xd8\xff\xdb\x00\x01\x01"
+        + b"\xff" * (jpeg_repair._MAX_SEARCH_BYTES + 1)
+        + b"\xc4\x00\x14"
+        + _minimal_dht(0)
+        + b"\xff\xd9"
+    )
+    structure = parse_jpeg(source)
+    assert any(issue.category == "invalid_segment_length" for issue in structure.issues)
+    calls = 0
+    original = jpeg_repair._future_marker_is_plausible
+
+    def counted(source_bytes: bytes, marker_offset: int, *args: int) -> bool:
+        nonlocal calls
+        calls += 1
+        return original(source_bytes, marker_offset, *args)
+
+    monkeypatch.setattr(jpeg_repair, "_future_marker_is_plausible", counted)
+
+    plans = generate_jpeg_plans(source, structure)
+
+    assert not any(plan.name == "jpeg.inferred_segment_length_repair" for plan in plans)
+    assert calls == 0
+
+
 def test_marker_dense_discovery_has_deterministic_hit_and_issue_budgets(monkeypatch):
     payload = _dqt_payload(0, b"\x00" + b"\x01" * 63) + b"\xff\xd9" * 1024
     source = b"\xff\xd8" + _segment(0xDB, payload) + b"\xff\xd9"

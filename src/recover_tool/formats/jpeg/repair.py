@@ -369,11 +369,21 @@ def _length_mismatch_candidates(
         next_offset = parser_issue.end_offset
         candidate = (parser_issue.offset, next_offset)
         span_length = next_offset - payload_start
+        if marker not in _GRAMMAR_MARKERS or candidate in seen:
+            continue
+        if not budget.consume_span(span_length):
+            continue
+        resolved_offset = next(
+            _candidate_marker_offsets(
+                source,
+                next_offset,
+                min(len(source), next_offset + 1),
+                budget,
+            ),
+            None,
+        )
         if (
-            marker in _GRAMMAR_MARKERS
-            and candidate not in seen
-            and budget.consume_span(span_length)
-            and _future_marker_is_plausible(source, next_offset)
+            resolved_offset == next_offset
             and _valid_payload(marker, source[payload_start:next_offset])
         ):
             seen.add(candidate)

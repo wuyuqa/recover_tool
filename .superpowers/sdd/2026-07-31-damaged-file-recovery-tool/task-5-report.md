@@ -131,3 +131,68 @@ Result: `82 passed in 1.58s`.
 `git diff --check`
 
 Result: exit code `0`; Git emitted only its configured LF-to-CRLF working-copy notices, with no whitespace errors.
+
+## Fix Round 2
+
+### Findings and Changes
+
+- Source-ordered frame association previously skipped invalid SOFs and retained an older valid frame. The scan walk now updates context for every preceding SOF and explicitly clears it when the latest frame is invalid. A regression verifies that a later scan receives no exact component or quantization-table finding from stale frame metadata.
+- Marker discovery previously bounded the ordinary search span but could traverse an arbitrarily long `FF` fill run beyond that span. Fill traversal now consumes the same remaining byte budget before marker plausibility is evaluated. Normal bounded fill runs still retain their first `FF` as the repair boundary; an over-budget run stops without materializing a candidate.
+
+### Verification Evidence
+
+The two new regressions cover stale-frame clearing and an `FF` fill run longer than `_MAX_SEARCH_BYTES`. The implementing agent completed the code but was interrupted by model capacity before writing its final report. The controller then verified the exact working tree with Python 3.11:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests/formats/jpeg/test_repair_validate.py -q
+```
+
+Result: `29 passed in 0.95s`.
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests/formats/jpeg -q
+```
+
+Result: `53 passed in 1.42s`.
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest -q
+```
+
+Result: `84 passed in 1.61s`.
+
+`git diff --check` returned exit code `0`; only the configured LF-to-CRLF working-copy notices were printed.
+
+## Fix Round 3
+
+### RED Evidence
+
+The parser-issue resynchronization regression was added first and run with:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests/formats/jpeg/test_repair_validate.py::test_invalid_length_resynchronization_fill_run_uses_candidate_budget -q -vv
+```
+
+Result: `1 failed in 1.27s`. The assertion expected zero plausibility calls but observed one. This proved that a declared length below two followed by an over-budget `FF` run reached `_future_marker_is_plausible` through its unbudgeted `_segment_fields` fallback.
+
+### Design Change
+
+Parser-issue resynchronization now resolves the parser-provided first-`FF` offset through `_candidate_marker_offsets` with the same `_DiscoveryBudget` already charged for the preceding payload span. The resolver charges the initial marker byte and any fill continuation, stops when the shared byte budget is exhausted, and passes the already-resolved marker-code offset into plausibility validation. Diagnosis and plan generation therefore have no direct unbudgeted fill-run fallback. The normal bounded `FF FF <marker>` path still uses the first `FF` for its inferred length.
+
+### GREEN Evidence
+
+The new regression plus both bounded and normal fill-run regressions:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests/formats/jpeg/test_repair_validate.py::test_invalid_length_resynchronization_fill_run_uses_candidate_budget tests/formats/jpeg/test_repair_validate.py::test_filled_resynchronization_marker_uses_first_ff_for_length_repair tests/formats/jpeg/test_repair_validate.py::test_over_budget_fill_run_stops_before_marker_plausibility -q -vv
+```
+
+Result: `3 passed in 1.11s`.
+
+Focused Task 5: `30 passed in 1.29s`.
+
+All JPEG tests: `54 passed in 1.78s`.
+
+Full suite: `85 passed in 2.02s`.
+
+`git diff --check` returned exit code `0`; only configured LF-to-CRLF notices were printed.
