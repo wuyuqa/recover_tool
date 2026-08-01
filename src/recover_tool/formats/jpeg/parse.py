@@ -27,8 +27,9 @@ _SOF_MARKERS = {
     0xCE,
     0xCF,
 }
-_LENGTH_MARKERS = {*range(0xE0, 0xF0), 0xDB, 0xC4, 0xCC, 0xDC, 0xDD, 0xDA, 0xFE, *_SOF_MARKERS}
+_LENGTH_MARKERS = {*range(0xE0, 0xF0), 0xDB, 0xC4, 0xCC, 0xDC, 0xDD, 0xDE, 0xDF, 0xDA, 0xFE, *_SOF_MARKERS}
 _LEGAL_MARKERS = _STANDALONE_MARKERS | _LENGTH_MARKERS
+_MAX_ISSUES = 32
 
 
 def _marker_at(data: bytes, offset: int) -> tuple[int, int] | None:
@@ -51,9 +52,12 @@ def _next_marker(data: bytes, start: int) -> int | None:
         offset = data.find(b"\xff", offset)
         if offset < 0:
             return None
-        if _marker_at(data, offset) is not None:
+        code_offset = offset + 1
+        while code_offset < len(data) and data[code_offset] == 0xFF:
+            code_offset += 1
+        if code_offset < len(data) and data[code_offset] in _LEGAL_MARKERS:
             return offset
-        offset += 1
+        offset = code_offset + 1
     return None
 
 
@@ -67,6 +71,42 @@ def _issue(offset: int, end_offset: int, category: str) -> DamageIssue:
         severity=2,
         evidence=(Evidence("jpeg.invalid_segment_length", -0.15, offset, "segment length is out of bounds"),),
         strategies=("resynchronize_at_next_marker",),
+    )
+
+
+def _unterminated_entropy_issue(offset: int, end_offset: int) -> DamageIssue:
+    return DamageIssue(
+        file_type=FileType.JPEG,
+        offset=offset,
+        end_offset=end_offset,
+        precision=DamagePrecision.BOUNDED,
+        category="unterminated_entropy",
+        severity=2,
+        evidence=(Evidence("jpeg.unterminated_entropy", 0.0, offset, "entropy-coded data reaches EOF"),),
+        strategies=("append_eoi",),
+    )
+
+
+def _append_issue(issues: list[DamageIssue], issue: DamageIssue) -> None:
+    # A fixed cap prevents hostile marker streams from exhausting diagnostic memory.
+    if len(issues) < _MAX_ISSUES:
+        issues.append(issue)
+
+
+def _close_scan(scan: JpegScan, entropy_end: int) -> JpegScan:
+    return JpegScan(
+        scan.offset,
+        scan.end_offset,
+        scan.entropy_start,
+        entropy_end,
+        scan.components,
+        scan.spectral_start,
+        scan.spectral_end,
+        scan.successive_high,
+        scan.successive_low,
+        scan.frame_marker,
+        scan.frame_component_ids,
+        scan.valid,
     )
 
 
@@ -90,17 +130,20 @@ def _parse_frame(segment: JpegSegment) -> JpegFrame:
         if index + 2 < len(payload)
     )
     valid = (
-        precision in (8, 12)
+        (
+            (segment.marker == 0xC0 and precision == 8)
+            or (segment.marker in {0xC1, 0xC2} and precision in (8, 12))
+            or (segment.marker not in {0xC0, 0xC1, 0xC2} and 2 <= precision <= 16)
+        )
         and width > 0
         and height > 0
         and 1 <= count <= 4
         and len(payload) == expected_length
         and len(components) == count
         and len({component.component_id for component in components}) == count
-        and all(component.component_id != 0 for component in components)
         and all(
-            component.horizontal_sampling > 0
-            and component.vertical_sampling > 0
+            1 <= component.horizontal_sampling <= 4
+            and 1 <= component.vertical_sampling <= 4
             and component.quantization_table_id <= 3
             for component in components
         )
@@ -108,7 +151,9 @@ def _parse_frame(segment: JpegSegment) -> JpegFrame:
     return JpegFrame(segment.marker, segment.offset, precision, width, height, components, valid)
 
 
-def _parse_scan(segment: JpegSegment, frame_components: tuple[int, ...]) -> JpegScan:
+def _parse_scan(segment: JpegSegment, frame: JpegFrame | None) -> JpegScan:
+    frame_marker = frame.marker if frame is not None else None
+    frame_components = frame.component_ids if frame is not None else ()
     payload = segment.payload
     if not payload:
         return JpegScan(
@@ -121,6 +166,7 @@ def _parse_scan(segment: JpegSegment, frame_components: tuple[int, ...]) -> Jpeg
             0,
             0,
             0,
+            frame_marker,
             frame_components,
             False,
         )
@@ -131,14 +177,31 @@ def _parse_scan(segment: JpegSegment, frame_components: tuple[int, ...]) -> Jpeg
         for index in range(1, 1 + 2 * count, 2)
         if index + 1 < len(payload)
     )
-    valid = (
+    syntax_valid = (
         1 <= count <= 4
         and len(payload) == expected_length
         and len(components) == count
         and len({component.component_id for component in components}) == count
-        and all(component.component_id != 0 for component in components)
         and all(component.dc_table_id <= 3 and component.ac_table_id <= 3 for component in components)
         and payload[-3] <= payload[-2] <= 63
+    )
+    spectral_start = payload[-3] if len(payload) >= 3 else 0
+    spectral_end = payload[-2] if len(payload) >= 2 else 0
+    successive_high = payload[-1] >> 4 if payload else 0
+    successive_low = payload[-1] & 0x0F if payload else 0
+    sequential = spectral_start == 0 and spectral_end == 63 and successive_high == successive_low == 0
+    progressive = (
+        successive_high <= 13
+        and successive_low <= 13
+        and (successive_high == 0 or successive_high == successive_low + 1)
+        and (
+            (spectral_start == 0 and spectral_end == 0)
+            or (1 <= spectral_start <= spectral_end <= 63 and count == 1)
+        )
+    )
+    process_valid = (
+        (frame_marker in {0xC0, 0xC1} and sequential)
+        or (frame_marker == 0xC2 and progressive)
     )
     return JpegScan(
         segment.offset,
@@ -146,12 +209,13 @@ def _parse_scan(segment: JpegSegment, frame_components: tuple[int, ...]) -> Jpeg
         segment.end_offset,
         segment.end_offset,
         components,
-        payload[-3] if len(payload) >= 3 else 0,
-        payload[-2] if len(payload) >= 2 else 0,
-        payload[-1] >> 4 if payload else 0,
-        payload[-1] & 0x0F if payload else 0,
+        spectral_start,
+        spectral_end,
+        successive_high,
+        successive_low,
+        frame_marker,
         frame_components,
-        valid,
+        syntax_valid and process_valid,
     )
 
 
@@ -162,7 +226,7 @@ def parse_jpeg(data: bytes) -> JpegStructure:
     scans: list[JpegScan] = []
     entropy_events = []
     issues: list[DamageIssue] = []
-    active_frame_components: tuple[int, ...] = ()
+    active_frame: JpegFrame | None = None
     quantization_segments: list[JpegSegment] = []
     huffman_segments: list[JpegSegment] = []
     restart_interval: int | None = None
@@ -178,36 +242,14 @@ def parse_jpeg(data: bytes) -> JpegStructure:
                     terminal_event = event
                     break
             if terminal_event is None:
+                scans[-1] = _close_scan(scans[-1], len(data))
+                _append_issue(issues, _unterminated_entropy_issue(scans[-1].entropy_start, len(data)))
                 break
             if terminal_event.kind == "end":
                 segments.append(JpegSegment(0xD9, terminal_event.offset, terminal_event.offset + 2, None, b""))
-                scans[-1] = JpegScan(
-                    scans[-1].offset,
-                    scans[-1].end_offset,
-                    scans[-1].entropy_start,
-                    terminal_event.offset,
-                    scans[-1].components,
-                    scans[-1].spectral_start,
-                    scans[-1].spectral_end,
-                    scans[-1].successive_high,
-                    scans[-1].successive_low,
-                    scans[-1].frame_component_ids,
-                    scans[-1].valid,
-                )
+                scans[-1] = _close_scan(scans[-1], terminal_event.offset)
                 break
-            scans[-1] = JpegScan(
-                scans[-1].offset,
-                scans[-1].end_offset,
-                scans[-1].entropy_start,
-                terminal_event.offset,
-                scans[-1].components,
-                scans[-1].spectral_start,
-                scans[-1].spectral_end,
-                scans[-1].successive_high,
-                scans[-1].successive_low,
-                scans[-1].frame_component_ids,
-                scans[-1].valid,
-            )
+            scans[-1] = _close_scan(scans[-1], terminal_event.offset)
             offset = terminal_event.offset
             state = "HEADER"
             continue
@@ -231,14 +273,14 @@ def parse_jpeg(data: bytes) -> JpegStructure:
             continue
 
         if after_marker + 2 > len(data):
-            issues.append(_issue(marker_offset, len(data), "invalid_segment_length"))
+            _append_issue(issues, _issue(marker_offset, len(data), "invalid_segment_length"))
             break
         length = int.from_bytes(data[after_marker : after_marker + 2], "big")
         payload_start = after_marker + 2
         end_offset = payload_start + length - 2
         if length < 2 or end_offset > len(data):
             next_offset = _next_marker(data, after_marker + 2)
-            issues.append(_issue(marker_offset, next_offset if next_offset is not None else len(data), "invalid_segment_length"))
+            _append_issue(issues, _issue(marker_offset, next_offset if next_offset is not None else len(data), "invalid_segment_length"))
             if next_offset is None:
                 break
             offset = next_offset
@@ -250,7 +292,9 @@ def parse_jpeg(data: bytes) -> JpegStructure:
             frame = _parse_frame(segment)
             frames.append(frame)
             if frame.valid:
-                active_frame_components = frame.component_ids
+                active_frame = frame
+            else:
+                active_frame = None
         elif marker == 0xDB:
             quantization_segments.append(segment)
         elif marker == 0xC4:
@@ -258,13 +302,14 @@ def parse_jpeg(data: bytes) -> JpegStructure:
         elif marker == 0xDD and len(segment.payload) == 2:
             restart_interval = int.from_bytes(segment.payload, "big")
         elif marker == 0xDA:
-            scans.append(_parse_scan(segment, active_frame_components))
+            scans.append(_parse_scan(segment, active_frame))
             offset = end_offset
             state = "ENTROPY"
             continue
         offset = end_offset
 
     return JpegStructure(
+        source=data,
         data_length=len(data),
         segments=tuple(segments),
         frames=tuple(frames),

@@ -13,14 +13,20 @@ def _segment(marker: int, payload: bytes = b"") -> bytes:
     return b"\xff" + bytes([marker]) + (len(payload) + 2).to_bytes(2, "big") + payload
 
 
-def _sof_payload(width: int = 16, height: int = 16, component_id: int = 1) -> bytes:
-    return bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big") + bytes(
-        [1, component_id, 0x11, 0]
+def _sof_payload(
+    width: int = 16,
+    height: int = 16,
+    component_id: int = 1,
+    sampling: int = 0x11,
+    precision: int = 8,
+) -> bytes:
+    return bytes([precision]) + height.to_bytes(2, "big") + width.to_bytes(2, "big") + bytes(
+        [1, component_id, sampling, 0]
     )
 
 
-def _sos_payload(component_id: int = 1) -> bytes:
-    return bytes([1, component_id, 0, 0, 63, 0])
+def _sos_payload(component_id: int = 1, ss: int = 0, se: int = 63, approximation: int = 0) -> bytes:
+    return bytes([1, component_id, 0, ss, se, approximation])
 
 
 def test_headerless_jpeg_is_detected_from_independent_segments():
@@ -50,7 +56,9 @@ def test_entropy_fill_is_followed_by_eoi_and_dangling_ff_is_ignored():
 
 
 def test_single_jfif_word_does_not_identify_random_data():
-    assert detect_jpeg(b"random JFIF\x00 text").score < 0.35
+    evidence = detect_jpeg(b"random JFIF\x00 text")
+    assert evidence.score < 0.35
+    assert not any(item.code == "jpeg.identifier_only" for item in evidence.conflicts)
 
 
 def test_parser_resynchronizes_after_impossible_segment_length():
@@ -118,3 +126,82 @@ def test_structure_exposes_restart_interval_and_table_segments_for_later_consume
     assert len(structure.quantization_segments) == 1
     assert len(structure.huffman_segments) == 1
     assert structure.restart_interval == 4
+
+
+def test_truncated_entropy_preserves_source_range_through_eof():
+    damaged = baseline_jpeg()[:-2]
+    structure = parse_jpeg(damaged)
+    scan = structure.scans[-1]
+    assert scan.entropy_start < scan.entropy_end == len(damaged)
+    assert structure.source[scan.entropy_start : scan.entropy_end] == damaged[scan.entropy_start :]
+    assert any(issue.category == "unterminated_entropy" for issue in structure.issues)
+
+
+def test_ff_heavy_and_repeated_malformed_segments_have_bounded_work_and_issues():
+    ff_heavy = b"\xff" * 4096
+    malformed = b"\xff\xe0\xff\xff" * 100
+    assert detect_jpeg(ff_heavy).score == 0.0
+    structure = parse_jpeg(malformed)
+    assert 0 < len(structure.issues) <= 32
+
+
+def test_zero_component_id_is_legal_but_sampling_factor_five_is_not():
+    valid = parse_jpeg(_segment(0xC0, _sof_payload(component_id=0)))
+    invalid = parse_jpeg(_segment(0xC0, _sof_payload(sampling=0x51)))
+    assert valid.frames[0].valid is True
+    assert invalid.frames[0].valid is False
+
+
+def test_baseline_precision_and_scan_parameters_must_be_exact():
+    precision_twelve = detect_jpeg(_segment(0xC0, _sof_payload(precision=12)))
+    invalid_scan = detect_jpeg(
+        _segment(0xC0, _sof_payload()) + _segment(0xDA, _sos_payload(ss=0, se=62))
+    )
+    assert not any(item.code == "jpeg.sof" for item in precision_twelve.evidence)
+    assert not any(item.code == "jpeg.sos" for item in invalid_scan.evidence)
+
+
+def test_progressive_scan_rejects_dc_range_and_invalid_successive_approximation():
+    invalid_dc_range = detect_jpeg(
+        _segment(0xC2, _sof_payload()) + _segment(0xDA, _sos_payload(ss=0, se=1))
+    )
+    invalid_approximation = detect_jpeg(
+        _segment(0xC2, _sof_payload()) + _segment(0xDA, _sos_payload(ss=1, se=5, approximation=0x31))
+    )
+    assert not any(item.code == "jpeg.sos" for item in invalid_dc_range.evidence)
+    assert not any(item.code == "jpeg.sos" for item in invalid_approximation.evidence)
+
+
+def test_sos_without_a_valid_frame_is_unknown_not_a_component_conflict():
+    evidence = detect_jpeg(_segment(0xDA, _sos_payload()))
+    assert not any(item.code == "jpeg.sos_missing_component" for item in evidence.conflicts)
+
+
+def test_invalid_frame_clears_stale_component_context_for_later_scan():
+    data = (
+        _segment(0xC0, _sof_payload(component_id=1))
+        + _segment(0xC0, _sof_payload(height=0, component_id=2))
+        + _segment(0xDA, _sos_payload(component_id=1))
+    )
+    structure = parse_jpeg(data)
+    evidence = detect_jpeg(data)
+    assert structure.scans[0].frame_marker is None
+    assert not any(item.code == "jpeg.sos_missing_component" for item in evidence.conflicts)
+
+
+def test_entropy_evidence_requires_an_event_inside_the_same_valid_scan():
+    data = (
+        _segment(0xC0, _sof_payload())
+        + _segment(0xDA, _sos_payload(ss=0, se=62))
+        + b"\x11\xff\x00\x22"
+        + _segment(0xDA, _sos_payload())
+        + b"\x33"
+    )
+    evidence = detect_jpeg(data)
+    assert any(scan.valid for scan in parse_jpeg(data).scans)
+    assert not any(item.code == "jpeg.entropy" for item in evidence.evidence)
+
+
+def test_dhp_and_exp_markers_are_retained_as_length_bearing_structure():
+    structure = parse_jpeg(_segment(0xDE) + _segment(0xDF))
+    assert [segment.marker for segment in structure.segments] == [0xDE, 0xDF]

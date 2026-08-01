@@ -84,7 +84,9 @@ def detect_jpeg(data: bytes) -> FormatEvidence:
         (
             scan
             for scan in structure.scans
-            if scan.valid and set(scan.component_ids) - set(scan.frame_component_ids)
+            if scan.valid
+            and scan.frame_marker is not None
+            and set(scan.component_ids) - set(scan.frame_component_ids)
         ),
         None,
     )
@@ -96,10 +98,19 @@ def detect_jpeg(data: bytes) -> FormatEvidence:
             "scan references components absent from its frame",
         )
 
-    entropy_event = next(
-        (event for event in structure.entropy_events if event.kind in {"stuffed", "restart", "end"}), None
+    entropy_pair = next(
+        (
+            (scan, event)
+            for scan in structure.scans
+            if scan.valid
+            for event in structure.entropy_events
+            if event.kind in {"stuffed", "restart", "end"}
+            and scan.entropy_start <= event.offset <= scan.entropy_end
+        ),
+        None,
     )
-    if valid_scan is not None and entropy_event is not None:
+    if entropy_pair is not None:
+        _, entropy_event = entropy_pair
         award("jpeg.entropy", 0.20, entropy_event.offset, "coherent entropy escaping, restart, or end marker")
 
     eoi_segment = next((segment for segment in segments if segment.marker == 0xD9), None)
@@ -108,8 +119,8 @@ def detect_jpeg(data: bytes) -> FormatEvidence:
 
     if structure.issues:
         conflict("jpeg.impossible_segment_length", -0.15, structure.issues[0].offset, "segment length exceeds source bounds")
-    if not evidence or all(item.code == "jpeg.app_identifier" for item in evidence):
-        conflict("jpeg.identifier_only", -0.30, app_segment.offset if app_segment else None, "no structural evidence beyond identifier")
+    if app_segment is not None and all(item.code == "jpeg.app_identifier" for item in evidence):
+        conflict("jpeg.identifier_only", -0.30, app_segment.offset, "no structural evidence beyond identifier")
 
     score = max(0.0, min(1.0, sum(item.weight for item in evidence) + sum(item.weight for item in conflicts)))
     covered = sum(segment.end_offset - segment.offset for segment in segments)

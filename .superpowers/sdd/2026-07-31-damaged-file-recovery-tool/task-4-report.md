@@ -43,3 +43,29 @@ Result: exit code `0`, with no whitespace errors.
 ## Self-Review and Concerns
 
 Reviewed parser state transitions, marker-length arithmetic (`segment.end_offset = marker_offset + 2 + declared_length` for normal markers), bounded resynchronization progress, and one-time evidence/conflict categories. The parser intentionally records syntax and source bounds only; table canonicality, coefficient decoding, and repair inference remain for later tasks. DQT/DHT payload validation here is structural, not a substitute for Task 6 Huffman legality checks.
+
+## Fix Round 1
+
+### Root Causes and Changes
+
+- Unterminated entropy scans retained their initialized empty range because the entropy state returned directly at EOF. The parser now closes that scan at `len(data)`, retains immutable `JpegStructure.source` bytes for later consumers, and records one bounded `unterminated_entropy` issue.
+- Header resynchronization called a run-scanning helper for every byte in long FF runs, and every malformed candidate appended an issue. Resynchronization now consumes each FF run monotonically, while issue collection has the documented deterministic `_MAX_ISSUES = 32` cap.
+- Frame and scan validation conflated structural syntax with baseline/progressive semantics. Component IDs now permit all unique byte values including zero, sampling factors are restricted to `1..4`, C0 requires 8-bit precision, C1 permits 8/12-bit sequential scans, and C2 applies DC/AC spectral plus `Ah`/`Al` constraints. Unsupported legal SOF processes remain structurally retained but do not receive a positive SOS validity claim.
+- Scan context used only a component tuple, so unknown and stale frames were indistinguishable. Scans now retain their originating frame marker; invalid SOFs clear active context, and the detector reports a missing component only where a known valid frame contradicts the scan.
+- Entropy evidence was selected globally. It is now selected from qualifying events inside the same valid scan's entropy bounds. DHP and EXP were added to the length-bearing marker taxonomy, and the literal-identifier-only conflict is emitted only for an actual recognized APP identifier without other positive evidence.
+
+### RED/GREEN Evidence
+
+1. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests\formats\jpeg\test_parse_detect.py -v`
+   after adding regressions: `10 failed, 12 passed`. Failures reproduced every reviewed finding: stale/unknown frame conflicts, EOF entropy bounds, issue flood, component domains, baseline/progressive semantics, entropy association, DHP/EXP taxonomy, and identifier-only diagnostics.
+2. The first GREEN run exposed one incorrect regression value: `0x32` is a valid progressive approximation because `Ah == Al + 1`. The test was corrected to invalid `0x31` before rerunning.
+3. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests\formats\jpeg\test_parse_detect.py -v`
+   result: `22 passed in 0.95s`.
+4. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest -v`
+   result: `53 passed in 1.31s`.
+5. `git diff --check`
+   result: exit code `0`.
+
+### Remaining Scope
+
+This round remains parser/detector-only. It does not perform EOI repair, coefficient decoding, or Huffman canonicality validation; those remain later task responsibilities.

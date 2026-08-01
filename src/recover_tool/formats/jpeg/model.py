@@ -62,6 +62,7 @@ class JpegScan:
     spectral_end: int
     successive_high: int
     successive_low: int
+    frame_marker: int | None
     frame_component_ids: tuple[int, ...]
     valid: bool
 
@@ -84,6 +85,7 @@ class JpegScan:
 
 @dataclass(frozen=True, slots=True)
 class JpegStructure:
+    source: bytes
     data_length: int
     segments: tuple[JpegSegment, ...]
     frames: tuple[JpegFrame, ...]
