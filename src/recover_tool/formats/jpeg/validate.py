@@ -21,19 +21,19 @@ def _warning_messages(
 
 def validate_jpeg(path: Path) -> ValidationResult:
     """Strictly validate a JPEG with Pillow without accepting truncated images."""
-    source = path.read_bytes()
-    scan_count = len(parse_jpeg(source).scans)
     metrics: dict[str, float | int | str | bool] = {
         "width": 0,
         "height": 0,
         "decoded_pixels": 0,
         "non_uniform_pixels": 0,
-        "scan_count": scan_count,
+        "scan_count": 0,
         "warning_count": 0,
     }
     with warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter("always")
         try:
+            source = path.read_bytes()
+            metrics["scan_count"] = len(parse_jpeg(source).scans)
             with Image.open(path) as image:
                 image.verify()
             with Image.open(path) as image:

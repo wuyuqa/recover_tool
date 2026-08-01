@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterator
+from dataclasses import dataclass
 
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType, PatchOp, PatchOpKind, PatchPlan
-from recover_tool.formats.jpeg.model import JpegScan, JpegStructure
+from recover_tool.formats.jpeg.model import JpegFrame, JpegScan, JpegStructure
 
 _SOF_MARKERS = {
     0xC0,
@@ -22,6 +23,45 @@ _SOF_MARKERS = {
 }
 _LEGAL_MARKERS = {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8), *range(0xE0, 0xF0), 0xDB, 0xC4, 0xCC, 0xDC, 0xDD, 0xDE, 0xDF, 0xDA, 0xFE, *_SOF_MARKERS}
 _GRAMMAR_MARKERS = {0xDB, 0xC4, 0xDD, 0xDA, *_SOF_MARKERS}
+_STANDALONE_MARKERS = {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8)}
+_PASSTHROUGH_LENGTH_MARKERS = {*range(0xE0, 0xF0), 0xCC, 0xDC, 0xDE, 0xDF, 0xFE}
+_MAX_SUSPECT_SEGMENTS = 32
+_MAX_SEARCH_BYTES = 1 << 20
+_MAX_MARKER_HITS = 256
+_MAX_DIAGNOSTIC_ISSUES = 64
+
+
+@dataclass(slots=True)
+class _DiscoveryBudget:
+    suspect_segments: int = 0
+    search_bytes: int = 0
+    marker_hits: int = 0
+
+    def claim_suspect(self) -> bool:
+        if self.suspect_segments >= _MAX_SUSPECT_SEGMENTS:
+            return False
+        self.suspect_segments += 1
+        return True
+
+    def bounded_search_end(self, start: int, end: int) -> int:
+        remaining = _MAX_SEARCH_BYTES - self.search_bytes
+        if remaining <= 0 or end <= start:
+            return start
+        bounded_end = min(end, start + remaining)
+        self.search_bytes += bounded_end - start
+        return bounded_end
+
+    def consume_span(self, length: int) -> bool:
+        if length < 0 or self.search_bytes + length > _MAX_SEARCH_BYTES:
+            return False
+        self.search_bytes += length
+        return True
+
+    def claim_marker_hit(self) -> bool:
+        if self.marker_hits >= _MAX_MARKER_HITS:
+            return False
+        self.marker_hits += 1
+        return True
 
 
 def _issue(
@@ -53,7 +93,14 @@ def _valid_dqt(payload: bytes) -> bool:
         table_id = selector & 0x0F
         if precision not in (0, 1) or table_id > 3:
             return False
-        offset += 1 + 64 * (precision + 1)
+        table_end = offset + 1 + 64 * (precision + 1)
+        if table_end > len(payload):
+            return False
+        value_width = 2 if precision else 1
+        for value_offset in range(offset + 1, table_end, value_width):
+            if int.from_bytes(payload[value_offset : value_offset + value_width], "big") == 0:
+                return False
+        offset = table_end
         tables += 1
     return tables > 0 and offset == len(payload)
 
@@ -79,10 +126,27 @@ def _valid_dht(payload: bytes) -> bool:
         selector = payload[offset]
         if selector >> 4 > 1 or selector & 0x0F > 3:
             return False
-        symbol_count = sum(payload[offset + 1 : offset + 17])
-        if symbol_count == 0 or offset + 17 + symbol_count > len(payload):
+        table_class = selector >> 4
+        counts = payload[offset + 1 : offset + 17]
+        symbol_count = sum(counts)
+        table_end = offset + 17 + symbol_count
+        if symbol_count == 0 or table_end > len(payload):
             return False
-        offset += 17 + symbol_count
+        slots = 1
+        for count in counts:
+            slots = (slots << 1) - count
+            if slots <= 0:
+                return False
+        symbols = payload[offset + 17 : table_end]
+        if len(set(symbols)) != len(symbols):
+            return False
+        for symbol in symbols:
+            if table_class == 0:
+                if symbol > 15:
+                    return False
+            elif symbol not in (0x00, 0xF0) and not (1 <= (symbol & 0x0F) <= 14):
+                return False
+        offset = table_end
         tables += 1
     return tables > 0 and offset == len(payload)
 
@@ -135,7 +199,16 @@ def _valid_sos(payload: bytes) -> bool:
     if len(set(component_ids)) != count or any(selector >> 4 > 3 or selector & 0x0F > 3 for selector in components[1::2]):
         return False
     spectral_start, spectral_end, approximation = payload[-3:]
-    return spectral_start <= spectral_end <= 63 and approximation >> 4 <= 13 and approximation & 0x0F <= 13
+    successive_high = approximation >> 4
+    successive_low = approximation & 0x0F
+    if successive_high > 13 or successive_low > 13:
+        return False
+    sequential = spectral_start == 0 and spectral_end == 63 and approximation == 0
+    progressive = (
+        (spectral_start == 0 and spectral_end == 0)
+        or (1 <= spectral_start <= spectral_end <= 63 and count == 1)
+    ) and (successive_high == 0 or successive_high == successive_low + 1)
+    return sequential or progressive
 
 
 def _valid_payload(marker: int, payload: bytes) -> bool:
@@ -152,79 +225,170 @@ def _valid_payload(marker: int, payload: bytes) -> bool:
     return False
 
 
+def _marker_layout(source: bytes, marker_offset: int) -> tuple[int, int] | None:
+    if marker_offset < 0 or marker_offset >= len(source) or source[marker_offset] != 0xFF:
+        return None
+    code_offset = marker_offset
+    while code_offset < len(source) and source[code_offset] == 0xFF:
+        code_offset += 1
+    if code_offset >= len(source) or source[code_offset] not in _LEGAL_MARKERS:
+        return None
+    return code_offset, source[code_offset]
+
+
+def _segment_fields(source: bytes, marker_offset: int) -> tuple[int, int, int] | None:
+    layout = _marker_layout(source, marker_offset)
+    if layout is None:
+        return None
+    code_offset, marker = layout
+    length_offset = code_offset + 1
+    payload_start = length_offset + 2
+    return marker, length_offset, payload_start
+
+
 def _future_marker_is_plausible(source: bytes, marker_offset: int) -> bool:
-    if marker_offset + 2 > len(source) or source[marker_offset] != 0xFF:
+    fields = _segment_fields(source, marker_offset)
+    if fields is None:
         return False
-    marker = source[marker_offset + 1]
-    if marker not in _LEGAL_MARKERS:
-        return False
-    if marker in {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8)}:
+    marker, length_offset, payload_start = fields
+    if marker in _STANDALONE_MARKERS:
         return True
-    if marker_offset + 4 > len(source):
+    if payload_start > len(source):
         return False
-    length = int.from_bytes(source[marker_offset + 2 : marker_offset + 4], "big")
-    end_offset = marker_offset + 2 + length
+    length = int.from_bytes(source[length_offset:payload_start], "big")
+    end_offset = length_offset + length
     if length < 2 or end_offset > len(source):
         return False
-    payload = source[marker_offset + 4 : end_offset]
-    return _valid_payload(marker, payload) or marker in {*range(0xE0, 0xF0), 0xCC, 0xDC, 0xDE, 0xDF, 0xFE}
+    payload = source[payload_start:end_offset]
+    return _valid_payload(marker, payload) or marker in _PASSTHROUGH_LENGTH_MARKERS
 
 
-def _candidate_marker_offsets(source: bytes, start: int, end: int) -> Iterable[int]:
-    offset = source.find(b"\xff", start, end)
+def _candidate_marker_offsets(
+    source: bytes,
+    start: int,
+    end: int,
+    budget: _DiscoveryBudget,
+) -> Iterator[int]:
+    bounded_end = budget.bounded_search_end(start, end)
+    offset = source.find(b"\xff", start, bounded_end)
     while offset >= 0:
+        code_offset = offset
+        # The first fill byte identifies the marker boundary even when the
+        # declared segment end falls within the FF fill run.
+        while code_offset < len(source) and source[code_offset] == 0xFF:
+            code_offset += 1
+        if code_offset >= len(source) or not budget.claim_marker_hit():
+            return
         if _future_marker_is_plausible(source, offset):
             yield offset
-        offset = source.find(b"\xff", offset + 1, end)
+        offset = source.find(b"\xff", code_offset + 1, bounded_end)
 
 
-def _declared_length(source: bytes, marker_offset: int) -> int | None:
-    if marker_offset < 0 or marker_offset + 4 > len(source) or source[marker_offset] != 0xFF:
+def _declared_length(source: bytes, marker_offset: int) -> tuple[int, int] | None:
+    fields = _segment_fields(source, marker_offset)
+    if fields is None:
         return None
-    return int.from_bytes(source[marker_offset + 2 : marker_offset + 4], "big")
+    _, length_offset, payload_start = fields
+    if payload_start > len(source):
+        return None
+    return length_offset, int.from_bytes(source[length_offset:payload_start], "big")
 
 
-def _length_mismatch_candidates(source: bytes, structure: JpegStructure) -> tuple[tuple[int, int], ...]:
+def _length_mismatch_candidates(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int | None = None,
+) -> tuple[tuple[int, int], ...]:
+    if limit is not None and limit <= 0:
+        return ()
+    candidate_limit = _MAX_SUSPECT_SEGMENTS if limit is None else min(limit, _MAX_SUSPECT_SEGMENTS)
     candidates: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    budget = _DiscoveryBudget()
+
     for segment in structure.segments:
+        if len(candidates) >= candidate_limit:
+            break
         if segment.length is None or segment.marker not in _GRAMMAR_MARKERS:
             continue
-        payload_start = segment.offset + 4
-        for next_offset in _candidate_marker_offsets(source, payload_start, segment.end_offset):
-            payload = source[payload_start:next_offset]
-            if _valid_payload(segment.marker, payload):
-                candidates.append((segment.offset, next_offset))
+        if _valid_payload(segment.marker, segment.payload):
+            continue
+        if not budget.claim_suspect():
+            break
+        fields = _segment_fields(source, segment.offset)
+        if fields is None:
+            continue
+        marker, _, payload_start = fields
+        for next_offset in _candidate_marker_offsets(source, payload_start, segment.end_offset, budget):
+            candidate = (segment.offset, next_offset)
+            if candidate in seen or not _valid_payload(marker, source[payload_start:next_offset]):
+                continue
+            seen.add(candidate)
+            candidates.append(candidate)
+            break
+
     for parser_issue in structure.issues:
-        if parser_issue.category != "invalid_segment_length":
+        if len(candidates) >= candidate_limit:
+            break
+        if parser_issue.category != "invalid_segment_length" or not budget.claim_suspect():
             continue
-        marker_offset = parser_issue.offset
-        if marker_offset + 2 >= len(source):
+        fields = _segment_fields(source, parser_issue.offset)
+        if fields is None:
             continue
-        marker = source[marker_offset + 1]
-        if marker not in _GRAMMAR_MARKERS:
-            continue
-        payload_start = marker_offset + 4
-        if payload_start > len(source):
-            continue
+        marker, _, payload_start = fields
         next_offset = parser_issue.end_offset
-        if _future_marker_is_plausible(source, next_offset) and _valid_payload(
-            marker, source[payload_start:next_offset]
+        candidate = (parser_issue.offset, next_offset)
+        span_length = next_offset - payload_start
+        if (
+            marker in _GRAMMAR_MARKERS
+            and candidate not in seen
+            and budget.consume_span(span_length)
+            and _future_marker_is_plausible(source, next_offset)
+            and _valid_payload(marker, source[payload_start:next_offset])
         ):
-            candidates.append((marker_offset, next_offset))
-    return tuple(sorted(set(candidates)))
+            seen.add(candidate)
+            candidates.append(candidate)
+    return tuple(candidates)
 
 
-def _bounded_length_issues(source: bytes, structure: JpegStructure) -> list[DamageIssue]:
+def _bounded_length_issues(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> list[DamageIssue]:
+    if limit <= 0:
+        return []
     issues: list[DamageIssue] = []
+    candidate_ends = dict(
+        _length_mismatch_candidates(
+            source,
+            structure,
+            limit=min(limit, _MAX_SUSPECT_SEGMENTS),
+        )
+    )
+    ordered_segments = sorted(structure.segments, key=lambda segment: segment.offset)
+    unparsed_header_ends = {
+        segment.offset: following.offset
+        for segment, following in zip(ordered_segments, ordered_segments[1:])
+        if segment.marker in _GRAMMAR_MARKERS - {0xDA}
+        and segment.length is not None
+        and _valid_payload(segment.marker, segment.payload)
+        and segment.end_offset < following.offset
+    }
+    suspect_count = 0
     for parser_issue in structure.issues:
+        if len(issues) >= limit or suspect_count >= _MAX_SUSPECT_SEGMENTS:
+            break
         if parser_issue.category != "invalid_segment_length":
             continue
-        declared_length = _declared_length(source, parser_issue.offset)
-        if declared_length is not None and declared_length < 2:
+        suspect_count += 1
+        declared = _declared_length(source, parser_issue.offset)
+        if declared is not None and declared[1] < 2:
+            length_offset = declared[0]
             issues.append(
                 _issue(
-                    parser_issue.offset + 2,
-                    parser_issue.offset + 4,
+                    length_offset,
+                    length_offset + 2,
                     DamagePrecision.EXACT,
                     "jpeg.invalid_marker_length",
                     "declared marker length is smaller than its mandatory length field",
@@ -242,127 +406,255 @@ def _bounded_length_issues(source: bytes, structure: JpegStructure) -> list[Dama
                     ("resynchronize_at_next_marker",),
                 )
             )
-    for marker_offset, next_offset in _length_mismatch_candidates(source, structure):
+
+    for segment in structure.segments:
+        if len(issues) >= limit or suspect_count >= _MAX_SUSPECT_SEGMENTS:
+            break
+        if segment.length is None or segment.marker not in _GRAMMAR_MARKERS:
+            continue
+        payload_valid = _valid_payload(segment.marker, segment.payload)
+        unparsed_end = unparsed_header_ends.get(segment.offset)
+        if payload_valid and unparsed_end is None:
+            continue
+        suspect_count += 1
+        next_offset = candidate_ends.get(segment.offset)
         issues.append(
             _issue(
-                marker_offset,
-                next_offset,
+                segment.offset,
+                next_offset if next_offset is not None else unparsed_end or segment.end_offset,
                 DamagePrecision.BOUNDED,
                 "jpeg.segment_length_mismatch",
-                "declared marker length overlaps the next grammar-valid marker",
-                ("replace_inferred_length",),
+                (
+                    "declared marker length overlaps the next grammar-valid marker"
+                    if next_offset is not None
+                    else "locally valid payload is followed by unparsed header bytes"
+                    if unparsed_end is not None
+                    else "parsed segment payload does not satisfy the marker's internal grammar"
+                ),
+                (("replace_inferred_length",) if next_offset is not None else ("inspect_segment_payload",)),
             )
         )
-    for segment in structure.segments:
-        if segment.marker not in _GRAMMAR_MARKERS or segment.length is None:
-            continue
-        payload_start = segment.offset + 4
-        inner_markers = tuple(_candidate_marker_offsets(source, payload_start, segment.end_offset))
-        if inner_markers:
-            issues.append(
-                _issue(
-                    segment.offset,
-                    inner_markers[0],
-                    DamagePrecision.BOUNDED,
-                    "jpeg.segment_length_mismatch",
-                    "marker appears inside a malformed declared payload; the missing byte range is not knowable exactly",
-                    ("inspect_segment_payload",),
-                )
-            )
     return issues
 
 
-def _table_reference_issues(structure: JpegStructure) -> list[DamageIssue]:
+def _scans_with_latest_frame(structure: JpegStructure) -> Iterator[tuple[JpegScan, JpegFrame | None]]:
+    frames = sorted(structure.frames, key=lambda frame: frame.offset)
+    frame_index = 0
+    latest_frame: JpegFrame | None = None
+    for scan in sorted(structure.scans, key=lambda item: item.offset):
+        while frame_index < len(frames) and frames[frame_index].offset < scan.offset:
+            if frames[frame_index].valid:
+                latest_frame = frames[frame_index]
+            frame_index += 1
+        yield scan, latest_frame
+
+
+def _required_huffman_classes(scan: JpegScan, frame: JpegFrame | None) -> tuple[int, ...] | None:
+    if not (1 <= len(scan.components) <= 4) or len(set(scan.component_ids)) != len(scan.components):
+        return None
+    if any(component.dc_table_id > 3 or component.ac_table_id > 3 for component in scan.components):
+        return None
+    approximation_valid = (
+        scan.successive_high <= 13
+        and scan.successive_low <= 13
+        and (scan.successive_high == 0 or scan.successive_high == scan.successive_low + 1)
+    )
+    sequential = (
+        scan.spectral_start == 0
+        and scan.spectral_end == 63
+        and scan.successive_high == scan.successive_low == 0
+    )
+    progressive_dc = scan.spectral_start == scan.spectral_end == 0 and approximation_valid
+    progressive_ac = (
+        1 <= scan.spectral_start <= scan.spectral_end <= 63
+        and len(scan.components) == 1
+        and approximation_valid
+    )
+    if frame is None:
+        if sequential:
+            return (0, 1)
+        if progressive_dc:
+            return (0,)
+        if progressive_ac:
+            return (1,)
+        return None
+    if frame.marker in {0xC0, 0xC1}:
+        return (0, 1) if sequential else None
+    if frame.marker == 0xC2:
+        if progressive_dc:
+            return (0,)
+        if progressive_ac:
+            return (1,)
+    return None
+
+
+def _payload_start(source: bytes, marker_offset: int) -> int | None:
+    fields = _segment_fields(source, marker_offset)
+    return fields[2] if fields is not None else None
+
+
+def _table_reference_issues(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> list[DamageIssue]:
+    if limit <= 0:
+        return []
     issues: list[DamageIssue] = []
-    quantization_ids = {
-        table_id for segment in structure.quantization_segments for table_id in _dqt_table_ids(segment.payload)
-    }
-    for frame in structure.frames:
-        if not frame.valid:
+    quantization_segments = sorted(structure.quantization_segments, key=lambda segment: segment.offset)
+    huffman_segments = sorted(structure.huffman_segments, key=lambda segment: segment.offset)
+    quantization_ids: set[int] = set()
+    huffman_ids: set[tuple[int, int]] = set()
+    quantization_index = 0
+    huffman_index = 0
+
+    for scan, frame in _scans_with_latest_frame(structure):
+        if len(issues) >= limit:
+            break
+        while (
+            quantization_index < len(quantization_segments)
+            and quantization_segments[quantization_index].offset < scan.offset
+        ):
+            quantization_ids.update(_dqt_table_ids(quantization_segments[quantization_index].payload))
+            quantization_index += 1
+        while (
+            huffman_index < len(huffman_segments)
+            and huffman_segments[huffman_index].offset < scan.offset
+        ):
+            huffman_ids.update(_dht_table_ids(huffman_segments[huffman_index].payload))
+            huffman_index += 1
+
+        required_classes = _required_huffman_classes(scan, frame)
+        if required_classes is None:
             continue
-        for index, component in enumerate(frame.components):
-            if component.quantization_table_id not in quantization_ids:
+        if frame is not None:
+            frame_payload_start = _payload_start(source, frame.offset)
+            frame_components = {
+                component.component_id: (index, component)
+                for index, component in enumerate(frame.components)
+            }
+            for scan_component in scan.components:
+                frame_entry = frame_components.get(scan_component.component_id)
+                if frame_entry is None:
+                    continue
+                index, frame_component = frame_entry
+                if frame_component.quantization_table_id in quantization_ids:
+                    continue
+                offset = (
+                    frame.offset
+                    if frame_payload_start is None
+                    else frame_payload_start + 8 + index * 3
+                )
                 issues.append(
                     _issue(
-                        frame.offset + 12 + index * 3,
-                        frame.offset + 13 + index * 3,
+                        offset,
+                        offset + 1,
                         DamagePrecision.EXACT,
                         "jpeg.missing_quantization_table_reference",
-                        "frame component references a missing quantization table",
+                        "frame component references a quantization table not defined before this scan",
                         ("supply_existing_table_only",),
                     )
                 )
+                if len(issues) >= limit:
+                    return issues
 
-    huffman_ids = {
-        table_id for segment in structure.huffman_segments for table_id in _dht_table_ids(segment.payload)
-    }
-    for scan in structure.scans:
-        if not scan.valid:
-            continue
-        if scan.frame_marker == 0xC2:
-            required_classes = (0,) if scan.spectral_start == 0 else (1,)
-        else:
-            required_classes = (0, 1)
+        scan_payload_start = _payload_start(source, scan.offset)
         for index, component in enumerate(scan.components):
-            selector_offset = scan.offset + 6 + index * 2
+            selector_offset = scan.offset if scan_payload_start is None else scan_payload_start + 2 + index * 2
             references = {
                 0: (component.dc_table_id, "dc"),
                 1: (component.ac_table_id, "ac"),
             }
             for table_class in required_classes:
                 table_id, label = references[table_class]
-                if (table_class, table_id) not in huffman_ids:
-                    issues.append(
-                        _issue(
-                            selector_offset,
-                            selector_offset + 1,
-                            DamagePrecision.EXACT,
-                            "jpeg.missing_huffman_table_reference",
-                            f"scan component references a missing {label} Huffman table",
-                            ("supply_existing_table_only",),
-                        )
+                if (table_class, table_id) in huffman_ids:
+                    continue
+                issues.append(
+                    _issue(
+                        selector_offset,
+                        selector_offset + 1,
+                        DamagePrecision.EXACT,
+                        "jpeg.missing_huffman_table_reference",
+                        f"scan component references a missing preceding {label} Huffman table",
+                        ("supply_existing_table_only",),
                     )
+                )
+                if len(issues) >= limit:
+                    return issues
     return issues
 
 
-def _scan_selector_issues(scans: tuple[JpegScan, ...]) -> list[DamageIssue]:
+def _scan_selector_issues(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> list[DamageIssue]:
+    if limit <= 0:
+        return []
     issues: list[DamageIssue] = []
-    for scan in scans:
-        if not scan.frame_component_ids:
+    for scan, frame in _scans_with_latest_frame(structure):
+        if frame is None:
             continue
+        scan_payload_start = _payload_start(source, scan.offset)
         for index, component in enumerate(scan.components):
-            if component.component_id not in scan.frame_component_ids:
-                offset = scan.offset + 5 + index * 2
-                issues.append(
-                    _issue(
-                        offset,
-                        offset + 1,
-                        DamagePrecision.EXACT,
-                        "jpeg.invalid_sos_component_selector",
-                        "scan references a component absent from its active frame",
-                        ("retain_original_component_selectors",),
-                    )
+            if component.component_id in frame.component_ids:
+                continue
+            offset = scan.offset if scan_payload_start is None else scan_payload_start + 1 + index * 2
+            issues.append(
+                _issue(
+                    offset,
+                    offset + 1,
+                    DamagePrecision.EXACT,
+                    "jpeg.invalid_sos_component_selector",
+                    "scan references a component absent from the latest preceding valid frame",
+                    ("retain_original_component_selectors",),
                 )
+            )
+            if len(issues) >= limit:
+                return issues
     return issues
 
 
 def diagnose_jpeg(data: bytes, structure: JpegStructure) -> tuple[DamageIssue, ...]:
     """Diagnose JPEG damage from immutable parser records without mutating source bytes."""
     source = data
-    issues: list[DamageIssue] = list(structure.issues)
-    if not source.startswith(b"\xff\xd8"):
+    issues: list[DamageIssue] = list(structure.issues[:_MAX_DIAGNOSTIC_ISSUES])
+
+    def remaining() -> int:
+        return _MAX_DIAGNOSTIC_ISSUES - len(issues)
+
+    if remaining() and not source.startswith(b"\xff\xd8"):
         issues.append(
             _issue(0, 0, DamagePrecision.EXACT, "jpeg.missing_soi", "SOI marker is absent at the source start", ("insert_soi",))
         )
-    if not source.endswith(b"\xff\xd9"):
+    if remaining() and not source.endswith(b"\xff\xd9"):
         issues.append(
             _issue(len(source), len(source), DamagePrecision.EXACT, "jpeg.missing_eoi", "EOI marker is absent", ("append_eoi",))
         )
-    issues.extend(_bounded_length_issues(source, structure))
-    issues.extend(_table_reference_issues(structure))
-    issues.extend(_scan_selector_issues(structure.scans))
-    unique = {(issue.offset, issue.end_offset, issue.precision, issue.category): issue for issue in issues}
-    return tuple(sorted(unique.values(), key=lambda issue: (issue.offset, issue.end_offset, issue.category, issue.precision.value)))
+    issues.extend(_bounded_length_issues(source, structure, remaining()))
+    issues.extend(_table_reference_issues(source, structure, remaining()))
+    issues.extend(_scan_selector_issues(source, structure, remaining()))
+    unique = {
+        (
+            issue.offset,
+            issue.end_offset,
+            issue.precision,
+            issue.category,
+            tuple(evidence.detail for evidence in issue.evidence),
+        ): issue
+        for issue in issues[:_MAX_DIAGNOSTIC_ISSUES]
+    }
+    ordered = sorted(
+        unique.values(),
+        key=lambda issue: (
+            issue.offset,
+            issue.end_offset,
+            issue.category,
+            issue.precision.value,
+            tuple(evidence.detail for evidence in issue.evidence),
+        ),
+    )
+    return tuple(ordered[:_MAX_DIAGNOSTIC_ISSUES])
 
 
 def _plan(
@@ -371,6 +663,7 @@ def _plan(
     name: str,
     source_length: int,
 ) -> PatchPlan:
+    operations = tuple(sorted(operations, key=lambda operation: (operation.offset, operation.delete_length)))
     changed = sum(operation.delete_length for operation in operations)
     inserted = sum(len(operation.data) for operation in operations)
     return PatchPlan(
@@ -397,13 +690,24 @@ def generate_jpeg_plans(data: bytes, structure: JpegStructure, max_candidates: i
     exact = tuple(exact_operations)
     if exact:
         plans.append(_plan(exact, (), "jpeg.exact_marker_repair", len(source)))
-    for marker_offset, next_offset in _length_mismatch_candidates(source, structure):
-        corrected_length = next_offset - (marker_offset + 2)
+    remaining_candidates = max_candidates - len(plans)
+    if remaining_candidates <= 0:
+        return tuple(plans)
+    for marker_offset, next_offset in _length_mismatch_candidates(
+        source,
+        structure,
+        limit=remaining_candidates,
+    ):
+        declared = _declared_length(source, marker_offset)
+        if declared is None:
+            continue
+        length_offset, _ = declared
+        corrected_length = next_offset - length_offset
         if not (2 <= corrected_length <= 0xFFFF):
             continue
         operation = PatchOp(
             PatchOpKind.REPLACE,
-            marker_offset + 2,
+            length_offset,
             2,
             corrected_length.to_bytes(2, "big"),
             "replace length determined by the next grammar-valid marker",
