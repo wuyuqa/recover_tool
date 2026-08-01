@@ -87,3 +87,20 @@ This round remains parser/detector-only. It does not perform EOI repair, coeffic
    result: `54 passed in 1.39s`.
 4. `git diff --check`
    result: exit code `0`.
+
+## Fix Round 3
+
+### Root Cause and Change
+
+The unknown-frame branch accepted every syntactically shaped SOS, including a scan incompatible with both local sequential and progressive rules. Unknown frames now require compatibility with at least one supported semantic family: exact sequential constants or the local progressive DC/AC and successive-approximation rules. This retains evidence for the surviving valid sequential/progressive forms without a frame while rejecting known-invalid hybrids.
+
+### RED/GREEN Evidence
+
+1. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests\formats\jpeg\test_parse_detect.py -v`
+   after adding the unknown-frame hybrid regression: `1 failed, 23 passed`. The invalid `Ss=0, Se=62` stream incorrectly emitted `jpeg.sos`.
+2. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests\formats\jpeg\test_parse_detect.py -v`
+   result: `24 passed in 0.96s`.
+3. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest -v`
+   result: `55 passed in 1.27s`.
+4. `git diff --check`
+   result: exit code `0`.

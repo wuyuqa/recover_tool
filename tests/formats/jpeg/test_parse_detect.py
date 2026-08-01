@@ -147,6 +147,13 @@ def test_sos_without_surviving_frame_keeps_syntax_and_same_scan_entropy_evidence
     assert not any(item.code == "jpeg.sos_missing_component" for item in evidence.conflicts)
 
 
+def test_unknown_frame_rejects_scan_incompatible_with_sequential_and_progressive_rules():
+    data = _segment(0xDA, _sos_payload(ss=0, se=62)) + b"\x11\xff\x00\x22\xff\xd9"
+    evidence = detect_jpeg(data)
+    assert not any(item.code == "jpeg.sos" for item in evidence.evidence)
+    assert not any(item.code == "jpeg.entropy" for item in evidence.evidence)
+
+
 def test_ff_heavy_and_repeated_malformed_segments_have_bounded_work_and_issues():
     ff_heavy = b"\xff" * 4096
     malformed = b"\xff\xe0\xff\xff" * 100
