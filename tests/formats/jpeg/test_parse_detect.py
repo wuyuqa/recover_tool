@@ -131,10 +131,20 @@ def test_structure_exposes_restart_interval_and_table_segments_for_later_consume
 def test_truncated_entropy_preserves_source_range_through_eof():
     damaged = baseline_jpeg()[:-2]
     structure = parse_jpeg(damaged)
+    evidence = detect_jpeg(damaged)
     scan = structure.scans[-1]
     assert scan.entropy_start < scan.entropy_end == len(damaged)
     assert structure.source[scan.entropy_start : scan.entropy_end] == damaged[scan.entropy_start :]
     assert any(issue.category == "unterminated_entropy" for issue in structure.issues)
+    assert not any(item.code == "jpeg.impossible_segment_length" for item in evidence.conflicts)
+
+
+def test_sos_without_surviving_frame_keeps_syntax_and_same_scan_entropy_evidence():
+    data = _segment(0xDA, _sos_payload()) + b"\x11\xff\x00\x22\xff\xd9"
+    evidence = detect_jpeg(data)
+    assert {item.code for item in evidence.evidence} >= {"jpeg.sos", "jpeg.entropy", "jpeg.eoi"}
+    assert evidence.score >= 0.45
+    assert not any(item.code == "jpeg.sos_missing_component" for item in evidence.conflicts)
 
 
 def test_ff_heavy_and_repeated_malformed_segments_have_bounded_work_and_issues():

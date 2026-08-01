@@ -117,8 +117,16 @@ def detect_jpeg(data: bytes) -> FormatEvidence:
     if eoi_segment is not None:
         award("jpeg.eoi", 0.05, eoi_segment.offset, "end of image marker")
 
-    if structure.issues:
-        conflict("jpeg.impossible_segment_length", -0.15, structure.issues[0].offset, "segment length exceeds source bounds")
+    invalid_length_issue = next(
+        (issue for issue in structure.issues if issue.category == "invalid_segment_length"), None
+    )
+    if invalid_length_issue is not None:
+        conflict(
+            "jpeg.impossible_segment_length",
+            -0.15,
+            invalid_length_issue.offset,
+            "segment length exceeds source bounds",
+        )
     if app_segment is not None and all(item.code == "jpeg.app_identifier" for item in evidence):
         conflict("jpeg.identifier_only", -0.30, app_segment.offset, "no structural evidence beyond identifier")
 

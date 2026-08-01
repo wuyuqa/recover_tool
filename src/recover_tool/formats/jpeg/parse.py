@@ -200,7 +200,8 @@ def _parse_scan(segment: JpegSegment, frame: JpegFrame | None) -> JpegScan:
         )
     )
     process_valid = (
-        (frame_marker in {0xC0, 0xC1} and sequential)
+        frame_marker is None
+        or (frame_marker in {0xC0, 0xC1} and sequential)
         or (frame_marker == 0xC2 and progressive)
     )
     return JpegScan(

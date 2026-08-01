@@ -69,3 +69,21 @@ Reviewed parser state transitions, marker-length arithmetic (`segment.end_offset
 ### Remaining Scope
 
 This round remains parser/detector-only. It does not perform EOI repair, coefficient decoding, or Huffman canonicality validation; those remain later task responsibilities.
+
+## Fix Round 2
+
+### Root Causes and Changes
+
+- SOS syntax was coupled to a known frame process, so a scan with a deleted SOF became invalid despite surviving coherent scan syntax and entropy bytes. Unknown-frame scans now retain syntax validity and qualify for same-scan entropy evidence; known C0/C1/C2 frames still receive their process-specific validation, and unknown frames still cannot create a missing-component contradiction.
+- The detector converted every parser issue into an impossible-segment-length conflict. It now selects only `invalid_segment_length` issues for the `-0.15` conflict, leaving the bounded missing-EOI/unterminated-entropy diagnostic independent.
+
+### RED/GREEN Evidence
+
+1. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests\formats\jpeg\test_parse_detect.py -v`
+   after adding regressions: `2 failed, 21 passed`. The failures showed the missing-EOI file receiving `jpeg.impossible_segment_length`, and a SOF-removed SOS/FF00/EOI stream retaining only `jpeg.eoi` rather than SOS and entropy evidence.
+2. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest tests\formats\jpeg\test_parse_detect.py -v`
+   result: `23 passed in 0.93s`.
+3. `C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe -m pytest -v`
+   result: `54 passed in 1.39s`.
+4. `git diff --check`
+   result: exit code `0`.
