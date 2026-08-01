@@ -1,9 +1,11 @@
 import json
+from collections.abc import Mapping
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
-from recover_tool.core.audit import write_audit
+from recover_tool.core.audit import evidence_bytes, write_audit
 from recover_tool.core.io import atomic_publish, read_source
 from recover_tool.core.model import (
     CandidateResult,
@@ -61,6 +63,30 @@ def test_read_and_atomic_publish(tmp_path: Path):
     assert target.read_bytes() == b"fixed"
 
 
+def test_atomic_publish_cleans_up_temporary_file_when_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "recover" / "01.jpg"
+
+    def fail_replace(source: Path, destination: Path) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("recover_tool.core.io.os.replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        atomic_publish(b"fixed", target)
+
+    assert list(target.parent.glob(f".{target.name}.*.tmp")) == []
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key: {key}")
+        result[key] = value
+    return result
+
+
 def test_audit_serialization_is_deterministic_and_contains_core_records(tmp_path: Path):
     plan = PatchPlan(
         "repair",
@@ -104,12 +130,12 @@ def test_audit_serialization_is_deterministic_and_contains_core_records(tmp_path
             "issues": (issue,),
             "candidates": (candidate,),
             "selected": candidate,
-            "evidence": {"bytes": b"\xff"},
+            "evidence": {"bytes": evidence_bytes(b"\xff")},
         },
     )
 
     text = path.read_text(encoding="utf-8")
-    decoded = json.loads(text)
+    decoded = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     assert decoded["detection"]["selected"] == "JPEG"
     assert decoded["detection"]["scores"] == {"JPEG": 0.9}
     assert decoded["issues"][0]["precision"] == "exact"
@@ -123,3 +149,46 @@ def test_audit_serialization_is_deterministic_and_contains_core_records(tmp_path
         "selected",
         "evidence",
     }
+    with pytest.raises(ValueError, match="duplicate key"):
+        json.loads('{"source_sha256":"first","source_sha256":"second"}', object_pairs_hook=_reject_duplicate_keys)
+
+
+def test_audit_serializes_patch_bytes_as_metadata_not_raw_content(tmp_path: Path):
+    patch_data = b"\xff\xd8"
+    candidate = CandidateResult(
+        PatchPlan("repair", (PatchOp(PatchOpKind.INSERT, 0, 0, patch_data, "restore"),), (), 0.1, 0.8),
+        tmp_path / "recover" / "01.jpg",
+        ValidationResult(True, 1.0, 1.0, (), {}),
+        0.9,
+    )
+    path = tmp_path / "audit.json"
+
+    write_audit(path, {"candidate": candidate})
+
+    operation = json.loads(path.read_text(encoding="utf-8"))["candidate"]["plan"]["operations"][0]
+    assert operation["data_length"] == len(patch_data)
+    assert operation["data_sha256"] == sha256(patch_data).hexdigest()
+    assert "data" not in operation
+
+
+def test_audit_rejects_unmarked_bytes(tmp_path: Path):
+    with pytest.raises(TypeError, match="evidence_bytes"):
+        write_audit(tmp_path / "audit.json", {"unexpected": b"\xff"})
+
+
+def test_audit_rejects_mapping_keys_that_collide_after_normalization(tmp_path: Path):
+    class CollidingScores(Mapping[object, float]):
+        def __getitem__(self, key: object) -> float:
+            return 0.9
+
+        def __iter__(self):
+            return iter((FileType.JPEG, "JPEG"))
+
+        def __len__(self) -> int:
+            return 2
+
+    with pytest.raises(ValueError, match="JPEG"):
+        write_audit(
+            tmp_path / "audit.json",
+            {"scores": CollidingScores()},
+        )
