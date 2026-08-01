@@ -1,0 +1,502 @@
+from __future__ import annotations
+
+from io import BytesIO
+
+from recover_tool.core.patches import apply_patch_plan
+from recover_tool.formats.jpeg.coefficients import (
+    CoefficientGrid,
+    ComponentCoefficients,
+    build_huffman_table,
+    decode_scan_coefficients,
+    encode_scan_coefficients,
+    parse_huffman_tables,
+)
+from recover_tool.formats.jpeg.model import (
+    JpegFrame,
+    JpegFrameComponent,
+    JpegScan,
+    JpegScanComponent,
+)
+from recover_tool.formats.jpeg.parse import parse_jpeg
+from recover_tool.formats.jpeg.repair import (
+    _parse_exif_app1,
+    generate_hard_jpeg_plans,
+    recover_dimension_candidates,
+)
+from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
+from tests.builders.jpeg import baseline_jpeg
+
+
+def _single_component_frame(*, width: int, height: int, marker: int = 0xC2) -> JpegFrame:
+    return JpegFrame(
+        marker=marker,
+        offset=0,
+        precision=8,
+        width=width,
+        height=height,
+        components=(JpegFrameComponent(1, 1, 1, 0),),
+        valid=True,
+    )
+
+
+def _dc_refinement_scan() -> JpegScan:
+    return JpegScan(
+        offset=0,
+        end_offset=0,
+        entropy_start=0,
+        entropy_end=0,
+        components=(JpegScanComponent(1, 0, 0),),
+        spectral_start=0,
+        spectral_end=0,
+        successive_high=1,
+        successive_low=0,
+        frame_marker=0xC2,
+        frame_component_ids=(1,),
+        valid=True,
+    )
+
+
+def _dc_grid(values: tuple[int, ...], *, approximation: int) -> CoefficientGrid:
+    coefficient_bytes = bytearray()
+    for value in values:
+        coefficient_bytes.extend(value.to_bytes(2, "big", signed=True))
+        coefficient_bytes.extend(b"\x00" * 126)
+    component = ComponentCoefficients(
+        component_id=1,
+        horizontal_sampling=1,
+        vertical_sampling=1,
+        padded_block_columns=len(values),
+        padded_block_rows=1,
+        actual_block_columns=len(values),
+        actual_block_rows=1,
+        coefficients=bytes(coefficient_bytes),
+        approximation_low=bytes([approximation]) + b"\xff" * 63,
+        synthetic_masks=(0,) * len(values),
+    )
+    return CoefficientGrid(
+        width=len(values) * 8,
+        height=8,
+        precision=8,
+        max_horizontal_sampling=1,
+        max_vertical_sampling=1,
+        mcu_columns=len(values),
+        mcu_rows=1,
+        components=(component,),
+    )
+
+
+def _pattern_jpeg(*, progressive: bool, size: tuple[int, int] = (31, 19), **save_options: int) -> bytes:
+    from PIL import Image
+
+    image = Image.new("RGB", size)
+    image.putdata(
+        [
+            ((x * 29 + y * 7) % 256, (x * 11 + y * 31) % 256, (x * 17 + y * 13) % 256)
+            for y in range(size[1])
+            for x in range(size[0])
+        ]
+    )
+    output = BytesIO()
+    image.save(output, format="JPEG", quality=87, progressive=progressive, **save_options)
+    return output.getvalue()
+
+
+def test_exact_exif_dimensions_beat_ratio_search():
+    candidates = recover_dimension_candidates(
+        exact_metadata=(1920, 1080),
+        thumbnail_ratio=(16, 9),
+        mcu_count=8160,
+        sampling=(2, 2),
+        limit=3,
+    )
+
+    assert candidates == ((1920, 1080),)
+
+
+def test_ratio_does_not_claim_unique_dimensions():
+    candidates = recover_dimension_candidates(None, (4, 3), 1200, (2, 2), limit=3)
+
+    assert 1 < len(candidates) <= 3
+    assert len(set(candidates)) == len(candidates)
+
+
+def test_dimension_candidate_limit_is_globally_capped_at_three():
+    candidates = recover_dimension_candidates(None, None, 1200, (2, 2), limit=99)
+
+    assert len(candidates) == 3
+
+
+def test_dimension_candidates_are_ranked_by_exact_ratio_before_size_ties():
+    candidates = recover_dimension_candidates(None, (4, 3), 1, (1, 1), limit=3)
+
+    assert candidates[:2] == ((4, 3), (8, 6))
+
+
+def test_oversubscribed_huffman_tree_is_rejected():
+    payload = b"\x00" + b"\x03" + b"\x00" * 15 + b"\x00\x01\x02"
+
+    try:
+        build_huffman_table(payload)
+    except ValueError as failure:
+        assert str(failure) == "oversubscribed Huffman tree"
+    else:
+        raise AssertionError("oversubscribed Huffman tree was accepted")
+
+
+def test_progressive_dc_refinement_round_trip_stuffs_ff_bytes():
+    frame = _single_component_frame(width=64, height=8)
+    scan = _dc_refinement_scan()
+    final_grid = _dc_grid((1,) * 8, approximation=0)
+
+    encoded = encode_scan_coefficients(final_grid, frame, scan, {}, None)
+    decoded = decode_scan_coefficients(
+        encoded,
+        frame,
+        scan,
+        {},
+        None,
+        prior_grid=_dc_grid((0,) * 8, approximation=1),
+    )
+
+    assert encoded == b"\xff\x00"
+    assert decoded.components[0].coefficients == final_grid.components[0].coefficients
+
+
+def test_progressive_boundary_repair_keeps_exact_rgb_pixels(tmp_path):
+    clean = baseline_jpeg(size=(31, 19), color=(22, 85, 143), progressive=True)
+    damaged = clean[2:-2]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    repaired = apply_patch_plan(damaged, plans[0])
+    clean_path = tmp_path / "clean.jpg"
+    repaired_path = tmp_path / "repaired.jpg"
+    clean_path.write_bytes(clean)
+    repaired_path.write_bytes(repaired)
+
+    from PIL import Image
+
+    with Image.open(clean_path) as clean_image, Image.open(repaired_path) as repaired_image:
+        assert repaired_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+
+
+def _ifd_entry(tag: int, field_type: int, value: int, *, endian: str) -> bytes:
+    byte_order = "little" if endian == "II" else "big"
+    encoded = value.to_bytes(2 if field_type == 3 else 4, byte_order)
+    return (
+        tag.to_bytes(2, byte_order)
+        + field_type.to_bytes(2, byte_order)
+        + (1).to_bytes(4, byte_order)
+        + encoded.ljust(4, b"\x00")
+    )
+
+
+def _ifd0_exif_payload(*, endian: str, width: int, height: int, orientation: int) -> bytes:
+    byte_order = "little" if endian == "II" else "big"
+    entries = b"".join(
+        (
+            _ifd_entry(0x0100, 3, width, endian=endian),
+            _ifd_entry(0x0101, 3, height, endian=endian),
+            _ifd_entry(0x0112, 3, orientation, endian=endian),
+        )
+    )
+    tiff = (
+        endian.encode("ascii")
+        + (42).to_bytes(2, byte_order)
+        + (8).to_bytes(4, byte_order)
+        + (3).to_bytes(2, byte_order)
+        + entries
+        + b"\x00\x00\x00\x00"
+    )
+    return b"Exif\x00\x00" + tiff
+
+
+def test_exif_dimensions_are_parsed_without_pillow_and_orientation_is_applied():
+    little = _parse_exif_app1(_ifd0_exif_payload(endian="II", width=640, height=480, orientation=1))
+    big = _parse_exif_app1(_ifd0_exif_payload(endian="MM", width=640, height=480, orientation=6))
+
+    assert little is not None and little.exact_pairs == ((640, 480),)
+    assert big is not None and big.exact_pairs == ((480, 640),)
+
+
+def test_baseline_coefficient_round_trip_preserves_exact_rgb_pixels(tmp_path):
+    clean = baseline_jpeg(size=(31, 19), color=(30, 90, 151))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        if segment.offset < scan.offset
+        for table in parse_huffman_tables(segment.payload)
+    }
+
+    grid = decode_scan_coefficients(
+        clean[scan.entropy_start : scan.entropy_end],
+        frame,
+        scan,
+        tables,
+        structure.restart_interval,
+    )
+    encoded = encode_scan_coefficients(grid, frame, scan, tables, structure.restart_interval)
+    round_tripped = clean[: scan.entropy_start] + encoded + clean[scan.entropy_end :]
+    clean_path = tmp_path / "baseline-clean.jpg"
+    round_trip_path = tmp_path / "baseline-round-trip.jpg"
+    clean_path.write_bytes(clean)
+    round_trip_path.write_bytes(round_tripped)
+
+    from PIL import Image
+
+    with Image.open(clean_path) as clean_image, Image.open(round_trip_path) as round_trip_image:
+        assert grid.scan_outcomes[-1].complete is True
+        assert grid.scan_outcomes[-1].failure is None
+        assert round_trip_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+
+
+def test_progressive_scans_share_state_and_round_trip_exact_rgb_pixels(tmp_path):
+    clean = _pattern_jpeg(progressive=True)
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    grid = None
+    tables_by_scan = []
+    for scan in structure.scans:
+        tables = {
+            (table.table_class, table.table_id): table
+            for segment in structure.huffman_segments
+            if segment.offset < scan.offset
+            for table in parse_huffman_tables(segment.payload)
+        }
+        tables_by_scan.append(tables)
+        grid = decode_scan_coefficients(
+            clean[scan.entropy_start : scan.entropy_end],
+            frame,
+            scan,
+            tables,
+            structure.restart_interval,
+            prior_grid=grid,
+        )
+
+    assert grid is not None
+    round_tripped = clean
+    for scan, tables in reversed(tuple(zip(structure.scans, tables_by_scan))):
+        encoded = encode_scan_coefficients(grid, frame, scan, tables, structure.restart_interval)
+        round_tripped = round_tripped[: scan.entropy_start] + encoded + round_tripped[scan.entropy_end :]
+    clean_path = tmp_path / "progressive-clean.jpg"
+    round_trip_path = tmp_path / "progressive-round-trip.jpg"
+    clean_path.write_bytes(clean)
+    round_trip_path.write_bytes(round_tripped)
+
+    from PIL import Image
+
+    with Image.open(clean_path) as clean_image, Image.open(round_trip_path) as round_trip_image:
+        assert all(outcome.failure is None for outcome in grid.scan_outcomes)
+        assert round_trip_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+
+
+def test_restart_intervals_round_trip_and_recover_after_a_damaged_interval(tmp_path):
+    clean = _pattern_jpeg(
+        progressive=False,
+        size=(64, 32),
+        restart_marker_blocks=2,
+    )
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        if segment.offset < scan.offset
+        for table in parse_huffman_tables(segment.payload)
+    }
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    first_restart = entropy.index(b"\xff\xd0")
+    damaged_entropy = entropy[:2] + entropy[first_restart:]
+
+    clean_grid = decode_scan_coefficients(entropy, frame, scan, tables, structure.restart_interval)
+    damaged_grid = decode_scan_coefficients(
+        damaged_entropy,
+        frame,
+        scan,
+        tables,
+        structure.restart_interval,
+    )
+    encoded = encode_scan_coefficients(
+        damaged_grid,
+        frame,
+        scan,
+        tables,
+        structure.restart_interval,
+    )
+    repaired = clean[: scan.entropy_start] + encoded + clean[scan.entropy_end :]
+    repaired_path = tmp_path / "restart-recovered.jpg"
+    repaired_path.write_bytes(repaired)
+
+    from PIL import Image
+
+    with Image.open(repaired_path) as image:
+        image.load()
+        assert image.size == (64, 32)
+    assert clean_grid.scan_outcomes[-1].failure is None
+    assert damaged_grid.scan_outcomes[-1].synthetic_mcus >= 2
+    assert damaged_grid.scan_outcomes[-1].preserved_mcus >= 2
+
+
+def test_restart_marker_fill_bytes_are_not_consumed_as_entropy():
+    clean = _pattern_jpeg(
+        progressive=False,
+        size=(64, 32),
+        restart_marker_blocks=2,
+    )
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        if segment.offset < scan.offset
+        for table in parse_huffman_tables(segment.payload)
+    }
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    filled = entropy.replace(b"\xff\xd0", b"\xff\xff\xd0", 1)
+
+    grid = decode_scan_coefficients(filled, frame, scan, tables, structure.restart_interval)
+
+    assert grid.scan_outcomes[-1].failure is None
+    assert grid.scan_outcomes[-1].preserved_mcus == grid.scan_outcomes[-1].expected_mcus
+
+
+def test_missing_restart_boundary_discards_spanning_chunk_but_resumes_later_intervals():
+    clean = _pattern_jpeg(
+        progressive=False,
+        size=(64, 32),
+        restart_marker_blocks=2,
+    )
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        if segment.offset < scan.offset
+        for table in parse_huffman_tables(segment.payload)
+    }
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    missing_first_boundary = entropy.replace(b"\xff\xd0", b"", 1)
+
+    grid = decode_scan_coefficients(
+        missing_first_boundary,
+        frame,
+        scan,
+        tables,
+        structure.restart_interval,
+    )
+    outcome = grid.scan_outcomes[-1]
+
+    assert outcome.synthetic_mcus == 4
+    assert outcome.preserved_mcus == 4
+    assert outcome.intervals[-1].disposition == "preserved"
+
+
+def test_without_restart_markers_only_complete_mcu_prefix_is_preserved():
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        if segment.offset < scan.offset
+        for table in parse_huffman_tables(segment.payload)
+    }
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+
+    grid = decode_scan_coefficients(entropy[: len(entropy) // 2], frame, scan, tables, None)
+    outcome = grid.scan_outcomes[-1]
+
+    assert 0 < outcome.preserved_mcus < outcome.expected_mcus
+    assert outcome.synthetic_mcus == outcome.expected_mcus - outcome.preserved_mcus
+    assert outcome.clean_end is False
+
+
+def test_hard_plan_rewrites_only_entropy_without_calling_pillow(monkeypatch, tmp_path):
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    damaged = clean[: scan.entropy_start + 8] + clean[scan.entropy_end :]
+
+    import PIL.Image
+
+    monkeypatch.setattr(PIL.Image, "open", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Pillow must not run")))
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    hard = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
+    repaired = apply_patch_plan(damaged, hard)
+    repaired_path = tmp_path / "hard.jpg"
+    repaired_path.write_bytes(repaired)
+    monkeypatch.undo()
+
+    from PIL import Image
+
+    with Image.open(repaired_path) as image:
+        image.load()
+        assert image.size == (64, 32)
+    assert all(operation.offset >= scan.entropy_start for operation in hard.operations)
+    assert hard.source_preservation > 0.0
+
+
+def test_hard_plan_restores_invalid_sof_dimensions_from_exact_exif(tmp_path):
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    exif = _ifd0_exif_payload(endian="II", width=64, height=32, orientation=1)
+    app1 = b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif
+    with_exif = clean[:2] + app1 + clean[2:]
+    frame = parse_jpeg(with_exif).frames[0]
+    damaged = with_exif[: frame.offset + 5] + b"\x00\x00\x00\x00" + with_exif[frame.offset + 9 :]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    hard = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
+    repaired = apply_patch_plan(damaged, hard)
+    repaired_path = tmp_path / "exif-dimensions.jpg"
+    repaired_path.write_bytes(repaired)
+
+    from PIL import Image
+
+    with Image.open(repaired_path) as image:
+        image.load()
+        assert image.size == (64, 32)
+    assert any("Exif dimensions" in assumption for assumption in hard.assumptions)
+
+
+def test_hard_plan_clones_a_surviving_equivalent_huffman_table(tmp_path):
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    structure = parse_jpeg(clean)
+    original_dht = structure.huffman_segments[0]
+    duplicate_payload = b"".join(
+        bytes([(table.table_class << 4) | 2]) + bytes(table.counts) + bytes(table.symbols)
+        for table in parse_huffman_tables(original_dht.payload)
+        if table.table_id == 0
+    )
+    duplicate_segment = b"\xff\xc4" + (len(duplicate_payload) + 2).to_bytes(2, "big") + duplicate_payload
+    damaged = clean[: original_dht.offset] + duplicate_segment + clean[original_dht.end_offset :]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    hard = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
+    repaired = apply_patch_plan(damaged, hard)
+    repaired_path = tmp_path / "cloned-dht.jpg"
+    clean_path = tmp_path / "clean.jpg"
+    repaired_path.write_bytes(repaired)
+    clean_path.write_bytes(clean)
+
+    from PIL import Image
+
+    with Image.open(clean_path) as clean_image, Image.open(repaired_path) as repaired_image:
+        assert repaired_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+    assert any(operation.offset == parse_jpeg(damaged).scans[0].offset for operation in hard.operations)
+
+
+def test_in_memory_validation_uses_the_same_strict_decode_contract():
+    valid = validate_jpeg_bytes(_pattern_jpeg(progressive=True))
+    invalid = validate_jpeg_bytes(b"\xff\xd8")
+
+    assert valid.loadable is True
+    assert valid.metrics["decoded_pixels"] > 0
+    assert invalid.loadable is False
+    assert invalid.metrics["warning_count"] == len(invalid.warnings)
