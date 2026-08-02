@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import re
 import subprocess
 import time
@@ -165,6 +166,26 @@ def test_flate_payload_containing_endstream_bytes_is_preserved_exactly():
 
     assert candidate.count(payload) == 1
     assert candidate[rebuilt_stream.data_offset : rebuilt_stream.data_end_offset] == payload
+
+
+def test_ascii85_flate_content_stream_can_drive_canonical_reconstruction(tmp_path: Path):
+    decoded = b"0 0 0 rg 10 10 50 50 re f\n"
+    encoded = base64.a85encode(zlib.compress(decoded), adobe=True)
+    damaged = _damaged_pdf_with_resources(encoded, b"<<>>").replace(
+        b"/Length ",
+        b"/Filter [/ASCII85Decode /FlateDecode] /Length ",
+    )
+
+    graph = parse_pdf(damaged)
+    decoded_streams = [
+        obj.stream.decoded
+        for obj in graph.objects
+        if obj.stream is not None and obj.stream.decoded is not None
+    ]
+    plans = generate_pdf_plans(damaged, graph)
+
+    assert decoded in decoded_streams
+    assert [plan.name for plan in plans] == ["canonical_pdf_reconstruction"]
 
 
 def test_container_backed_page_is_not_invented_as_a_standalone_object():

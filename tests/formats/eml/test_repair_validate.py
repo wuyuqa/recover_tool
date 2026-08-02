@@ -329,6 +329,49 @@ def test_boundary_separator_repair_rescans_child_quoted_printable_body(tmp_path)
     assert validation.metrics["defect_count"] == 0
 
 
+def test_malformed_content_header_line_is_demoted_to_body_with_separator(tmp_path):
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"To: recipient@example.test\r\n"
+        b"X-Mailer: WebMail\r\n"
+        b"Content-Ty=\"utf-8\"\r\n"
+        b"\r\n"
+        b"SGVsbG8sIHRoaXMgaXMgYm9keSB0ZXh0Lg==\r\n"
+    )
+
+    plan = generate_eml_plans(damaged, parse_eml(damaged))[0]
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "demoted-content-line.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
+
+    assert b"X-Mailer: WebMail\r\n\r\nContent-Ty=\"utf-8\"" in repaired
+    assert validation.loadable is True
+    assert validation.structural_score >= 0.80
+    assert validation.metrics["defect_count"] == 0
+
+
+def test_malformed_content_type_value_is_demoted_when_body_evidence_survives(tmp_path):
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"X-Mailer: WebMail\r\n"
+        b"Content-Type: text/plaiharset=\"utf-8\"\r\n"
+        b"\r\n"
+        b"SGVsbG8sIHRoaXMgaXMgYm9keSB0ZXh0Lg==\r\n"
+    )
+
+    plan = generate_eml_plans(damaged, parse_eml(damaged))[0]
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "demoted-content-type-value.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
+
+    assert b"X-Mailer: WebMail\r\n\r\nContent-Type: text/plaiharset" in repaired
+    assert validation.loadable is True
+    assert validation.structural_score >= 0.80
+    assert validation.metrics["defect_count"] == 0
+
+
 def test_diagnosis_locates_an_unlabelled_base64_record_gap_without_repairing_it():
     encoded_line = b"QUJD" * 19
     damaged = (

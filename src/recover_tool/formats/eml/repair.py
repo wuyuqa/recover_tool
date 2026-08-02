@@ -473,6 +473,50 @@ def _merged_boundary_separator(data: bytes, root: MimePart, boundaries: tuple[by
     return None
 
 
+def _malformed_content_line_body_transition(data: bytes, structure: EmlStructure, root: MimePart) -> bool:
+    if not root.headers or structure.body_offset != root.headers[-1].end_offset:
+        return False
+    lines = _lines(data, structure.body_offset, min(len(data), structure.body_offset + 512))
+    if len(lines) < 2:
+        return False
+    first_start, first_end, _ = lines[0]
+    first = data[first_start:first_end].strip()
+    if len(first) > 200 or not first.lower().startswith(b"content-") or b":" in first:
+        return False
+    for start, end, _ in lines[1:]:
+        line = data[start:end].strip()
+        if not line:
+            continue
+        return (
+            re.fullmatch(rb"[A-Za-z0-9+/]{16,}={0,2}", line) is not None
+            or re.fullmatch(rb"(?:=[0-9A-Fa-f]{2}){4,}", line) is not None
+        )
+    return False
+
+
+def _strong_encoded_line(line: bytes) -> bool:
+    stripped = line.strip()
+    return (
+        re.fullmatch(rb"[A-Za-z0-9+/]{16,}={0,2}", stripped) is not None
+        or re.fullmatch(rb"(?:=[0-9A-Fa-f]{2}){4,}", stripped) is not None
+    )
+
+
+def _malformed_content_type_value_demote_offset(data: bytes, structure: EmlStructure) -> int | None:
+    for field in structure.headers:
+        if field.name.lower() != b"content-type":
+            continue
+        value = data[field.value_offset : field.value_end_offset].strip().lower()
+        if not (value.startswith(b"text/") and b"harset" in value and b"charset" not in value):
+            continue
+        for start, end, _ in _lines(data, structure.body_offset, min(len(data), structure.body_offset + 512)):
+            line = data[start:end]
+            if not line.strip():
+                continue
+            return field.offset if _strong_encoded_line(line) else None
+    return None
+
+
 def _safe_qp_split_offset(data: bytes, start: int, end: int) -> int | None:
     offset = min(end, start + 75)
     while offset > start:
@@ -621,6 +665,24 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
     names = {field.name.lower() for field in structure.headers}
     boundaries = _boundary_evidence(data)
     unique_boundary = boundaries[0] if len(boundaries) == 1 else None
+    demote_content_type = _malformed_content_type_value_demote_offset(data, structure)
+    if demote_content_type is not None:
+        return (
+            _plan(
+                "eml.demote_malformed_content_type",
+                [
+                    PatchOp(
+                        PatchOpKind.INSERT,
+                        demote_content_type,
+                        0,
+                        b"\r\n",
+                        "demote a malformed Content-Type value to body before encoded content",
+                    )
+                ],
+                ("a malformed text/* Content-Type value is followed by independent encoded body evidence",),
+                len(data),
+            ),
+        )
     operations: list[PatchOp] = []
     assumptions: list[str] = []
     header_offset = _header_insert_offset(root)
@@ -644,6 +706,7 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
     merged_transfer = _merged_transfer_header_detail(data, root)
     body_line = data[structure.body_offset : data.find(b"\n", structure.body_offset) if data.find(b"\n", structure.body_offset) >= 0 else len(data)]
     valid_body_transition = bool(root.headers) and structure.body_offset > root.headers[-1].end_offset and b":" not in body_line.split(b" ", 1)[0]
+    malformed_content_transition = _malformed_content_line_body_transition(data, structure, root)
     if merged_transfer is not None:
         suffix_start, suffix_end, transfer_token = merged_transfer
         operations.append(
@@ -680,6 +743,9 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
         elif valid_body_transition:
             operations.append(PatchOp(PatchOpKind.INSERT, structure.body_offset, 0, b"\r\n", "restore the empty line after a valid header block"))
             assumptions.append("the first non-header line begins the body")
+        elif malformed_content_transition:
+            operations.append(PatchOp(PatchOpKind.INSERT, structure.body_offset, 0, b"\r\n", "demote a malformed Content-* line to body after the valid header block"))
+            assumptions.append("a malformed Content-* line is followed by encoded body evidence")
 
     mime_evidence = b"content-type" in names or b"content-transfer-encoding" in names or bool(boundaries)
     if b"mime-version" not in names and mime_evidence and header_offset is not None:

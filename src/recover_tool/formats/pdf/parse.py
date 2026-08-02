@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import re
 import zlib
 from collections import Counter
@@ -109,6 +110,27 @@ def _stream_for(tokens: tuple[PdfToken, ...], start: int, stop: int, dictionary:
     return None
 
 
+def _decode_stream_filters(raw: bytes, filters: tuple[bytes, ...]) -> bytes:
+    decoded = raw
+    for filter_name in filters:
+        if filter_name == b"ASCII85Decode":
+            decoded = base64.a85decode(decoded, adobe=True)
+            if len(decoded) > _MAX_FLATE_OUTPUT:
+                raise ValueError("ASCII85 output exceeded bound")
+        elif filter_name == b"FlateDecode":
+            decoder = zlib.decompressobj()
+            inflated = decoder.decompress(decoded, _MAX_FLATE_OUTPUT + 1)
+            if len(inflated) > _MAX_FLATE_OUTPUT or decoder.unconsumed_tail:
+                raise ValueError("Flate output exceeded bound")
+            inflated += decoder.flush(_MAX_FLATE_OUTPUT - len(inflated) + 1)
+            if len(inflated) > _MAX_FLATE_OUTPUT:
+                raise ValueError("Flate output exceeded bound")
+            decoded = inflated
+        else:
+            raise NotImplementedError(filter_name)
+    return decoded
+
+
 def parse_pdf(data: bytes) -> PdfGraph:
     """Build a source-ranged object graph without relying on xref."""
     tokens = tokenize_pdf(data)
@@ -171,18 +193,16 @@ def parse_pdf(data: bytes) -> PdfGraph:
             continue
         if obj.stream.valid and b"FlateDecode" in obj.stream.filters:
             try:
-                decoder = zlib.decompressobj()
-                decoded = decoder.decompress(data[obj.stream.data_offset : obj.stream.data_end_offset], _MAX_FLATE_OUTPUT + 1)
-                if len(decoded) > _MAX_FLATE_OUTPUT or decoder.unconsumed_tail:
-                    _add_issue(issues, _issue("flate_expansion_bound", obj.stream.data_offset, obj.stream.data_end_offset, "Flate output exceeded bound"))
-                else:
-                    decoded += decoder.flush(_MAX_FLATE_OUTPUT - len(decoded) + 1)
-                    if len(decoded) > _MAX_FLATE_OUTPUT:
-                        _add_issue(issues, _issue("flate_expansion_bound", obj.stream.data_offset, obj.stream.data_end_offset, "Flate output exceeded bound"))
-                    else:
-                        stream = PdfStream(obj.stream.marker_offset, obj.stream.end_marker_offset, obj.stream.data_offset, obj.stream.data_end_offset, obj.stream.declared_length, obj.stream.valid, obj.stream.filters, decoded)
-                        objects[object_index] = PdfObject(obj.number, obj.generation, obj.offset, obj.end_offset, obj.body_offset, obj.body_end_offset, obj.dictionary, obj.references, stream, obj.container_number, obj.standalone, obj.decoded_offset, obj.decoded_end_offset, obj.container_index)
-            except zlib.error:
+                decoded = _decode_stream_filters(
+                    data[obj.stream.data_offset : obj.stream.data_end_offset],
+                    obj.stream.filters,
+                )
+                stream = PdfStream(obj.stream.marker_offset, obj.stream.end_marker_offset, obj.stream.data_offset, obj.stream.data_end_offset, obj.stream.declared_length, obj.stream.valid, obj.stream.filters, decoded)
+                objects[object_index] = PdfObject(obj.number, obj.generation, obj.offset, obj.end_offset, obj.body_offset, obj.body_end_offset, obj.dictionary, obj.references, stream, obj.container_number, obj.standalone, obj.decoded_offset, obj.decoded_end_offset, obj.container_index)
+            except ValueError as error:
+                category = "flate_expansion_bound" if "bound" in str(error) else "flate_decode"
+                _add_issue(issues, _issue(category, obj.stream.data_offset, obj.stream.data_end_offset, str(error)))
+            except (NotImplementedError, zlib.error):
                 _add_issue(issues, _issue("flate_decode", obj.stream.data_offset, obj.stream.data_end_offset, "invalid Flate stream"))
     stream_markers = sum(1 for token in tokens if token.value == b"stream")
     endstream_markers = sum(1 for token in tokens if token.value == b"endstream")
