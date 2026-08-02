@@ -165,6 +165,267 @@ def test_validator_rejects_dangling_quoted_printable_and_header_object_defects(t
     assert header_result.metrics["defect_count"] >= 1
 
 
+def test_diagnosis_locates_a_header_run_after_a_premature_separator():
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"To: recipient@example.test\r\n"
+        b"Date: Tue, 01 Jan 2024 00:00:00 +0000\r\n"
+        b"Message-ID: <example@test>\r\n"
+        b"\r\n"
+        b"Received: from relay.example.test\r\n"
+        b"X-Trace: relay evidence\r\n"
+        b"\r\n"
+        b"readable body\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.header_run_after_separator"
+    )
+
+    assert issue.precision.value == "bounded"
+    assert issue.offset <= damaged.index(b"Received:") <= issue.end_offset
+
+
+def test_diagnosis_reports_the_bounded_body_range_for_invalid_declared_transfer():
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: application/octet-stream\r\n"
+        b"Content-Transfer-Encoding: base64\r\n"
+        b"\r\n"
+        b"QUJD!A==\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.invalid_declared_transfer"
+    )
+
+    assert issue.offset <= damaged.index(b"!") <= issue.end_offset
+    assert "preserve_prefix" in issue.strategies
+
+
+def test_diagnosis_locates_a_transfer_header_merged_with_its_first_body_line():
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: application/octet-stream\r\n"
+        b"Content-Transfer-Encoding: base64QUJDRA==\r\n"
+        b"\r\n"
+        b"next body line\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.merged_transfer_header_body"
+    )
+
+    assert issue.offset <= damaged.index(b"QUJD") <= issue.end_offset
+    assert "insert_header_body_separator" in issue.strategies
+
+
+def test_diagnosis_locates_an_unlabelled_base64_record_gap_without_repairing_it():
+    encoded_line = b"QUJD" * 19
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Subject: attachment\r\n"
+        b"\r\n"
+        + encoded_line
+        + b"\r\n"
+        + encoded_line[:-4]
+        + b"\r\n"
+        + encoded_line
+        + b"\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.base64_content_gap"
+    )
+
+    assert issue.offset <= damaged.index(encoded_line[:-4]) + len(encoded_line[:-4]) <= issue.end_offset
+    assert issue.strategies == ("preserve_prefix", "emit_partial_suffix")
+    assert generate_eml_plans(damaged, parse_eml(damaged)) == ()
+
+
+def test_diagnosis_locates_unlabelled_base64_gap_after_malformed_preamble():
+    normal_a = b"A" * 76
+    short = b"B" * 60
+    normal_c = b"C" * 76
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Subject: attachment\r\n"
+        b"\r\n"
+        b"Content-Ty=\"utf-8\"\r\n"
+        b"\r\n"
+        b"\r\n"
+        + normal_a
+        + b"\r\n"
+        + short
+        + b"\r\n"
+        + normal_c
+        + b"\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.base64_content_gap"
+    )
+
+    assert issue.offset <= damaged.index(short) + len(short) <= issue.end_offset
+    assert issue.strategies == ("preserve_prefix", "emit_partial_suffix")
+    assert generate_eml_plans(damaged, parse_eml(damaged)) == ()
+
+
+def test_diagnosis_locates_unlabelled_base64_record_separator_gap_after_preamble():
+    normal_a = b"A" * 76
+    merged = b"B" * 140
+    normal_c = b"C" * 76
+    final = b"D" * 40
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Subject: attachment\r\n"
+        b"\r\n"
+        b"Content-Ty=\"utf-8\"\r\n"
+        b"\r\n"
+        b"\r\n"
+        + normal_a
+        + b"\r\n"
+        + merged
+        + b"\r\n"
+        + normal_c
+        + b"\r\n"
+        + final
+        + b"\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.base64_record_separator_gap"
+    )
+
+    assert issue.offset <= damaged.index(merged) <= issue.end_offset
+    assert issue.strategies == ("insert_base64_record_separator", "preserve_payload")
+    assert generate_eml_plans(damaged, parse_eml(damaged)) == ()
+
+
+def test_diagnosis_reports_unlabelled_encoded_base64_body():
+    line = b"QUJD" * 19
+    damaged = (
+        b"MIME-Version: 1.0\r\n"
+        b"From: sender@example.test\r\n"
+        b"Subject: encoded body\r\n"
+        b"\r\n"
+        b"\r\n"
+        + line
+        + b"\r\n"
+        + line
+        + b"\r\n"
+        + line[:40]
+        + b"\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.unlabelled_encoded_body"
+    )
+
+    assert issue.offset <= damaged.index(line) <= issue.end_offset
+    assert issue.strategies == ("diagnose_missing_transfer_headers",)
+
+
+def test_diagnosis_reports_unlabelled_base64_body_with_one_anomalous_record():
+    line = b"QUJD" * 19
+    anomalous = (b"REVG" * 25) + b"R"
+    damaged = (
+        b"MIME-Version: 1.0\r\n"
+        b"From: sender@example.test\r\n"
+        b"Subject: encoded body\r\n"
+        b"\r\n"
+        b"\r\n"
+        + b"\r\n".join((line, line, anomalous, line, line))
+        + b"\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.unlabelled_encoded_body"
+    )
+
+    assert issue.offset <= damaged.index(anomalous) <= issue.end_offset
+    assert issue.strategies == ("diagnose_missing_transfer_headers",)
+
+
+def test_diagnosis_reports_unlabelled_quoted_printable_body():
+    damaged = (
+        b"MIME-Version: 1.0\r\n"
+        b"From: sender@example.test\r\n"
+        b"Subject: encoded body\r\n"
+        b"\r\n"
+        b"\r\n"
+        b"hello=20world=\r\n"
+        b"continued=2E line=\r\n"
+        b"third=20line\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.unlabelled_encoded_body"
+    )
+
+    assert issue.offset <= damaged.index(b"hello=20world") <= issue.end_offset
+    assert issue.strategies == ("diagnose_missing_transfer_headers",)
+
+
+def test_diagnosis_reports_unlabelled_quoted_printable_soft_wrapped_body():
+    damaged = (
+        b"MIME-Version: 1.0\r\n"
+        b"From: sender@example.test\r\n"
+        b"Subject: encoded body\r\n"
+        b"\r\n"
+        b"\r\n"
+        b"The bicycle is a simple, efficient, and environmentally friendly invention th=\r\n"
+        b"at changed personal transportation. It is affordable and useful=\r\n"
+        b"for short trips, and beneficial for health. It can also offer knowledge=\r\n"
+        b"and personal meaning.\r\n"
+    )
+
+    issue = next(
+        item
+        for item in diagnose_eml(damaged, parse_eml(damaged))
+        if item.category == "eml.unlabelled_encoded_body"
+    )
+
+    assert issue.offset <= damaged.index(b"The bicycle") <= issue.end_offset
+    assert issue.strategies == ("diagnose_missing_transfer_headers",)
+
+
+def test_unlabelled_encoded_body_diagnosis_ignores_plain_text_near_neighbors():
+    plain = (
+        b"MIME-Version: 1.0\r\n"
+        b"From: sender@example.test\r\n"
+        b"Subject: ordinary body\r\n"
+        b"\r\n"
+        b"\r\n"
+        b"This line mentions AAAAAAAA and BBBBBBBB but is prose.\r\n"
+        b"A single formula line can end with =\r\n"
+        b"without making the whole body quoted printable.\r\n"
+    )
+
+    assert not any(
+        item.category == "eml.unlabelled_encoded_body"
+        for item in diagnose_eml(plain, parse_eml(plain))
+    )
+
+
 def test_validator_enforces_physical_transfer_line_and_literal_byte_rules(tmp_path):
     invalid_sources = {
         "base64-long": b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n" + b"QUJD" * 20 + b"\r\n",

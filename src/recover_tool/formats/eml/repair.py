@@ -7,6 +7,7 @@ from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, File
 from recover_tool.formats.eml.model import EmlStructure, MimePart
 
 _BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
+_HEADER_NAME = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _MAX_ISSUES = 64
 _MAX_PLANS = 3
 _MAX_SOURCE_BYTES = 16 << 20
@@ -59,6 +60,52 @@ def _leaf_parts(part: MimePart) -> tuple[MimePart, ...]:
 def _header(part: MimePart, name: bytes) -> bool:
     wanted = name.lower()
     return any(field.name.lower() == wanted for field in part.headers)
+
+
+def _header_run_after_separator(data: bytes, part: MimePart) -> tuple[int, int] | None:
+    """Find a body-prefix header run that contradicts a prior header separator."""
+    if not part.headers or part.body_offset >= part.body_end_offset:
+        return None
+    fields = 0
+    end_offset = part.body_offset
+    strong_field = False
+    for start, end, line_end in _lines(data, part.body_offset, part.body_end_offset):
+        line = data[start:end]
+        if line[:1] in (b" ", b"\t"):
+            if fields == 0:
+                break
+            end_offset = line_end
+            continue
+        colon = line.find(b":")
+        if colon <= 0 or not _HEADER_NAME.fullmatch(line[:colon]):
+            break
+        name = line[:colon].lower()
+        fields += 1
+        end_offset = line_end
+        strong_field = strong_field or name in {b"received", b"return-path", b"dkim-signature"} or name.startswith(b"x-")
+    if fields < 2 or not strong_field:
+        return None
+    return part.headers[-1].end_offset, end_offset
+
+
+def _merged_transfer_header(data: bytes, part: MimePart) -> tuple[int, int] | None:
+    """Locate an encoded body line joined directly to a transfer header value."""
+    for field in part.headers:
+        if field.name.lower() != b"content-transfer-encoding":
+            continue
+        value = data[field.value_offset : field.value_end_offset]
+        normalized = value.lower()
+        for token in (b"base64", b"quoted-printable", b"quopri"):
+            if not normalized.startswith(token) or len(value) <= len(token):
+                continue
+            suffix = value[len(token) :]
+            if token == b"base64":
+                valid_suffix = re.fullmatch(rb"[A-Za-z0-9+/=]{4,}", suffix) is not None
+            else:
+                valid_suffix = suffix.startswith(b"=") and re.fullmatch(rb"[=0-9A-Fa-f]{3,}", suffix) is not None
+            if valid_suffix:
+                return field.value_offset + len(token), field.value_end_offset
+    return None
 
 
 def _marker_counts(data: bytes) -> dict[bytes, tuple[int, int]]:
@@ -218,6 +265,125 @@ def _base64_gaps(data: bytes, part: MimePart) -> tuple[tuple[int, int, int], ...
     return ((end, line_end, nonempty[index + 1][0]),)
 
 
+def _base64_like_runs(data: bytes, part: MimePart, max_line_length: int) -> tuple[tuple[tuple[int, int, int], ...], ...]:
+    runs: list[tuple[tuple[int, int, int], ...]] = []
+    current: list[tuple[int, int, int]] = []
+    for start, end, line_end in _lines(data, part.body_offset, part.body_end_offset):
+        line = data[start:end]
+        if not line:
+            continue
+        if end - start <= max_line_length and re.fullmatch(rb"[A-Za-z0-9+/]+={0,2}", line) is not None:
+            current.append((start, end, line_end))
+            continue
+        if len(current) >= 3:
+            runs.append(tuple(current))
+        current = []
+    if len(current) >= 3:
+        runs.append(tuple(current))
+    return tuple(runs)
+
+
+def _valid_base64_run_edges(data: bytes, run: tuple[tuple[int, int, int], ...]) -> bool:
+    final_length = run[-1][1] - run[-1][0]
+    if final_length > 76 or final_length % 4:
+        return False
+    return not any(b"=" in data[start:end] for start, end, _ in run[:-1])
+
+
+def _unlabelled_base64_gaps(data: bytes, part: MimePart) -> tuple[tuple[int, int], ...]:
+    if part.transfer_encoding is not None:
+        return ()
+    gaps: list[tuple[int, int]] = []
+    for run in _base64_like_runs(data, part, 76):
+        if not _valid_base64_run_edges(data, run):
+            continue
+        short_indexes = [index for index, (start, end, _) in enumerate(run[:-1]) if end - start < 76]
+        if len(short_indexes) != 1:
+            continue
+        if any(end - start != 76 for index, (start, end, _) in enumerate(run[:-1]) if index not in short_indexes):
+            continue
+        _, end, _ = run[short_indexes[0]]
+        gaps.append((run[0][0], end))
+    return tuple(gaps)
+
+
+def _unlabelled_base64_record_separator_gaps(data: bytes, part: MimePart) -> tuple[tuple[int, int], ...]:
+    if part.transfer_encoding is not None:
+        return ()
+    gaps: list[tuple[int, int]] = []
+    for run in _base64_like_runs(data, part, 152):
+        if not _valid_base64_run_edges(data, run):
+            continue
+        long_indexes = [index for index, (start, end, _) in enumerate(run[:-1]) if end - start > 76]
+        if len(long_indexes) != 1:
+            continue
+        if any(end - start != 76 for index, (start, end, _) in enumerate(run[:-1]) if index not in long_indexes):
+            continue
+        start, end, _ = run[long_indexes[0]]
+        remainder = end - start - 76
+        if 0 < remainder <= 76 and remainder % 4 == 0:
+            gaps.append((start, end))
+    return tuple(gaps)
+
+
+def _strong_unlabelled_base64_shape(data: bytes, lines: list[tuple[int, int, int]]) -> bool:
+    if len(lines) < 5:
+        return False
+    lengths = [end - start for start, end, _ in lines]
+    if any(re.fullmatch(rb"[A-Za-z0-9+/]+={0,2}", data[start:end]) is None for start, end, _ in lines):
+        return False
+    if any(b"=" in data[start:end] for start, end, _ in lines[:-1]):
+        return False
+    final_length = lengths[-1]
+    if final_length > 76 or final_length % 4:
+        return False
+    anomalous = [index for index, length in enumerate(lengths[:-1]) if length != 76]
+    if not anomalous:
+        return True
+    if len(anomalous) != 1:
+        return False
+    anomalous_length = lengths[anomalous[0]]
+    return 76 < anomalous_length <= 152 and sum(length == 76 for length in lengths) >= len(lines) - 1
+
+
+def _strong_unlabelled_quoted_printable_shape(data: bytes, lines: list[tuple[int, int, int]]) -> bool:
+    if len(lines) < 4:
+        return False
+    escapes = 0
+    soft_breaks = 0
+    for start, end, _ in lines:
+        line = data[start:end]
+        if len(line) > 78:
+            return False
+        index = 0
+        while index < len(line):
+            if line[index] != 61:
+                index += 1
+                continue
+            if index == len(line) - 1:
+                soft_breaks += 1
+                break
+            if index + 2 >= len(line) or re.fullmatch(rb"[0-9A-Fa-f]{2}", line[index + 1 : index + 3]) is None:
+                return False
+            escapes += 1
+            index += 3
+    return soft_breaks >= 3 or (soft_breaks >= 1 and escapes >= 2)
+
+
+def _unlabelled_encoded_body(data: bytes, part: MimePart, has_mime_version: bool) -> tuple[int, int, str] | None:
+    if not has_mime_version or part.transfer_encoding is not None or _header(part, b"content-type"):
+        return None
+    lines = [item for item in _lines(data, part.body_offset, part.body_end_offset) if item[1] > item[0]]
+    if len(lines) < 3:
+        return None
+    body = b"\r\n".join(data[start:end] for start, end, _ in lines)
+    if _coherent_base64(body) or _strong_unlabelled_base64_shape(data, lines):
+        return lines[0][0], lines[-1][2], "base64"
+    if _coherent_quoted_printable(body) or _strong_unlabelled_quoted_printable_shape(data, lines):
+        return lines[0][0], lines[-1][2], "quoted-printable"
+    return None
+
+
 def diagnose_eml(data: bytes, structure: EmlStructure) -> tuple[DamageIssue, ...]:
     """Report only byte-local EML damage evidence; no payload is reconstructed."""
     if len(data) > _MAX_SOURCE_BYTES:
@@ -231,13 +397,40 @@ def diagnose_eml(data: bytes, structure: EmlStructure) -> tuple[DamageIssue, ...
         issues.append(_issue(structure.body_offset, structure.body_offset, DamagePrecision.BOUNDED, "eml.missing_multipart_content_type", "repeated MIME delimiter token has no top-level Content-Type", ("insert_inferred_multipart_content_type",)))
     if len(boundary_tokens) > 1 and _declared_boundary(structure.parts[0]) is None:
         issues.append(_issue(structure.body_offset, structure.body_offset, DamagePrecision.BOUNDED, "eml.ambiguous_boundary_evidence", "multiple delimiter tokens independently qualify as a multipart boundary", ("leave_unmodified",)))
+    header_run = _header_run_after_separator(data, structure.parts[0])
+    if header_run is not None:
+        start, end = header_run
+        issues.append(_issue(start, end, DamagePrecision.BOUNDED, "eml.header_run_after_separator", "a run of mail transport headers follows a body separator", ("reclassify_trailing_headers",)))
+    merged_transfer = _merged_transfer_header(data, structure.parts[0])
+    if merged_transfer is not None:
+        start, end = merged_transfer
+        issues.append(_issue(start, end, DamagePrecision.BOUNDED, "eml.merged_transfer_header_body", "a declared transfer encoding token is joined directly to encoded body bytes", ("insert_header_body_separator",)))
     for part in _leaf_parts(structure.parts[0]):
+        if part.transfer_encoding is not None and part.transfer_valid is False:
+            issues.append(_issue(part.body_offset, part.body_end_offset, DamagePrecision.BOUNDED, "eml.invalid_declared_transfer", "the declared transfer encoding cannot strictly decode this body range", ("preserve_prefix", "emit_partial_suffix")))
+        encoded_body = _unlabelled_encoded_body(data, part, b"mime-version" in names)
+        if encoded_body is not None:
+            start, end, encoding = encoded_body
+            detail = (
+                "an unlabelled body is strong Base64-like data with missing transfer headers"
+                if encoding == "base64"
+                else "an unlabelled body is strong quoted-printable-like data with missing transfer headers"
+            )
+            issues.append(_issue(start, end, DamagePrecision.BOUNDED, "eml.unlabelled_encoded_body", detail, ("diagnose_missing_transfer_headers",)))
         terminal_padding = _terminal_base64_padding(data, part)
         if terminal_padding is not None:
             offset, padding = terminal_padding
             issues.append(_issue(offset, offset, DamagePrecision.EXACT, "eml.base64_terminal_padding", "Base64 data ends with an unambiguous missing padding suffix", ("insert_terminal_base64_padding",)))
         for gap_start, gap_end, _ in _base64_gaps(data, part):
             issues.append(_issue(gap_start, gap_end, DamagePrecision.BOUNDED, "eml.base64_content_gap", "a non-final Base64 line is shorter than the surrounding encoded record width", ("preserve_prefix", "emit_partial_suffix")))
+            if len(issues) >= _MAX_ISSUES:
+                break
+        for gap_start, gap_end in _unlabelled_base64_gaps(data, part):
+            issues.append(_issue(gap_start, gap_end, DamagePrecision.BOUNDED, "eml.base64_content_gap", "an unlabelled Base64-like body has one shortened non-final record", ("preserve_prefix", "emit_partial_suffix")))
+            if len(issues) >= _MAX_ISSUES:
+                break
+        for gap_start, gap_end in _unlabelled_base64_record_separator_gaps(data, part):
+            issues.append(_issue(gap_start, gap_end, DamagePrecision.BOUNDED, "eml.base64_record_separator_gap", "an unlabelled Base64-like body has one overlong non-final record", ("insert_base64_record_separator", "preserve_payload")))
             if len(issues) >= _MAX_ISSUES:
                 break
     unique = {(item.offset, item.end_offset, item.category): item for item in issues}

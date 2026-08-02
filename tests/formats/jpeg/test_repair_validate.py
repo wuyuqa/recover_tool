@@ -135,6 +135,36 @@ def test_truncated_dqt_payload_has_bounded_diagnosis_without_guessed_replacement
     )
 
 
+def test_entropy_byte_deletion_has_bounded_decode_diagnosis():
+    clean = baseline_jpeg(size=(32, 24), color=(31, 97, 151))
+    scan = parse_jpeg(clean).scans[0]
+    deletion_offset = scan.entropy_start + 2
+    damaged = clean[:deletion_offset] + clean[deletion_offset + 4 :]
+
+    issues = diagnose_jpeg(damaged, parse_jpeg(damaged))
+
+    assert any(
+        issue.category == "jpeg.entropy_decode_failure"
+        and issue.precision is DamagePrecision.BOUNDED
+        and issue.offset <= deletion_offset <= issue.end_offset
+        for issue in issues
+    )
+
+
+def test_entropy_decode_diagnosis_respects_scan_byte_budget(monkeypatch):
+    clean = baseline_jpeg(size=(32, 24), color=(31, 97, 151))
+
+    import recover_tool.formats.jpeg.coefficients as coefficients
+
+    def unexpected_decode(*args, **kwargs):
+        raise AssertionError("entropy diagnosis must skip scans beyond its byte budget")
+
+    monkeypatch.setattr(jpeg_repair, "_MAX_ENTROPY_DIAGNOSTIC_SCAN_BYTES", 0, raising=False)
+    monkeypatch.setattr(coefficients, "decode_scan_coefficients", unexpected_decode)
+
+    diagnose_jpeg(clean, parse_jpeg(clean))
+
+
 def test_dqt_data_that_resembles_a_marker_does_not_trigger_a_length_repair():
     payload = b"\x00\xff\xc0" + b"\x01" * 62
     dqt = b"\xff\xdb" + (len(payload) + 2).to_bytes(2, "big") + payload

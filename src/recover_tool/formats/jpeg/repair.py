@@ -33,6 +33,8 @@ _MAX_SEARCH_BYTES = 1 << 20
 _MAX_MARKER_HITS = 256
 _MAX_DIAGNOSTIC_ISSUES = 64
 _MAX_EXIF_IFD_ENTRIES = 64
+_MAX_ENTROPY_DIAGNOSTIC_SCAN_BYTES = 16 << 10
+_MAX_ENTROPY_DIAGNOSTIC_MCUS = 1024
 
 # Annex K baseline definitions are the final provenance tier and must still
 # pass complete coefficient checks.
@@ -844,6 +846,116 @@ def _scan_selector_issues(
     return issues
 
 
+def _estimated_scan_mcus(frame: JpegFrame, scan: JpegScan) -> int | None:
+    hmax = max((component.horizontal_sampling for component in frame.components), default=0)
+    vmax = max((component.vertical_sampling for component in frame.components), default=0)
+    if hmax <= 0 or vmax <= 0:
+        return None
+    mcu_columns = (frame.width + 8 * hmax - 1) // (8 * hmax)
+    mcu_rows = (frame.height + 8 * vmax - 1) // (8 * vmax)
+    if len(scan.components) > 1:
+        return mcu_columns * mcu_rows
+    selected = next(
+        (component for component in frame.components if component.component_id == scan.components[0].component_id),
+        None,
+    )
+    if selected is None:
+        return None
+    actual_columns = (frame.width * selected.horizontal_sampling + 8 * hmax - 1) // (8 * hmax)
+    actual_rows = (frame.height * selected.vertical_sampling + 8 * vmax - 1) // (8 * vmax)
+    return actual_columns * actual_rows
+
+
+def _entropy_decode_issues(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> list[DamageIssue]:
+    if limit <= 0:
+        return []
+    from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients, parse_huffman_tables
+
+    issues: list[DamageIssue] = []
+    frames = sorted((frame for frame in structure.frames if frame.valid), key=lambda frame: frame.offset)
+    scans = sorted((scan for scan in structure.scans if scan.valid), key=lambda scan: scan.offset)
+    if not frames or not scans:
+        return issues
+
+    frame_index = 0
+    active_frame: JpegFrame | None = None
+    coefficient_grid = None
+    for scan in scans:
+        while frame_index < len(frames) and frames[frame_index].offset < scan.offset:
+            active_frame = frames[frame_index]
+            frame_index += 1
+        if active_frame is None or active_frame.marker not in {0xC0, 0xC1, 0xC2}:
+            continue
+        if scan.entropy_end - scan.entropy_start > _MAX_ENTROPY_DIAGNOSTIC_SCAN_BYTES:
+            continue
+        estimated_mcus = _estimated_scan_mcus(active_frame, scan)
+        if estimated_mcus is None or estimated_mcus > _MAX_ENTROPY_DIAGNOSTIC_MCUS:
+            continue
+        required_classes = _required_huffman_classes(scan, active_frame)
+        if required_classes is None:
+            continue
+
+        tables: dict[tuple[int, int], object] = {}
+        valid_tables = True
+        for segment in structure.huffman_segments:
+            if segment.offset >= scan.offset:
+                break
+            try:
+                parsed_tables = parse_huffman_tables(segment.payload)
+            except ValueError:
+                valid_tables = False
+                break
+            for table in parsed_tables:
+                tables[(table.table_class, table.table_id)] = table
+        if not valid_tables:
+            continue
+
+        missing_required = False
+        for component in scan.components:
+            if 0 in required_classes and (0, component.dc_table_id) not in tables:
+                missing_required = True
+                break
+            if 1 in required_classes and (1, component.ac_table_id) not in tables:
+                missing_required = True
+                break
+        if missing_required:
+            continue
+
+        trial_grid = decode_scan_coefficients(
+            source[scan.entropy_start : scan.entropy_end],
+            active_frame,
+            scan,
+            tables,
+            structure.restart_interval,
+            prior_grid=coefficient_grid,
+        )
+        outcome = trial_grid.scan_outcomes[-1]
+        if outcome.failure is not None or not outcome.clean_end or not outcome.complete:
+            failure = outcome.failure
+            issue_end = scan.entropy_end if failure is None else min(
+                scan.entropy_end,
+                scan.entropy_start + max(8, failure.raw_byte_offset),
+            )
+            issues.append(
+                _issue(
+                    scan.entropy_start,
+                    issue_end,
+                    DamagePrecision.BOUNDED,
+                    "jpeg.entropy_decode_failure",
+                    failure.detail if failure is not None else "decoded entropy payload is incomplete",
+                    ("preserve_decodable_prefix", "synthesize_missing_mcus"),
+                )
+            )
+            if len(issues) >= limit:
+                break
+        coefficient_grid = trial_grid
+    return issues
+
+
 def diagnose_jpeg(data: bytes, structure: JpegStructure) -> tuple[DamageIssue, ...]:
     """Diagnose JPEG damage from immutable parser records without mutating source bytes."""
     source = data
@@ -863,6 +975,7 @@ def diagnose_jpeg(data: bytes, structure: JpegStructure) -> tuple[DamageIssue, .
     issues.extend(_bounded_length_issues(source, structure, remaining()))
     issues.extend(_table_reference_issues(source, structure, remaining()))
     issues.extend(_scan_selector_issues(source, structure, remaining()))
+    issues.extend(_entropy_decode_issues(source, structure, remaining()))
     unique = {
         (
             issue.offset,
