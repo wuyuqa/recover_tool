@@ -9,6 +9,8 @@ _MAX_STRING_SCAN = 1_048_576
 _MAX_NUMERIC_LEXEME = 64
 _MAX_STREAM_FALLBACK_SCAN = 16_777_216
 _MAX_STREAM_CANDIDATES = 128
+_MAX_CONTINUATION_SCAN = 1_048_576
+_MAX_CONTINUATION_DEPTH = 8
 
 
 def _is_boundary(data: bytes, offset: int) -> bool:
@@ -53,46 +55,119 @@ def _endstream_at(data: bytes, payload_end: int) -> tuple[int, int] | None:
     return None
 
 
-def _fallback_endstream(data: bytes, payload_start: int) -> tuple[int, int] | None:
+def _skip_space_and_comments(data: bytes, offset: int) -> int:
+    while offset < len(data):
+        if data[offset] in _WHITESPACE:
+            offset += 1
+            continue
+        if data[offset] != 0x25 or data.startswith(b"%%EOF", offset):
+            break
+        while offset < len(data) and data[offset] not in (0x0A, 0x0D):
+            offset += 1
+    return offset
+
+
+def _valid_top_level_continuation(data: bytes, offset: int, depth: int) -> bool:
+    offset = _skip_space_and_comments(data, offset)
+    if offset >= len(data):
+        return True
+    for keyword in (b"xref", b"trailer", b"startxref", b"%%EOF"):
+        if data.startswith(keyword, offset) and _is_boundary(data, offset + len(keyword)):
+            return True
+    if depth >= _MAX_CONTINUATION_DEPTH:
+        return False
+    limit = min(len(data), offset + _MAX_CONTINUATION_SCAN)
+    continuation = data[offset:limit]
+    tokens = _tokenize_pdf(continuation, depth + 1)
+    token_end = tokens[-1].end_offset if tokens else 0
+    tokenization_complete = _skip_space_and_comments(continuation, token_end) >= len(continuation)
+    index = 0
+    while index < len(tokens):
+        while index < len(tokens) and tokens[index].kind == "COMMENT":
+            if tokens[index].value == b"%%EOF":
+                return True
+            index += 1
+        if index >= len(tokens):
+            return limit == len(data) and tokenization_complete
+        if tokens[index].value in {b"xref", b"trailer", b"startxref"}:
+            return True
+        if (
+            index + 2 >= len(tokens)
+            or tokens[index].kind != "INTEGER"
+            or tokens[index + 1].kind != "INTEGER"
+            or tokens[index + 2].value != b"obj"
+        ):
+            return False
+        index += 3
+        while index < len(tokens) and tokens[index].value != b"endobj":
+            index += 1
+        if index >= len(tokens):
+            return False
+        index += 1
+    return limit == len(data) and tokenization_complete
+
+
+def _fallback_endstream(data: bytes, payload_start: int, depth: int) -> tuple[int, int] | None:
     limit = min(len(data), payload_start + _MAX_STREAM_FALLBACK_SCAN)
     cursor = payload_start
+    accepted: list[tuple[int, int]] = []
     for _ in range(_MAX_STREAM_CANDIDATES):
         marker = data.find(b"endstream", cursor, limit)
         if marker < 0:
-            return None
+            break
         marker_end = marker + 9
-        if _is_boundary(data, marker - 1) and _is_boundary(data, marker_end):
-            probe = marker_end
-            while probe < len(data) and data[probe] in _WHITESPACE:
-                probe += 1
-            if data.startswith(b"endobj", probe) and _is_boundary(data, probe + 6):
-                return marker, marker_end
+        if marker < payload_start or data[marker - 1] not in (0x0A, 0x0D) or not _is_boundary(data, marker_end):
+            cursor = marker_end
+            continue
+        probe = _skip_space_and_comments(data, marker_end)
+        if data.startswith(b"endobj", probe) and _is_boundary(data, probe + 6):
+            continuation = probe + 6
+            if _valid_top_level_continuation(data, continuation, depth):
+                accepted.append((marker, marker_end))
+                if len(accepted) > 1:
+                    return None
         cursor = marker_end
-    return None
+    return accepted[0] if len(accepted) == 1 else None
 
 
 def _direct_length(tokens: list[PdfToken]) -> int | None:
     depth = 0
+    dictionary_start = None
     for index in range(len(tokens) - 1, -1, -1):
         token = tokens[index]
         if token.kind == "DICT_END":
             depth += 1
         elif token.kind == "DICT_START":
+            if depth == 0:
+                dictionary_start = index
+                break
             depth -= 1
             if depth == 0:
-                dictionary_tokens = tokens[index + 1 :]
-                for item_index, item in enumerate(dictionary_tokens[:-1]):
-                    if item.kind == "NAME" and item.value == b"Length":
-                        value = dictionary_tokens[item_index + 1]
-                        if value.kind == "INTEGER" and len(value.value) <= _MAX_NUMERIC_LEXEME:
-                            length = int(value.value)
-                            return length if length >= 0 else None
-                return None
+                dictionary_start = index
+                break
+    if dictionary_start is not None:
+        depth = 0
+        index = dictionary_start + 1
+        while index < len(tokens):
+            token = tokens[index]
+            if token.kind == "DICT_START":
+                depth += 1
+            elif token.kind == "DICT_END":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and token.kind == "NAME" and token.value == b"Length" and index + 1 < len(tokens):
+                value = tokens[index + 1]
+                if value.kind == "INTEGER" and len(value.value) <= _MAX_NUMERIC_LEXEME:
+                    if index + 3 < len(tokens) and tokens[index + 2].kind == "INTEGER" and tokens[index + 3].value == b"R":
+                        return None
+                    length = int(value.value)
+                    return length if length >= 0 else None
+            index += 1
     return None
 
 
-def tokenize_pdf(data: bytes) -> tuple[PdfToken, ...]:
-    """Tokenize PDF syntax while treating stream payloads as opaque bytes."""
+def _tokenize_pdf(data: bytes, continuation_depth: int) -> tuple[PdfToken, ...]:
     tokens: list[PdfToken] = []
     offset = 0
     while offset < len(data) and len(tokens) < _MAX_TOKENS:
@@ -158,7 +233,7 @@ def tokenize_pdf(data: bytes) -> tuple[PdfToken, ...]:
         length = _direct_length(tokens)
         boundary = _endstream_at(data, payload_start + length) if length is not None and payload_start + length <= len(data) else None
         if boundary is None:
-            boundary = _fallback_endstream(data, payload_start)
+            boundary = _fallback_endstream(data, payload_start, continuation_depth)
         if boundary is None:
             tokens.append(PdfToken("STREAM_DATA", data[payload_start:], payload_start, len(data)))
             break
@@ -174,3 +249,8 @@ def tokenize_pdf(data: bytes) -> tuple[PdfToken, ...]:
         tokens.append(PdfToken("KEYWORD", b"endstream", marker, marker_end))
         offset = marker_end
     return tuple(tokens)
+
+
+def tokenize_pdf(data: bytes) -> tuple[PdfToken, ...]:
+    """Tokenize PDF syntax while treating stream payloads as opaque bytes."""
+    return _tokenize_pdf(data, 0)

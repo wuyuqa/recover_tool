@@ -40,8 +40,13 @@ def detect_pdf(data: bytes) -> FormatEvidence:
 
     if graph.objects:
         evidence.append(Evidence("pdf.object_pair", 0.15, graph.objects[0].offset, "coherent indirect object declaration"))
-    if len(graph.references) >= 2:
-        evidence.append(Evidence("pdf.references", 0.15, graph.references[0].offset, "two or more indirect references"))
+    object_keys = {(obj.number, obj.generation) for obj in graph.objects}
+    resolved_references = tuple(
+        reference for reference in graph.references
+        if (reference.number, reference.generation) in object_keys
+    )
+    if len(resolved_references) >= 2:
+        evidence.append(Evidence("pdf.references", 0.15, resolved_references[0].offset, "two or more resolved indirect references"))
     valid_stream = next((stream for stream in graph.streams if stream.valid), None)
     if valid_stream is not None:
         evidence.append(Evidence("pdf.stream_pair", 0.15, valid_stream.marker_offset, "matched stream and endstream"))
@@ -54,7 +59,7 @@ def detect_pdf(data: bytes) -> FormatEvidence:
     if graph.header_offsets or graph.eof_offsets:
         offset = graph.header_offsets[0] if graph.header_offsets else graph.eof_offsets[0]
         evidence.append(Evidence("pdf.header_eof", 0.10, offset, "PDF header or EOF marker"))
-    if graph.references == ():
+    if not resolved_references:
         conflicts.append(Evidence("pdf.no_graph_edges", -0.15, None, "no indirect-reference graph edges"))
     if graph.header_offsets and not graph.objects:
         conflicts.append(Evidence("pdf.literal_header_only", -0.30, graph.header_offsets[0], "PDF header literal without object structure"))

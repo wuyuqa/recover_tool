@@ -24,6 +24,9 @@ class PdfReference:
     generation: int
     offset: int
     end_offset: int
+    container_number: int | None = None
+    decoded_offset: int | None = None
+    decoded_end_offset: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +54,9 @@ class PdfObject:
     stream: PdfStream | None
     container_number: int | None = None
     standalone: bool = True
+    decoded_offset: int | None = None
+    decoded_end_offset: int | None = None
+    container_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +67,10 @@ class PdfXrefEntry:
     in_use: bool
     source_offset: int
     matches_object: bool | None
+    compressed: bool = False
+    object_stream_number: int | None = None
+    object_index: int | None = None
+    decoded_source_offset: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
