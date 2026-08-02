@@ -83,6 +83,35 @@ def test_missing_length_stream_followed_by_ordinary_object_is_recoverable():
     assert graph.objects[0].stream is not None and graph.objects[0].stream.valid
 
 
+def test_stream_fallback_candidate_bound_exhaustion_keeps_payload_opaque():
+    rejected_candidates = b"\nendstreamX" * 127
+    data = (
+        b"1 0 obj << /Other 1 >>\nstream\npayload\n"
+        b"endstream\nendobj\nxref\n99 0 obj <<>> endobj\n"
+        + rejected_candidates
+        + b"\nendstream\nendobj"
+    )
+
+    graph = parse_pdf(data)
+
+    assert 99 not in {obj.number for obj in graph.objects}
+    assert any(issue.category == "unmatched_stream" for issue in graph.issues)
+
+
+def test_stream_fallback_scan_range_exhaustion_keeps_payload_opaque():
+    data = (
+        b"1 0 obj << /Other 1 >>\nstream\npayload\n"
+        b"endstream\nendobj\nxref\n99 0 obj <<>> endobj\n"
+        + b"A" * 16_777_216
+        + b"\nendstream\nendobj"
+    )
+
+    graph = parse_pdf(data)
+
+    assert 99 not in {obj.number for obj in graph.objects}
+    assert any(issue.category == "unmatched_stream" for issue in graph.issues)
+
+
 def test_nested_dictionary_length_is_not_used_as_stream_length():
     data = b"1 0 obj << /Nested << /Length 3 >> >>\nstream\nabcdef\nendstream\nendobj"
 
@@ -111,6 +140,21 @@ def test_indirect_length_cannot_select_a_fake_stream_boundary():
     payload = b"123456789\nendstream\nendobj\n99 0 obj <<>> endobj\nmore"
     data = (
         b"1 0 obj << /Length 9 0 R >>\nstream\n"
+        + payload
+        + b"\nendstream\nendobj"
+    )
+
+    graph = parse_pdf(data)
+
+    assert 99 not in {obj.number for obj in graph.objects}
+    assert graph.objects[0].stream is not None
+    assert graph.objects[0].stream.decoded == payload
+
+
+def test_comment_separated_indirect_length_cannot_select_a_fake_boundary():
+    payload = b"123456789\nendstream\nendobj\n99 0 obj <<>> endobj\nmore"
+    data = (
+        b"1 0 obj << /Length 9 % generation follows\n0 % reference marker follows\nR >>\nstream\n"
         + payload
         + b"\nendstream\nendobj"
     )

@@ -114,7 +114,7 @@ def _fallback_endstream(data: bytes, payload_start: int, depth: int) -> tuple[in
     for _ in range(_MAX_STREAM_CANDIDATES):
         marker = data.find(b"endstream", cursor, limit)
         if marker < 0:
-            break
+            return accepted[0] if limit == len(data) and len(accepted) == 1 else None
         marker_end = marker + 9
         if marker < payload_start or data[marker - 1] not in (0x0A, 0x0D) or not _is_boundary(data, marker_end):
             cursor = marker_end
@@ -127,7 +127,7 @@ def _fallback_endstream(data: bytes, payload_start: int, depth: int) -> tuple[in
                 if len(accepted) > 1:
                     return None
         cursor = marker_end
-    return accepted[0] if len(accepted) == 1 else None
+    return None
 
 
 def _direct_length(tokens: list[PdfToken]) -> int | None:
@@ -159,8 +159,15 @@ def _direct_length(tokens: list[PdfToken]) -> int | None:
             elif depth == 0 and token.kind == "NAME" and token.value == b"Length" and index + 1 < len(tokens):
                 value = tokens[index + 1]
                 if value.kind == "INTEGER" and len(value.value) <= _MAX_NUMERIC_LEXEME:
-                    if index + 3 < len(tokens) and tokens[index + 2].kind == "INTEGER" and tokens[index + 3].value == b"R":
-                        return None
+                    generation_index = index + 2
+                    while generation_index < len(tokens) and tokens[generation_index].kind == "COMMENT":
+                        generation_index += 1
+                    if generation_index < len(tokens) and tokens[generation_index].kind == "INTEGER":
+                        marker_index = generation_index + 1
+                        while marker_index < len(tokens) and tokens[marker_index].kind == "COMMENT":
+                            marker_index += 1
+                        if marker_index < len(tokens) and tokens[marker_index].value == b"R":
+                            return None
                     length = int(value.value)
                     return length if length >= 0 else None
             index += 1
