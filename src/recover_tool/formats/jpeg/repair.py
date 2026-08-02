@@ -1,0 +1,1609 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from itertools import islice, product
+from math import gcd, isqrt
+
+from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType, PatchOp, PatchOpKind, PatchPlan
+from recover_tool.formats.jpeg.model import JpegFrame, JpegScan, JpegStructure
+from recover_tool.formats.jpeg.parse import parse_jpeg
+
+_SOF_MARKERS = {
+    0xC0,
+    0xC1,
+    0xC2,
+    0xC3,
+    0xC5,
+    0xC6,
+    0xC7,
+    0xC9,
+    0xCA,
+    0xCB,
+    0xCD,
+    0xCE,
+    0xCF,
+}
+_LEGAL_MARKERS = {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8), *range(0xE0, 0xF0), 0xDB, 0xC4, 0xCC, 0xDC, 0xDD, 0xDE, 0xDF, 0xDA, 0xFE, *_SOF_MARKERS}
+_GRAMMAR_MARKERS = {0xDB, 0xC4, 0xDD, 0xDA, *_SOF_MARKERS}
+_STANDALONE_MARKERS = {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8)}
+_PASSTHROUGH_LENGTH_MARKERS = {*range(0xE0, 0xF0), 0xCC, 0xDC, 0xDE, 0xDF, 0xFE}
+_MAX_SUSPECT_SEGMENTS = 32
+_MAX_SEARCH_BYTES = 1 << 20
+_MAX_MARKER_HITS = 256
+_MAX_DIAGNOSTIC_ISSUES = 64
+_MAX_EXIF_IFD_ENTRIES = 64
+_MAX_ENTROPY_DIAGNOSTIC_SCAN_BYTES = 16 << 10
+_MAX_ENTROPY_DIAGNOSTIC_MCUS = 1024
+
+# Annex K baseline definitions are the final provenance tier and must still
+# pass complete coefficient checks.
+_ANNEX_K_TABLE_DEFINITIONS = {
+    (0, 0): bytes.fromhex("0000010501010101010100000000000000000102030405060708090a0b"),
+    (1, 0): bytes.fromhex(
+        "100002010303020403050504040000017d"
+        "01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a"
+        "161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a"
+        "737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9ba"
+        "c2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+    ),
+    (0, 1): bytes.fromhex("0100030101010101010101010000000000000102030405060708090a0b"),
+    (1, 1): bytes.fromhex(
+        "1100020102040403040705040400010277"
+        "000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a"
+        "162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a"
+        "737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9ba"
+        "c2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _App1Metadata:
+    exact_pairs: tuple[tuple[int, int], ...]
+    thumbnail_ratio: tuple[int, int] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _TiffField:
+    field_type: int
+    count: int
+    value: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceHuffmanDefinition:
+    order: int
+    offset: int
+    table: object
+
+
+@dataclass(frozen=True, slots=True)
+class _HuffmanCandidate:
+    provenance_tier: int
+    rank: tuple[object, ...]
+    source_offset: int
+    source_table_id: int
+    table: object
+
+
+def _parse_exif_app1(payload: bytes) -> _App1Metadata | None:
+    """Parse bounded classic Exif TIFF metadata without decoding image pixels."""
+    if not payload.startswith(b"Exif\x00\x00"):
+        return None
+    tiff = payload[6:]
+    if len(tiff) < 8 or tiff[:2] not in {b"II", b"MM"}:
+        return None
+    byte_order = "little" if tiff[:2] == b"II" else "big"
+
+    def read_u16(offset: int) -> int | None:
+        if offset < 0 or offset + 2 > len(tiff):
+            return None
+        return int.from_bytes(tiff[offset : offset + 2], byte_order)
+
+    def read_u32(offset: int) -> int | None:
+        if offset < 0 or offset + 4 > len(tiff):
+            return None
+        return int.from_bytes(tiff[offset : offset + 4], byte_order)
+
+    if read_u16(2) != 42:
+        return None
+    ifd0_offset = read_u32(4)
+    if ifd0_offset is None or ifd0_offset < 8:
+        return None
+
+    type_widths = {
+        1: 1,
+        2: 1,
+        3: 2,
+        4: 4,
+        5: 8,
+        6: 1,
+        7: 1,
+        8: 2,
+        9: 4,
+        10: 8,
+        11: 4,
+        12: 8,
+        13: 4,
+    }
+    visited: set[int] = set()
+
+    def parse_ifd(offset: int) -> tuple[dict[int, _TiffField], int] | None:
+        if offset in visited or len(visited) >= 3:
+            return None
+        visited.add(offset)
+        count = read_u16(offset)
+        if count is None or count > _MAX_EXIF_IFD_ENTRIES:
+            return None
+        end = offset + 2 + count * 12 + 4
+        if end > len(tiff):
+            return None
+        fields: dict[int, _TiffField] = {}
+        for index in range(count):
+            entry = offset + 2 + index * 12
+            tag = read_u16(entry)
+            field_type = read_u16(entry + 2)
+            item_count = read_u32(entry + 4)
+            if tag is None or field_type is None or item_count is None or item_count == 0:
+                continue
+            width = type_widths.get(field_type)
+            if width is None:
+                continue
+            size = item_count * width
+            if size > 65536:
+                continue
+            if size <= 4:
+                value = tiff[entry + 8 : entry + 8 + size]
+            else:
+                value_offset = read_u32(entry + 8)
+                if value_offset is None or value_offset + size > len(tiff):
+                    continue
+                value = tiff[value_offset : value_offset + size]
+            fields.setdefault(tag, _TiffField(field_type, item_count, value))
+        next_offset = read_u32(offset + 2 + count * 12)
+        return fields, next_offset or 0
+
+    def scalar(field: _TiffField | None, *, pointer: bool = False) -> int | None:
+        accepted = {4, 13} if pointer else {3, 4}
+        if field is None or field.count != 1 or field.field_type not in accepted:
+            return None
+        width = 2 if field.field_type == 3 else 4
+        if len(field.value) != width:
+            return None
+        value = int.from_bytes(field.value, byte_order)
+        if pointer:
+            return value if value > 0 else None
+        return value if 1 <= value <= 65535 else None
+
+    parsed_ifd0 = parse_ifd(ifd0_offset)
+    if parsed_ifd0 is None:
+        return None
+    ifd0, ifd1_offset = parsed_ifd0
+    orientation = scalar(ifd0.get(0x0112))
+    if orientation not in range(1, 9):
+        orientation = 1
+    swap = orientation in {5, 6, 7, 8}
+
+    exact_pairs: list[tuple[int, int]] = []
+    exif_pointer = scalar(ifd0.get(0x8769), pointer=True)
+    if exif_pointer is not None:
+        parsed_exif = parse_ifd(exif_pointer)
+        if parsed_exif is not None:
+            exif_fields, _ = parsed_exif
+            width = scalar(exif_fields.get(0xA002))
+            height = scalar(exif_fields.get(0xA003))
+            if width is not None and height is not None:
+                exact_pairs.append((height, width) if swap else (width, height))
+    width = scalar(ifd0.get(0x0100))
+    height = scalar(ifd0.get(0x0101))
+    if width is not None and height is not None:
+        pair = (height, width) if swap else (width, height)
+        if pair not in exact_pairs:
+            exact_pairs.append(pair)
+
+    thumbnail_ratio: tuple[int, int] | None = None
+    if ifd1_offset:
+        parsed_ifd1 = parse_ifd(ifd1_offset)
+        if parsed_ifd1 is not None:
+            ifd1, _ = parsed_ifd1
+            offset = scalar(ifd1.get(0x0201), pointer=True)
+            length = scalar(ifd1.get(0x0202), pointer=True)
+            if offset is not None and length is not None and length <= 65536 and offset + length <= len(tiff):
+                thumbnail = tiff[offset : offset + length]
+                thumbnail_structure = parse_jpeg(thumbnail)
+                thumbnail_frame = next((frame for frame in thumbnail_structure.frames if frame.valid), None)
+                if thumbnail_frame is not None:
+                    ratio_width, ratio_height = thumbnail_frame.width, thumbnail_frame.height
+                    if swap:
+                        ratio_width, ratio_height = ratio_height, ratio_width
+                    divisor = gcd(ratio_width, ratio_height)
+                    thumbnail_ratio = (ratio_width // divisor, ratio_height // divisor)
+    return _App1Metadata(tuple(exact_pairs), thumbnail_ratio)
+
+
+@dataclass(slots=True)
+class _DiscoveryBudget:
+    suspect_segments: int = 0
+    search_bytes: int = 0
+    marker_hits: int = 0
+
+    def claim_suspect(self) -> bool:
+        if self.suspect_segments >= _MAX_SUSPECT_SEGMENTS:
+            return False
+        self.suspect_segments += 1
+        return True
+
+    def bounded_search_end(self, start: int, end: int) -> int:
+        remaining = _MAX_SEARCH_BYTES - self.search_bytes
+        if remaining <= 0 or end <= start:
+            return start
+        bounded_end = min(end, start + remaining)
+        self.search_bytes += bounded_end - start
+        return bounded_end
+
+    def consume_span(self, length: int) -> bool:
+        if length < 0 or self.search_bytes + length > _MAX_SEARCH_BYTES:
+            return False
+        self.search_bytes += length
+        return True
+
+    def remaining_search_bytes(self) -> int:
+        return max(0, _MAX_SEARCH_BYTES - self.search_bytes)
+
+    def claim_marker_hit(self) -> bool:
+        if self.marker_hits >= _MAX_MARKER_HITS:
+            return False
+        self.marker_hits += 1
+        return True
+
+
+def _issue(
+    offset: int,
+    end_offset: int,
+    precision: DamagePrecision,
+    category: str,
+    detail: str,
+    strategies: tuple[str, ...],
+) -> DamageIssue:
+    return DamageIssue(
+        file_type=FileType.JPEG,
+        offset=offset,
+        end_offset=end_offset,
+        precision=precision,
+        category=category,
+        severity=2,
+        evidence=(Evidence(category, -0.15, offset, detail),),
+        strategies=strategies,
+    )
+
+
+def _valid_dqt(payload: bytes) -> bool:
+    offset = 0
+    tables = 0
+    while offset < len(payload):
+        selector = payload[offset]
+        precision = selector >> 4
+        table_id = selector & 0x0F
+        if precision not in (0, 1) or table_id > 3:
+            return False
+        table_end = offset + 1 + 64 * (precision + 1)
+        if table_end > len(payload):
+            return False
+        value_width = 2 if precision else 1
+        for value_offset in range(offset + 1, table_end, value_width):
+            if int.from_bytes(payload[value_offset : value_offset + value_width], "big") == 0:
+                return False
+        offset = table_end
+        tables += 1
+    return tables > 0 and offset == len(payload)
+
+
+def _dqt_table_ids(payload: bytes) -> tuple[int, ...]:
+    if not _valid_dqt(payload):
+        return ()
+    table_ids: list[int] = []
+    offset = 0
+    while offset < len(payload):
+        selector = payload[offset]
+        table_ids.append(selector & 0x0F)
+        offset += 1 + 64 * ((selector >> 4) + 1)
+    return tuple(table_ids)
+
+
+def _valid_dht(payload: bytes) -> bool:
+    offset = 0
+    tables = 0
+    while offset < len(payload):
+        if offset + 17 > len(payload):
+            return False
+        selector = payload[offset]
+        if selector >> 4 > 1 or selector & 0x0F > 3:
+            return False
+        table_class = selector >> 4
+        counts = payload[offset + 1 : offset + 17]
+        symbol_count = sum(counts)
+        table_end = offset + 17 + symbol_count
+        if symbol_count == 0 or table_end > len(payload):
+            return False
+        slots = 1
+        for count in counts:
+            slots = (slots << 1) - count
+            if slots <= 0:
+                return False
+        symbols = payload[offset + 17 : table_end]
+        if len(set(symbols)) != len(symbols):
+            return False
+        for symbol in symbols:
+            if table_class == 0:
+                if symbol > 15:
+                    return False
+            elif symbol not in (0x00, 0xF0) and not (1 <= (symbol & 0x0F) <= 14):
+                return False
+        offset = table_end
+        tables += 1
+    return tables > 0 and offset == len(payload)
+
+
+def _dht_table_ids(payload: bytes) -> tuple[tuple[int, int], ...]:
+    if not _valid_dht(payload):
+        return ()
+    table_ids: list[tuple[int, int]] = []
+    offset = 0
+    while offset < len(payload):
+        selector = payload[offset]
+        table_ids.append((selector >> 4, selector & 0x0F))
+        offset += 17 + sum(payload[offset + 1 : offset + 17])
+    return tuple(table_ids)
+
+
+def _valid_sof(marker: int, payload: bytes) -> bool:
+    if len(payload) < 6:
+        return False
+    precision = payload[0]
+    height = int.from_bytes(payload[1:3], "big")
+    width = int.from_bytes(payload[3:5], "big")
+    count = payload[5]
+    if len(payload) != 6 + 3 * count or not (1 <= count <= 4) or not width or not height:
+        return False
+    if marker == 0xC0 and precision != 8:
+        return False
+    if marker in {0xC1, 0xC2} and precision not in (8, 12):
+        return False
+    if marker not in {0xC0, 0xC1, 0xC2} and not (2 <= precision <= 16):
+        return False
+    components = payload[6:]
+    component_ids = components[::3]
+    return len(set(component_ids)) == count and all(
+        1 <= components[index + 1] >> 4 <= 4
+        and 1 <= (components[index + 1] & 0x0F) <= 4
+        and components[index + 2] <= 3
+        for index in range(0, len(components), 3)
+    )
+
+
+def _valid_sos(payload: bytes) -> bool:
+    if not payload:
+        return False
+    count = payload[0]
+    if not (1 <= count <= 4) or len(payload) != 1 + 2 * count + 3:
+        return False
+    components = payload[1 : 1 + 2 * count]
+    component_ids = components[::2]
+    if len(set(component_ids)) != count or any(selector >> 4 > 3 or selector & 0x0F > 3 for selector in components[1::2]):
+        return False
+    spectral_start, spectral_end, approximation = payload[-3:]
+    successive_high = approximation >> 4
+    successive_low = approximation & 0x0F
+    if successive_high > 13 or successive_low > 13:
+        return False
+    sequential = spectral_start == 0 and spectral_end == 63 and approximation == 0
+    progressive = (
+        (spectral_start == 0 and spectral_end == 0)
+        or (1 <= spectral_start <= spectral_end <= 63 and count == 1)
+    ) and (successive_high == 0 or successive_high == successive_low + 1)
+    return sequential or progressive
+
+
+def _valid_payload(marker: int, payload: bytes) -> bool:
+    if marker == 0xDB:
+        return _valid_dqt(payload)
+    if marker == 0xC4:
+        return _valid_dht(payload)
+    if marker in _SOF_MARKERS:
+        return _valid_sof(marker, payload)
+    if marker == 0xDA:
+        return _valid_sos(payload)
+    if marker == 0xDD:
+        return len(payload) == 2
+    return False
+
+
+def _marker_layout(source: bytes, marker_offset: int) -> tuple[int, int] | None:
+    if marker_offset < 0 or marker_offset >= len(source) or source[marker_offset] != 0xFF:
+        return None
+    code_offset = marker_offset
+    while code_offset < len(source) and source[code_offset] == 0xFF:
+        code_offset += 1
+    if code_offset >= len(source) or source[code_offset] not in _LEGAL_MARKERS:
+        return None
+    return code_offset, source[code_offset]
+
+
+def _segment_fields(source: bytes, marker_offset: int) -> tuple[int, int, int] | None:
+    layout = _marker_layout(source, marker_offset)
+    if layout is None:
+        return None
+    code_offset, marker = layout
+    length_offset = code_offset + 1
+    payload_start = length_offset + 2
+    return marker, length_offset, payload_start
+
+
+def _future_marker_is_plausible(
+    source: bytes,
+    marker_offset: int,
+    code_offset: int | None = None,
+) -> bool:
+    if code_offset is None:
+        fields = _segment_fields(source, marker_offset)
+        if fields is None:
+            return False
+        marker, length_offset, payload_start = fields
+    else:
+        if (
+            marker_offset < 0
+            or marker_offset >= len(source)
+            or source[marker_offset] != 0xFF
+            or code_offset <= marker_offset
+            or code_offset >= len(source)
+            or source[code_offset] not in _LEGAL_MARKERS
+        ):
+            return False
+        marker = source[code_offset]
+        length_offset = code_offset + 1
+        payload_start = length_offset + 2
+    if marker in _STANDALONE_MARKERS:
+        return True
+    if payload_start > len(source):
+        return False
+    length = int.from_bytes(source[length_offset:payload_start], "big")
+    end_offset = length_offset + length
+    if length < 2 or end_offset > len(source):
+        return False
+    payload = source[payload_start:end_offset]
+    return _valid_payload(marker, payload) or marker in _PASSTHROUGH_LENGTH_MARKERS
+
+
+def _candidate_marker_offsets(
+    source: bytes,
+    start: int,
+    end: int,
+    budget: _DiscoveryBudget,
+) -> Iterator[int]:
+    bounded_end = budget.bounded_search_end(start, end)
+    offset = source.find(b"\xff", start, bounded_end)
+    while offset >= 0:
+        code_offset = offset
+        # The first fill byte identifies the marker boundary even when the
+        # declared segment end falls within the FF fill run.
+        extension_limit = min(
+            len(source),
+            bounded_end + budget.remaining_search_bytes(),
+        )
+        while code_offset < extension_limit and source[code_offset] == 0xFF:
+            code_offset += 1
+        if code_offset >= extension_limit:
+            budget.consume_span(max(0, extension_limit - bounded_end))
+            return
+        if not budget.consume_span(max(0, code_offset + 1 - bounded_end)):
+            return
+        if not budget.claim_marker_hit():
+            return
+        if _future_marker_is_plausible(source, offset, code_offset):
+            yield offset
+        offset = source.find(b"\xff", code_offset + 1, bounded_end)
+
+
+def _declared_length(source: bytes, marker_offset: int) -> tuple[int, int] | None:
+    fields = _segment_fields(source, marker_offset)
+    if fields is None:
+        return None
+    _, length_offset, payload_start = fields
+    if payload_start > len(source):
+        return None
+    return length_offset, int.from_bytes(source[length_offset:payload_start], "big")
+
+
+def _length_mismatch_candidates(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int | None = None,
+) -> tuple[tuple[int, int], ...]:
+    if limit is not None and limit <= 0:
+        return ()
+    candidate_limit = _MAX_SUSPECT_SEGMENTS if limit is None else min(limit, _MAX_SUSPECT_SEGMENTS)
+    candidates: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    budget = _DiscoveryBudget()
+
+    for segment in structure.segments:
+        if len(candidates) >= candidate_limit:
+            break
+        if segment.length is None or segment.marker not in _GRAMMAR_MARKERS:
+            continue
+        if _valid_payload(segment.marker, segment.payload):
+            continue
+        if not budget.claim_suspect():
+            break
+        fields = _segment_fields(source, segment.offset)
+        if fields is None:
+            continue
+        marker, _, payload_start = fields
+        for next_offset in _candidate_marker_offsets(source, payload_start, segment.end_offset, budget):
+            candidate = (segment.offset, next_offset)
+            if candidate in seen or not _valid_payload(marker, source[payload_start:next_offset]):
+                continue
+            seen.add(candidate)
+            candidates.append(candidate)
+            break
+
+    for parser_issue in structure.issues:
+        if len(candidates) >= candidate_limit:
+            break
+        if parser_issue.category != "invalid_segment_length" or not budget.claim_suspect():
+            continue
+        fields = _segment_fields(source, parser_issue.offset)
+        if fields is None:
+            continue
+        marker, _, payload_start = fields
+        next_offset = parser_issue.end_offset
+        candidate = (parser_issue.offset, next_offset)
+        span_length = next_offset - payload_start
+        if marker not in _GRAMMAR_MARKERS or candidate in seen:
+            continue
+        if not budget.consume_span(span_length):
+            continue
+        resolved_offset = next(
+            _candidate_marker_offsets(
+                source,
+                next_offset,
+                min(len(source), next_offset + 1),
+                budget,
+            ),
+            None,
+        )
+        if (
+            resolved_offset == next_offset
+            and _valid_payload(marker, source[payload_start:next_offset])
+        ):
+            seen.add(candidate)
+            candidates.append(candidate)
+    return tuple(candidates)
+
+
+def _bounded_length_issues(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> list[DamageIssue]:
+    if limit <= 0:
+        return []
+    issues: list[DamageIssue] = []
+    candidate_ends = dict(
+        _length_mismatch_candidates(
+            source,
+            structure,
+            limit=min(limit, _MAX_SUSPECT_SEGMENTS),
+        )
+    )
+    ordered_segments = sorted(structure.segments, key=lambda segment: segment.offset)
+    unparsed_header_ends = {
+        segment.offset: following.offset
+        for segment, following in zip(ordered_segments, ordered_segments[1:])
+        if segment.marker in _GRAMMAR_MARKERS - {0xDA}
+        and segment.length is not None
+        and _valid_payload(segment.marker, segment.payload)
+        and segment.end_offset < following.offset
+    }
+    suspect_count = 0
+    for parser_issue in structure.issues:
+        if len(issues) >= limit or suspect_count >= _MAX_SUSPECT_SEGMENTS:
+            break
+        if parser_issue.category != "invalid_segment_length":
+            continue
+        suspect_count += 1
+        declared = _declared_length(source, parser_issue.offset)
+        if declared is not None and declared[1] < 2:
+            length_offset = declared[0]
+            issues.append(
+                _issue(
+                    length_offset,
+                    length_offset + 2,
+                    DamagePrecision.EXACT,
+                    "jpeg.invalid_marker_length",
+                    "declared marker length is smaller than its mandatory length field",
+                    ("replace_determined_length",),
+                )
+            )
+        else:
+            issues.append(
+                _issue(
+                    parser_issue.offset,
+                    parser_issue.end_offset,
+                    DamagePrecision.BOUNDED,
+                    "jpeg.segment_length_mismatch",
+                    "declared marker length cannot be reconciled with the resynchronized marker stream",
+                    ("resynchronize_at_next_marker",),
+                )
+            )
+
+    for segment in structure.segments:
+        if len(issues) >= limit or suspect_count >= _MAX_SUSPECT_SEGMENTS:
+            break
+        if segment.length is None or segment.marker not in _GRAMMAR_MARKERS:
+            continue
+        payload_valid = _valid_payload(segment.marker, segment.payload)
+        unparsed_end = unparsed_header_ends.get(segment.offset)
+        if payload_valid and unparsed_end is None:
+            continue
+        suspect_count += 1
+        next_offset = candidate_ends.get(segment.offset)
+        issues.append(
+            _issue(
+                segment.offset,
+                next_offset if next_offset is not None else unparsed_end or segment.end_offset,
+                DamagePrecision.BOUNDED,
+                "jpeg.segment_length_mismatch",
+                (
+                    "declared marker length overlaps the next grammar-valid marker"
+                    if next_offset is not None
+                    else "locally valid payload is followed by unparsed header bytes"
+                    if unparsed_end is not None
+                    else "parsed segment payload does not satisfy the marker's internal grammar"
+                ),
+                (("replace_inferred_length",) if next_offset is not None else ("inspect_segment_payload",)),
+            )
+        )
+    return issues
+
+
+def _scans_with_latest_frame(structure: JpegStructure) -> Iterator[tuple[JpegScan, JpegFrame | None]]:
+    frames = sorted(structure.frames, key=lambda frame: frame.offset)
+    frame_index = 0
+    latest_frame: JpegFrame | None = None
+    for scan in sorted(structure.scans, key=lambda item: item.offset):
+        while frame_index < len(frames) and frames[frame_index].offset < scan.offset:
+            frame = frames[frame_index]
+            latest_frame = frame if frame.valid else None
+            frame_index += 1
+        yield scan, latest_frame
+
+
+def _required_huffman_classes(scan: JpegScan, frame: JpegFrame | None) -> tuple[int, ...] | None:
+    if not (1 <= len(scan.components) <= 4) or len(set(scan.component_ids)) != len(scan.components):
+        return None
+    if any(component.dc_table_id > 3 or component.ac_table_id > 3 for component in scan.components):
+        return None
+    approximation_valid = (
+        scan.successive_high <= 13
+        and scan.successive_low <= 13
+        and (scan.successive_high == 0 or scan.successive_high == scan.successive_low + 1)
+    )
+    sequential = (
+        scan.spectral_start == 0
+        and scan.spectral_end == 63
+        and scan.successive_high == scan.successive_low == 0
+    )
+    progressive_dc = scan.spectral_start == scan.spectral_end == 0 and approximation_valid
+    progressive_ac = (
+        1 <= scan.spectral_start <= scan.spectral_end <= 63
+        and len(scan.components) == 1
+        and approximation_valid
+    )
+    if frame is None:
+        if sequential:
+            return (0, 1)
+        if progressive_dc:
+            return () if scan.successive_high else (0,)
+        if progressive_ac:
+            return (1,)
+        return None
+    if frame.marker in {0xC0, 0xC1}:
+        return (0, 1) if sequential else None
+    if frame.marker == 0xC2:
+        if progressive_dc:
+            return () if scan.successive_high else (0,)
+        if progressive_ac:
+            return (1,)
+    return None
+
+
+def _payload_start(source: bytes, marker_offset: int) -> int | None:
+    fields = _segment_fields(source, marker_offset)
+    return fields[2] if fields is not None else None
+
+
+def _table_reference_issues(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> list[DamageIssue]:
+    if limit <= 0:
+        return []
+    issues: list[DamageIssue] = []
+    quantization_segments = sorted(structure.quantization_segments, key=lambda segment: segment.offset)
+    huffman_segments = sorted(structure.huffman_segments, key=lambda segment: segment.offset)
+    quantization_ids: set[int] = set()
+    huffman_ids: set[tuple[int, int]] = set()
+    quantization_index = 0
+    huffman_index = 0
+
+    for scan, frame in _scans_with_latest_frame(structure):
+        if len(issues) >= limit:
+            break
+        while (
+            quantization_index < len(quantization_segments)
+            and quantization_segments[quantization_index].offset < scan.offset
+        ):
+            quantization_ids.update(_dqt_table_ids(quantization_segments[quantization_index].payload))
+            quantization_index += 1
+        while (
+            huffman_index < len(huffman_segments)
+            and huffman_segments[huffman_index].offset < scan.offset
+        ):
+            huffman_ids.update(_dht_table_ids(huffman_segments[huffman_index].payload))
+            huffman_index += 1
+
+        required_classes = _required_huffman_classes(scan, frame)
+        if required_classes is None:
+            continue
+        if frame is not None:
+            frame_payload_start = _payload_start(source, frame.offset)
+            frame_components = {
+                component.component_id: (index, component)
+                for index, component in enumerate(frame.components)
+            }
+            for scan_component in scan.components:
+                frame_entry = frame_components.get(scan_component.component_id)
+                if frame_entry is None:
+                    continue
+                index, frame_component = frame_entry
+                if frame_component.quantization_table_id in quantization_ids:
+                    continue
+                offset = (
+                    frame.offset
+                    if frame_payload_start is None
+                    else frame_payload_start + 8 + index * 3
+                )
+                issues.append(
+                    _issue(
+                        offset,
+                        offset + 1,
+                        DamagePrecision.EXACT,
+                        "jpeg.missing_quantization_table_reference",
+                        "frame component references a quantization table not defined before this scan",
+                        ("supply_existing_table_only",),
+                    )
+                )
+                if len(issues) >= limit:
+                    return issues
+
+        scan_payload_start = _payload_start(source, scan.offset)
+        for index, component in enumerate(scan.components):
+            selector_offset = scan.offset if scan_payload_start is None else scan_payload_start + 2 + index * 2
+            references = {
+                0: (component.dc_table_id, "dc"),
+                1: (component.ac_table_id, "ac"),
+            }
+            for table_class in required_classes:
+                table_id, label = references[table_class]
+                if (table_class, table_id) in huffman_ids:
+                    continue
+                issues.append(
+                    _issue(
+                        selector_offset,
+                        selector_offset + 1,
+                        DamagePrecision.EXACT,
+                        "jpeg.missing_huffman_table_reference",
+                        f"scan component references a missing preceding {label} Huffman table",
+                        ("supply_existing_table_only",),
+                    )
+                )
+                if len(issues) >= limit:
+                    return issues
+    return issues
+
+
+def _scan_selector_issues(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> list[DamageIssue]:
+    if limit <= 0:
+        return []
+    issues: list[DamageIssue] = []
+    for scan, frame in _scans_with_latest_frame(structure):
+        if frame is None:
+            continue
+        scan_payload_start = _payload_start(source, scan.offset)
+        for index, component in enumerate(scan.components):
+            if component.component_id in frame.component_ids:
+                continue
+            offset = scan.offset if scan_payload_start is None else scan_payload_start + 1 + index * 2
+            issues.append(
+                _issue(
+                    offset,
+                    offset + 1,
+                    DamagePrecision.EXACT,
+                    "jpeg.invalid_sos_component_selector",
+                    "scan references a component absent from the latest preceding valid frame",
+                    ("retain_original_component_selectors",),
+                )
+            )
+            if len(issues) >= limit:
+                return issues
+    return issues
+
+
+def _estimated_scan_mcus(frame: JpegFrame, scan: JpegScan) -> int | None:
+    hmax = max((component.horizontal_sampling for component in frame.components), default=0)
+    vmax = max((component.vertical_sampling for component in frame.components), default=0)
+    if hmax <= 0 or vmax <= 0:
+        return None
+    mcu_columns = (frame.width + 8 * hmax - 1) // (8 * hmax)
+    mcu_rows = (frame.height + 8 * vmax - 1) // (8 * vmax)
+    if len(scan.components) > 1:
+        return mcu_columns * mcu_rows
+    selected = next(
+        (component for component in frame.components if component.component_id == scan.components[0].component_id),
+        None,
+    )
+    if selected is None:
+        return None
+    actual_columns = (frame.width * selected.horizontal_sampling + 8 * hmax - 1) // (8 * hmax)
+    actual_rows = (frame.height * selected.vertical_sampling + 8 * vmax - 1) // (8 * vmax)
+    return actual_columns * actual_rows
+
+
+def _entropy_decode_issues(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> list[DamageIssue]:
+    if limit <= 0:
+        return []
+    from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients, parse_huffman_tables
+
+    issues: list[DamageIssue] = []
+    frames = sorted((frame for frame in structure.frames if frame.valid), key=lambda frame: frame.offset)
+    scans = sorted((scan for scan in structure.scans if scan.valid), key=lambda scan: scan.offset)
+    if not frames or not scans:
+        return issues
+
+    frame_index = 0
+    active_frame: JpegFrame | None = None
+    coefficient_grid = None
+    for scan in scans:
+        while frame_index < len(frames) and frames[frame_index].offset < scan.offset:
+            active_frame = frames[frame_index]
+            frame_index += 1
+        if active_frame is None or active_frame.marker not in {0xC0, 0xC1, 0xC2}:
+            continue
+        if scan.entropy_end - scan.entropy_start > _MAX_ENTROPY_DIAGNOSTIC_SCAN_BYTES:
+            continue
+        estimated_mcus = _estimated_scan_mcus(active_frame, scan)
+        if estimated_mcus is None or estimated_mcus > _MAX_ENTROPY_DIAGNOSTIC_MCUS:
+            continue
+        required_classes = _required_huffman_classes(scan, active_frame)
+        if required_classes is None:
+            continue
+
+        tables: dict[tuple[int, int], object] = {}
+        valid_tables = True
+        for segment in structure.huffman_segments:
+            if segment.offset >= scan.offset:
+                break
+            try:
+                parsed_tables = parse_huffman_tables(segment.payload)
+            except ValueError:
+                valid_tables = False
+                break
+            for table in parsed_tables:
+                tables[(table.table_class, table.table_id)] = table
+        if not valid_tables:
+            continue
+
+        missing_required = False
+        for component in scan.components:
+            if 0 in required_classes and (0, component.dc_table_id) not in tables:
+                missing_required = True
+                break
+            if 1 in required_classes and (1, component.ac_table_id) not in tables:
+                missing_required = True
+                break
+        if missing_required:
+            continue
+
+        trial_grid = decode_scan_coefficients(
+            source[scan.entropy_start : scan.entropy_end],
+            active_frame,
+            scan,
+            tables,
+            structure.restart_interval,
+            prior_grid=coefficient_grid,
+        )
+        outcome = trial_grid.scan_outcomes[-1]
+        if outcome.failure is not None or not outcome.clean_end or not outcome.complete:
+            failure = outcome.failure
+            issue_end = scan.entropy_end if failure is None else min(
+                scan.entropy_end,
+                scan.entropy_start + max(8, failure.raw_byte_offset),
+            )
+            issues.append(
+                _issue(
+                    scan.entropy_start,
+                    issue_end,
+                    DamagePrecision.BOUNDED,
+                    "jpeg.entropy_decode_failure",
+                    failure.detail if failure is not None else "decoded entropy payload is incomplete",
+                    ("preserve_decodable_prefix", "synthesize_missing_mcus"),
+                )
+            )
+            if len(issues) >= limit:
+                break
+        coefficient_grid = trial_grid
+    return issues
+
+
+def diagnose_jpeg(data: bytes, structure: JpegStructure) -> tuple[DamageIssue, ...]:
+    """Diagnose JPEG damage from immutable parser records without mutating source bytes."""
+    source = data
+    issues: list[DamageIssue] = list(structure.issues[:_MAX_DIAGNOSTIC_ISSUES])
+
+    def remaining() -> int:
+        return _MAX_DIAGNOSTIC_ISSUES - len(issues)
+
+    if remaining() and not source.startswith(b"\xff\xd8"):
+        issues.append(
+            _issue(0, 0, DamagePrecision.EXACT, "jpeg.missing_soi", "SOI marker is absent at the source start", ("insert_soi",))
+        )
+    if remaining() and not source.endswith(b"\xff\xd9"):
+        issues.append(
+            _issue(len(source), len(source), DamagePrecision.EXACT, "jpeg.missing_eoi", "EOI marker is absent", ("append_eoi",))
+        )
+    issues.extend(_bounded_length_issues(source, structure, remaining()))
+    issues.extend(_table_reference_issues(source, structure, remaining()))
+    issues.extend(_scan_selector_issues(source, structure, remaining()))
+    issues.extend(_entropy_decode_issues(source, structure, remaining()))
+    unique = {
+        (
+            issue.offset,
+            issue.end_offset,
+            issue.precision,
+            issue.category,
+            tuple(evidence.detail for evidence in issue.evidence),
+        ): issue
+        for issue in issues[:_MAX_DIAGNOSTIC_ISSUES]
+    }
+    ordered = sorted(
+        unique.values(),
+        key=lambda issue: (
+            issue.offset,
+            issue.end_offset,
+            issue.category,
+            issue.precision.value,
+            tuple(evidence.detail for evidence in issue.evidence),
+        ),
+    )
+    return tuple(ordered[:_MAX_DIAGNOSTIC_ISSUES])
+
+
+def _plan(
+    operations: tuple[PatchOp, ...],
+    assumptions: tuple[str, ...],
+    name: str,
+    source_length: int,
+) -> PatchPlan:
+    operations = tuple(sorted(operations, key=lambda operation: (operation.offset, operation.delete_length)))
+    changed = sum(operation.delete_length for operation in operations)
+    inserted = sum(len(operation.data) for operation in operations)
+    return PatchPlan(
+        name=name,
+        operations=operations,
+        assumptions=assumptions,
+        estimated_cost=float(changed + inserted),
+        source_preservation=max(0.0, 1.0 - changed / max(1, source_length)),
+    )
+
+
+def generate_jpeg_plans(data: bytes, structure: JpegStructure, max_candidates: int = 3) -> tuple[PatchPlan, ...]:
+    """Return bounded offset patches, ordered with exact marker repairs before inference."""
+    if max_candidates <= 0:
+        return ()
+    source = data
+    exact_operations: list[PatchOp] = []
+    if not source.startswith(b"\xff\xd8"):
+        exact_operations.append(PatchOp(PatchOpKind.INSERT, 0, 0, b"\xff\xd8", "restore missing SOI marker"))
+    if not source.endswith(b"\xff\xd9"):
+        exact_operations.append(PatchOp(PatchOpKind.INSERT, len(source), 0, b"\xff\xd9", "restore missing EOI marker"))
+
+    plans: list[PatchPlan] = []
+    exact = tuple(exact_operations)
+    if exact:
+        plans.append(_plan(exact, (), "jpeg.exact_marker_repair", len(source)))
+    remaining_candidates = max_candidates - len(plans)
+    if remaining_candidates <= 0:
+        return tuple(plans)
+    for marker_offset, next_offset in _length_mismatch_candidates(
+        source,
+        structure,
+        limit=remaining_candidates,
+    ):
+        declared = _declared_length(source, marker_offset)
+        if declared is None:
+            continue
+        length_offset, _ = declared
+        corrected_length = next_offset - length_offset
+        if not (2 <= corrected_length <= 0xFFFF):
+            continue
+        operation = PatchOp(
+            PatchOpKind.REPLACE,
+            length_offset,
+            2,
+            corrected_length.to_bytes(2, "big"),
+            "replace length determined by the next grammar-valid marker",
+        )
+        plans.append(
+            _plan(
+                exact + (operation,),
+                ("segment length inferred from a subsequent grammar-valid marker",),
+                "jpeg.inferred_segment_length_repair",
+                len(source),
+            )
+        )
+        if len(plans) >= max_candidates:
+            break
+    return tuple(plans[:max_candidates])
+
+
+def _valid_dimension_pair(value: object, *, maximum: int = 65535) -> tuple[int, int] | None:
+    if not isinstance(value, tuple) or len(value) != 2:
+        return None
+    first, second = value
+    if (
+        isinstance(first, bool)
+        or isinstance(second, bool)
+        or not isinstance(first, int)
+        or not isinstance(second, int)
+        or not 1 <= first <= maximum
+        or not 1 <= second <= maximum
+    ):
+        return None
+    return first, second
+
+
+def _dimension_candidate_better(
+    left: tuple[int, int, int, int, int, int, int, int, int],
+    right: tuple[int, int, int, int, int, int, int, int, int],
+) -> bool:
+    left_numerator, left_denominator, left_ratio_index = left[6:]
+    right_numerator, right_denominator, right_ratio_index = right[6:]
+    cross_left = left_numerator * right_denominator
+    cross_right = right_numerator * left_denominator
+    if cross_left != cross_right:
+        return cross_left < cross_right
+    if left_ratio_index != right_ratio_index:
+        return left_ratio_index < right_ratio_index
+    return left[:6] < right[:6]
+
+
+def recover_dimension_candidates(
+    exact_metadata: tuple[int, int] | None,
+    thumbnail_ratio: tuple[int, int] | None,
+    mcu_count: int,
+    sampling: tuple[int, int],
+    limit: int = 3,
+) -> tuple[tuple[int, int], ...]:
+    """Return deterministic dimensions consistent with an exact MCU geometry."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        return ()
+    effective_limit = min(limit, 3)
+    if isinstance(mcu_count, bool) or not isinstance(mcu_count, int) or mcu_count < 1:
+        return ()
+    valid_sampling = _valid_dimension_pair(sampling, maximum=4)
+    if valid_sampling is None:
+        return ()
+    hmax, vmax = valid_sampling
+    mcu_width = 8 * hmax
+    mcu_height = 8 * vmax
+    maximum_mcus = ((65535 + mcu_width - 1) // mcu_width) * ((65535 + mcu_height - 1) // mcu_height)
+    if mcu_count > maximum_mcus:
+        return ()
+
+    exact = _valid_dimension_pair(exact_metadata)
+    if exact is not None:
+        width, height = exact
+        if (
+            (width + mcu_width - 1) // mcu_width
+            * ((height + mcu_height - 1) // mcu_height)
+            == mcu_count
+        ):
+            return (exact,)
+
+    ratio = _valid_dimension_pair(thumbnail_ratio, maximum=2**31 - 1)
+    if ratio is not None:
+        divisor = gcd(*ratio)
+        ratios = ((ratio[0] // divisor, ratio[1] // divisor),)
+    else:
+        ratios = ((4, 3), (3, 2), (16, 9), (1, 1))
+
+    best: list[tuple[int, int, int, int, int, int, int, int, int]] = []
+
+    def consider(width: int, height: int, columns: int, rows: int, wx: int, hy: int) -> None:
+        ratio_score: tuple[int, int, int] | None = None
+        for ratio_index, (ratio_width, ratio_height) in enumerate(ratios):
+            numerator = abs(width * ratio_height - height * ratio_width)
+            denominator = height * ratio_width
+            candidate_score = (numerator, denominator, ratio_index)
+            if ratio_score is None:
+                ratio_score = candidate_score
+                continue
+            current = (width, height, columns, rows, wx, hy, *candidate_score)
+            selected = (width, height, columns, rows, wx, hy, *ratio_score)
+            if _dimension_candidate_better(current, selected):
+                ratio_score = candidate_score
+        assert ratio_score is not None
+        candidate = (width, height, columns, rows, wx, hy, *ratio_score)
+        for index, existing in enumerate(best):
+            if existing[:2] == candidate[:2]:
+                if _dimension_candidate_better(candidate, existing):
+                    best[index] = candidate
+                break
+        else:
+            best.append(candidate)
+        for index in range(1, len(best)):
+            cursor = index
+            while cursor > 0 and _dimension_candidate_better(best[cursor], best[cursor - 1]):
+                best[cursor - 1], best[cursor] = best[cursor], best[cursor - 1]
+                cursor -= 1
+        if len(best) > effective_limit:
+            best.pop()
+
+    for columns in range(1, isqrt(mcu_count) + 1):
+        if mcu_count % columns:
+            continue
+        rows = mcu_count // columns
+        grids = ((columns, rows),) if columns == rows else ((columns, rows), (rows, columns))
+        for grid_columns, grid_rows in grids:
+            minimum_width = (grid_columns - 1) * mcu_width + 1
+            minimum_height = (grid_rows - 1) * mcu_height + 1
+            if minimum_width > 65535 or minimum_height > 65535:
+                continue
+            for wx in range(1, min(mcu_width, 65535 - minimum_width + 1) + 1):
+                width = minimum_width + wx - 1
+                for hy in range(1, min(mcu_height, 65535 - minimum_height + 1) + 1):
+                    height = minimum_height + hy - 1
+                    consider(width, height, grid_columns, grid_rows, wx, hy)
+
+    return tuple((candidate[0], candidate[1]) for candidate in best)
+
+
+def _recoverable_exif_frame(
+    data: bytes,
+    structure: JpegStructure,
+    frame: JpegFrame,
+) -> tuple[JpegFrame, tuple[PatchOp, ...], tuple[str, ...]] | None:
+    if frame.valid:
+        return frame, (), ()
+    if frame.marker not in {0xC0, 0xC1, 0xC2} or (frame.width > 0 and frame.height > 0):
+        return None
+    if (
+        not 1 <= len(frame.components) <= 4
+        or len(set(component.component_id for component in frame.components)) != len(frame.components)
+        or any(
+            not 1 <= component.horizontal_sampling <= 4
+            or not 1 <= component.vertical_sampling <= 4
+            or component.quantization_table_id > 3
+            for component in frame.components
+        )
+    ):
+        return None
+    if (frame.marker == 0xC0 and frame.precision != 8) or (
+        frame.marker in {0xC1, 0xC2} and frame.precision not in {8, 12}
+    ):
+        return None
+    payload_start = _payload_start(data, frame.offset)
+    if payload_start is None or payload_start + 5 > len(data):
+        return None
+    for segment in structure.segments:
+        if segment.offset >= frame.offset or segment.marker != 0xE1:
+            continue
+        metadata = _parse_exif_app1(segment.payload)
+        if metadata is None:
+            continue
+        for width, height in metadata.exact_pairs:
+            operations = (
+                PatchOp(
+                    PatchOpKind.REPLACE,
+                    payload_start + 1,
+                    2,
+                    height.to_bytes(2, "big"),
+                    "restore SOF height from exact Exif dimensions",
+                ),
+                PatchOp(
+                    PatchOpKind.REPLACE,
+                    payload_start + 3,
+                    2,
+                    width.to_bytes(2, "big"),
+                    "restore SOF width from exact Exif dimensions",
+                ),
+            )
+            return (
+                replace(frame, width=width, height=height, valid=True),
+                operations,
+                ("exact Exif dimensions used to restore invalid SOF",),
+            )
+    return None
+
+
+def generate_hard_jpeg_plans(
+    data: bytes,
+    structure: JpegStructure,
+    max_candidates: int = 3,
+) -> tuple[PatchPlan, ...]:
+    """Generate bounded coefficient-domain repairs without invoking a pixel codec."""
+    if max_candidates <= 0:
+        return ()
+    candidate_limit = min(max_candidates, 3)
+    plans = list(generate_jpeg_plans(data, structure, max_candidates=candidate_limit))
+
+    from recover_tool.formats.jpeg.coefficients import (
+        HuffmanTable,
+        build_huffman_table,
+        decode_scan_coefficients,
+        encode_scan_coefficients,
+        parse_huffman_tables,
+    )
+
+    frame_entries: list[tuple[JpegFrame, tuple[PatchOp, ...], tuple[str, ...]]] = []
+    for source_frame in structure.frames:
+        recovered = _recoverable_exif_frame(data, structure, source_frame)
+        if recovered is not None:
+            frame_entries.append(recovered)
+    frames = sorted(frame_entries, key=lambda item: item[0].offset)
+    scans = sorted((scan for scan in structure.scans if scan.valid), key=lambda scan: scan.offset)
+    if not frames or not scans:
+        return tuple(plans)
+
+    frame_index = 0
+    active_frame: JpegFrame | None = None
+    active_frame_operations: tuple[PatchOp, ...] = ()
+    active_frame_assumptions: tuple[str, ...] = ()
+    selected_frame_operations: dict[tuple[int, int], PatchOp] = {}
+    selected_frame_assumptions: list[str] = []
+    scan_contexts: list[tuple[JpegScan, JpegFrame, dict[tuple[int, int], HuffmanTable]]] = []
+    surviving_definitions: list[_SourceHuffmanDefinition] = []
+    try:
+        for segment in structure.huffman_segments:
+            for table in parse_huffman_tables(segment.payload):
+                surviving_definitions.append(
+                    _SourceHuffmanDefinition(len(surviving_definitions), segment.offset, table)
+                )
+    except ValueError:
+        return tuple(plans)
+    definition_uses: dict[int, set[tuple[int, int | None]]] = {}
+    for source_scan in scans:
+        required = _required_huffman_classes(source_scan, None)
+        if required is None:
+            continue
+        active_definitions: dict[tuple[int, int], _SourceHuffmanDefinition] = {}
+        for definition in surviving_definitions:
+            if definition.offset >= source_scan.offset:
+                break
+            table = definition.table
+            active_definitions[(table.table_class, table.table_id)] = definition
+        for component in source_scan.components:
+            if 0 in required:
+                key = (0, component.dc_table_id)
+                definition = active_definitions.get(key)
+                if definition is not None:
+                    definition_uses.setdefault(definition.order, set()).add(
+                        (source_scan.offset, source_scan.frame_marker)
+                    )
+            if 1 in required:
+                key = (1, component.ac_table_id)
+                definition = active_definitions.get(key)
+                if definition is not None:
+                    definition_uses.setdefault(definition.order, set()).add(
+                        (source_scan.offset, source_scan.frame_marker)
+                    )
+    injected_tables: dict[tuple[int, int], HuffmanTable] = {}
+    dht_insertions: dict[int, dict[tuple[int, int], HuffmanTable]] = {}
+    dht_assumptions: list[str] = []
+    coefficient_grid = None
+    try:
+        for scan in scans:
+            while frame_index < len(frames) and frames[frame_index][0].offset < scan.offset:
+                active_frame, active_frame_operations, active_frame_assumptions = frames[frame_index]
+                frame_index += 1
+            if active_frame is None or active_frame.marker not in {0xC0, 0xC1, 0xC2}:
+                return tuple(plans)
+            for operation in active_frame_operations:
+                selected_frame_operations[(operation.offset, operation.delete_length)] = operation
+            for assumption in active_frame_assumptions:
+                if assumption not in selected_frame_assumptions:
+                    selected_frame_assumptions.append(assumption)
+            tables = dict(injected_tables)
+            for segment in structure.huffman_segments:
+                if segment.offset >= scan.offset:
+                    break
+                for table in parse_huffman_tables(segment.payload):
+                    tables[(table.table_class, table.table_id)] = table
+            required_classes = _required_huffman_classes(scan, active_frame)
+            if required_classes is None:
+                return tuple(plans)
+            primary_component = max(
+                active_frame.components,
+                key=lambda component: component.horizontal_sampling * component.vertical_sampling,
+            )
+            missing_target_components: dict[tuple[int, int], list[bool]] = {}
+            for scan_component in scan.components:
+                table_ids = {0: scan_component.dc_table_id, 1: scan_component.ac_table_id}
+                for table_class in required_classes:
+                    target = (table_class, table_ids[table_class])
+                    if target in tables:
+                        continue
+                    frame_component = next(
+                        (component for component in active_frame.components if component.component_id == scan_component.component_id),
+                        None,
+                    )
+                    if frame_component is None:
+                        return tuple(plans)
+                    missing_target_components.setdefault(target, []).append(
+                        frame_component.component_id == primary_component.component_id
+                    )
+
+            missing_targets: list[tuple[tuple[int, int], tuple[_HuffmanCandidate, ...]]] = []
+            for target, primary_components in missing_target_components.items():
+                candidates: list[_HuffmanCandidate] = []
+                # Tier 1: the same selector's surviving definitions, nearest source first.
+                same_key = [
+                    definition
+                    for definition in surviving_definitions
+                    if (definition.table.table_class, definition.table.table_id) == target
+                ]
+                same_key.sort(
+                    key=lambda definition: (
+                        0 if definition.offset < scan.offset else 1,
+                        abs(scan.offset - definition.offset),
+                        definition.offset,
+                        definition.table.table_id,
+                        bytes(definition.table.counts) + bytes(definition.table.symbols),
+                    )
+                )
+                for definition in same_key:
+                    fingerprint = bytes(definition.table.counts) + bytes(definition.table.symbols)
+                    candidates.append(
+                        _HuffmanCandidate(
+                            0,
+                            (
+                                0,
+                                0 if definition.offset < scan.offset else 1,
+                                abs(scan.offset - definition.offset),
+                                definition.offset,
+                                definition.table.table_id,
+                                fingerprint,
+                            ),
+                            definition.offset,
+                            definition.table.table_id,
+                            definition.table,
+                        )
+                    )
+
+                # Tier 2: definitions actually selected by another compatible scan.
+                for definition in surviving_definitions:
+                    uses = definition_uses.get(definition.order, ())
+                    if not any(
+                        source_offset != scan.offset and source_marker == scan.frame_marker
+                        for source_offset, source_marker in uses
+                    ):
+                        continue
+                    if definition.table.table_class != target[0]:
+                        continue
+                    fingerprint = bytes(definition.table.counts) + bytes(definition.table.symbols)
+                    candidates.append(
+                        _HuffmanCandidate(
+                            1,
+                            (1, definition.offset, definition.table.table_id, fingerprint),
+                            definition.offset,
+                            definition.table.table_id,
+                            definition.table,
+                        )
+                    )
+
+                # Tier 3: both Annex K tables, luminance first for the primary component.
+                primary = any(primary_components)
+                annex_ids = (0, 1) if primary else (1, 0)
+                for annex_rank, annex_id in enumerate(annex_ids):
+                    annex_payload = _ANNEX_K_TABLE_DEFINITIONS.get((target[0], annex_id))
+                    if annex_payload is None:
+                        continue
+                    remapped = bytes([(target[0] << 4) | target[1]]) + annex_payload[1:]
+                    annex_table = build_huffman_table(remapped)
+                    fingerprint = bytes(annex_table.counts) + bytes(annex_table.symbols)
+                    candidates.append(
+                        _HuffmanCandidate(
+                            2,
+                            (2, annex_rank, annex_id, fingerprint),
+                            -1,
+                            annex_id,
+                            annex_table,
+                        )
+                    )
+                # Deduplicate by table content, retaining the strongest provenance.
+                deduplicated: dict[tuple[tuple[int, ...], tuple[int, ...]], _HuffmanCandidate] = {}
+                for candidate in sorted(candidates, key=lambda item: item.rank):
+                    fingerprint = (tuple(candidate.table.counts), tuple(candidate.table.symbols))
+                    deduplicated.setdefault(fingerprint, candidate)
+                ranked = tuple(sorted(deduplicated.values(), key=lambda item: item.rank)[:64])
+                if not ranked:
+                    return tuple(plans)
+                missing_targets.append((target, ranked))
+            configurations: list[dict[tuple[int, int], _HuffmanCandidate]] = []
+            if not missing_targets:
+                configurations.append({})
+            else:
+                for combination in islice(
+                    product(*(candidates for _, candidates in missing_targets)), 64
+                ):
+                    configurations.append(
+                        {
+                            target: candidate
+                            for (target, _), candidate in zip(missing_targets, combination)
+                        }
+                    )
+            best_grid = None
+            best_tables = None
+            best_config = None
+            best_score = None
+            best_provenance = None
+            for configuration in configurations:
+                trial_tables = dict(tables)
+                for target, candidate in configuration.items():
+                    trial_tables[target] = candidate.table
+                trial_grid = decode_scan_coefficients(
+                    data[scan.entropy_start : scan.entropy_end],
+                    active_frame,
+                    scan,
+                    trial_tables,
+                    structure.restart_interval,
+                    prior_grid=coefficient_grid,
+                )
+                outcome = trial_grid.scan_outcomes[-1]
+                score = (
+                    outcome.preserved_mcus == outcome.expected_mcus,
+                    outcome.failure is None,
+                    outcome.clean_end,
+                    outcome.complete,
+                    outcome.preserved_mcus,
+                    -outcome.synthetic_mcus,
+                )
+                provenance = tuple(configuration[target].rank for target, _ in missing_targets)
+                if (
+                    best_score is None
+                    or score > best_score
+                    or (score == best_score and (best_provenance is None or provenance < best_provenance))
+                ):
+                    best_score = score
+                    best_provenance = provenance
+                    best_grid = trial_grid
+                    best_tables = trial_tables
+                    best_config = configuration
+            if best_grid is None or best_tables is None or best_config is None:
+                return tuple(plans)
+            if missing_targets and not (
+                best_grid.scan_outcomes[-1].failure is None
+                and best_grid.scan_outcomes[-1].clean_end
+                and best_grid.scan_outcomes[-1].preserved_mcus == best_grid.scan_outcomes[-1].expected_mcus
+            ):
+                return tuple(plans)
+            for target, selected_candidate in best_config.items():
+                source_offset = selected_candidate.source_offset
+                selected_table = selected_candidate.table
+                tables[target] = selected_table
+                injected_tables[target] = selected_table
+                dht_insertions.setdefault(scan.offset, {})[target] = selected_table
+                if selected_candidate.provenance_tier == 0:
+                    assumption = (
+                        f"copied same-key surviving Huffman table class {target[0]} selector "
+                        f"{selected_candidate.source_table_id} from offset {source_offset} after bounded structural validation"
+                    )
+                elif selected_candidate.provenance_tier == 1:
+                    assumption = (
+                        f"copied process-compatible scan-selected Huffman table class {target[0]} selector "
+                        f"{selected_candidate.source_table_id} from offset {source_offset} to selector {target[1]} "
+                        "after bounded structural validation"
+                    )
+                else:
+                    assumption = (
+                        f"Annex K Huffman fallback mapped to selector {target[1]} after bounded structural validation"
+                    )
+                if assumption not in dht_assumptions:
+                    dht_assumptions.append(assumption)
+            coefficient_grid = best_grid
+            scan_contexts.append((scan, active_frame, dict(tables)))
+    except (KeyError, ValueError):
+        return tuple(plans)
+    if coefficient_grid is None:
+        return tuple(plans)
+
+    operations: list[PatchOp] = list(selected_frame_operations.values())
+    hard_specific_operations = bool(operations or dht_insertions)
+    for insertion_offset, definitions in dht_insertions.items():
+        payload = b"".join(
+            bytes([(table_class << 4) | table_id]) + bytes(table.counts) + bytes(table.symbols)
+            for (table_class, table_id), table in sorted(definitions.items())
+        )
+        if len(payload) + 2 > 0xFFFF:
+            return tuple(plans)
+        operations.append(
+            PatchOp(
+                PatchOpKind.INSERT,
+                insertion_offset,
+                0,
+                b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload,
+                "clone a surviving Huffman table under the selector referenced by SOS",
+            )
+        )
+    if not data.startswith(b"\xff\xd8"):
+        operations.append(PatchOp(PatchOpKind.INSERT, 0, 0, b"\xff\xd8", "restore missing SOI marker"))
+    assumptions: list[str] = [
+        "quantized DCT coefficients preserved without pixel-domain re-encoding",
+        *selected_frame_assumptions,
+        *dht_assumptions,
+    ]
+    for scan, frame, tables in scan_contexts:
+        try:
+            encoded = encode_scan_coefficients(
+                coefficient_grid,
+                frame,
+                scan,
+                tables,
+                structure.restart_interval,
+            )
+        except (KeyError, ValueError):
+            return tuple(plans)
+        original = data[scan.entropy_start : scan.entropy_end]
+        if encoded != original:
+            hard_specific_operations = True
+            operations.append(
+                PatchOp(
+                    PatchOpKind.REPLACE,
+                    scan.entropy_start,
+                    scan.entropy_end - scan.entropy_start,
+                    encoded,
+                    "replace entropy data with coefficient-domain recovery output",
+                )
+            )
+    if not data.endswith(b"\xff\xd9"):
+        operations.append(PatchOp(PatchOpKind.INSERT, len(data), 0, b"\xff\xd9", "restore missing EOI marker"))
+    outcomes = coefficient_grid.scan_outcomes
+    preserved = sum(outcome.preserved_mcus for outcome in outcomes)
+    synthetic = sum(outcome.synthetic_mcus for outcome in outcomes)
+    assumptions.append(f"preserved MCU count: {preserved}")
+    if synthetic:
+        assumptions.append(f"synthetic neutral MCU contributions: {synthetic}")
+    if any(outcome.failure is not None for outcome in outcomes) and not structure.restart_interval:
+        assumptions.append("unsynchronized suffix replaced only after the last fully decoded MCU")
+    if operations and hard_specific_operations:
+        hard_plan = _plan(
+            tuple(operations),
+            tuple(assumptions),
+            "jpeg.coefficient_recovery",
+            len(data),
+        )
+        if len(plans) >= candidate_limit:
+            plans = plans[: max(0, candidate_limit - 1)]
+        plans.append(hard_plan)
+    return tuple(plans[:candidate_limit])

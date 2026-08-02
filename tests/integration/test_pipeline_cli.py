@@ -1,0 +1,608 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import recover_tool.pipeline as pipeline
+from recover_tool.cli import main
+from recover_tool.core.model import DecisionState, FileType
+from recover_tool.pipeline import RecoveryConfig, _run_validator, recover_batch, recover_one
+from tests.builders.eml import multipart_eml
+from tests.builders.jpeg import baseline_jpeg
+from tests.builders.pdf import minimal_pdf
+
+
+def _damaged_jpeg() -> bytes:
+    return baseline_jpeg(size=(16, 16), color=(10, 20, 30))[2:-2]
+
+
+def _slow_single_worker(*args, **kwargs) -> None:
+    time.sleep(5)
+
+
+def _cleanup_failure_single_worker(source, destinations, config, deadline, connection) -> None:
+    temporary_root = Path(source).parent / "cleanup-probe"
+    temporary_root.mkdir(exist_ok=True)
+
+    class CleanupFailureDirectory:
+        def __init__(self, prefix: str) -> None:
+            self.name = str(temporary_root)
+
+        def cleanup(self) -> None:
+            raise PermissionError("open validator handle")
+
+    pipeline.TemporaryDirectory = CleanupFailureDirectory
+    pipeline._worker_entry(source, destinations, config, deadline, connection)
+
+
+def _progress_then_slow_worker(source, destinations, config, deadline, connection) -> None:
+    artifact = pipeline.read_source(Path(source), config.max_bytes)
+    detection, warnings = pipeline._detect(artifact.data)
+    payload = pipeline._audit_payload(
+        Path(source),
+        artifact.size,
+        artifact.sha256,
+        detection,
+        {},
+        (),
+        (),
+        None,
+        None,
+        None,
+        warnings,
+    )
+    connection.send(("progress", pipeline.serialize_audit(payload)))
+    time.sleep(5)
+
+
+def _result_then_slow_worker(source, destinations, config, deadline, connection) -> None:
+    artifact = pipeline.read_source(Path(source), config.max_bytes)
+    detection, warnings = pipeline._detect(artifact.data)
+    audit_json = pipeline.serialize_audit(
+        pipeline._audit_payload(
+            Path(source),
+            artifact.size,
+            artifact.sha256,
+            detection,
+            {},
+            (),
+            (),
+            None,
+            None,
+            None,
+            warnings,
+        )
+    )
+    outcome = pipeline.RecoveryOutcome(
+        Path(source),
+        FileType.UNKNOWN,
+        DecisionState.FINAL_UNKNOWN,
+        None,
+        destinations.audit_path,
+        None,
+        warnings,
+    )
+    connection.send(("result", pipeline._WorkerResult(outcome, audit_json, None)))
+    time.sleep(5)
+
+
+def test_random_filename_does_not_change_detection_or_repair(tmp_path: Path):
+    damaged = _damaged_jpeg()
+    first = tmp_path / "01_6"
+    second = tmp_path / "random.bin"
+    first.write_bytes(damaged)
+    second.write_bytes(damaged)
+    config = RecoveryConfig(per_file_seconds=20, max_bytes=16 * 1024 * 1024, max_candidates=3)
+
+    out1 = recover_one(first, tmp_path / "out1", config)
+    out2 = recover_one(second, tmp_path / "out2", config)
+
+    assert out1.file_type == out2.file_type == FileType.JPEG
+    assert out1.selected_sha256 == out2.selected_sha256
+    assert out1.output_path is not None and out2.output_path is not None
+    assert out1.output_path.read_bytes() == out2.output_path.read_bytes()
+    assert first.read_bytes() == second.read_bytes() == damaged
+
+
+def test_output_name_is_assigned_only_after_type_decision(tmp_path: Path):
+    damaged = _damaged_jpeg()
+    numeric = tmp_path / "7"
+    arbitrary = tmp_path / "a bad_name.bin"
+    numeric.write_bytes(damaged)
+    arbitrary.write_bytes(damaged)
+    config = RecoveryConfig(per_file_seconds=20)
+
+    numeric_outcome = recover_one(numeric, tmp_path / "numeric-out", config)
+    arbitrary_outcome = recover_one(arbitrary, tmp_path / "arbitrary-out", config)
+
+    assert numeric_outcome.output_path is not None
+    assert arbitrary_outcome.output_path is not None
+    assert numeric_outcome.output_path.name == "07.jpg"
+    assert arbitrary_outcome.output_path.name == "a_bad_name.jpg"
+    assert numeric_outcome.file_type is arbitrary_outcome.file_type is FileType.JPEG
+
+
+@pytest.mark.parametrize(
+    ("name", "damaged", "expected_type", "extension"),
+    (
+        ("pdf-random.bin", minimal_pdf()[8:-6], FileType.PDF, ".pdf"),
+        (
+            "eml-random.bin",
+            multipart_eml()
+            .replace(b"MIME-Version: 1.0\r\n", b"", 1)
+            .replace(b"\r\n\r\n", b"", 1),
+            FileType.EML,
+            ".eml",
+        ),
+    ),
+)
+def test_pipeline_integrates_pdf_and_eml_repair_modules(
+    tmp_path: Path,
+    name: str,
+    damaged: bytes,
+    expected_type: FileType,
+    extension: str,
+):
+    source = tmp_path / name
+    source.write_bytes(damaged)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=60))
+
+    assert outcome.file_type is expected_type
+    assert outcome.output_path is not None
+    assert outcome.output_path.suffix == extension
+    assert outcome.selected_sha256 is not None
+
+
+def test_unknown_and_oversized_sources_still_write_audits(tmp_path: Path):
+    unknown = tmp_path / "mystery.jpg"
+    unknown.write_bytes(b"not a supported file format")
+    oversized = tmp_path / "too-large"
+    oversized.write_bytes(b"0123456789")
+
+    unknown_outcome = recover_one(unknown, tmp_path / "unknown-out", RecoveryConfig(per_file_seconds=10))
+    oversized_outcome = recover_one(
+        oversized,
+        tmp_path / "oversized-out",
+        RecoveryConfig(per_file_seconds=10, max_bytes=4),
+    )
+
+    assert unknown_outcome.file_type is FileType.UNKNOWN
+    assert unknown_outcome.detection_state is DecisionState.FINAL_UNKNOWN
+    assert unknown_outcome.output_path is None
+    assert unknown_outcome.audit_path.is_file()
+    assert json.loads(unknown_outcome.audit_path.read_text(encoding="utf-8"))["selected"] is None
+    assert oversized_outcome.audit_path.is_file()
+    assert "source_error:ValueError" in oversized_outcome.warnings
+
+
+def test_batch_reserves_all_sources_before_publishing_into_input_directory(tmp_path: Path):
+    first = tmp_path / "x"
+    second = tmp_path / "x.jpg"
+    first_bytes = _damaged_jpeg()
+    second_bytes = baseline_jpeg(size=(16, 16), color=(30, 20, 10))[2:-2]
+    first.write_bytes(first_bytes)
+    second.write_bytes(second_bytes)
+
+    outcomes = recover_batch(
+        tmp_path,
+        tmp_path,
+        RecoveryConfig(per_file_seconds=20, workers=2, batch_seconds=30),
+    )
+
+    assert first.read_bytes() == first_bytes
+    assert second.read_bytes() == second_bytes
+    assert len({outcome.output_path for outcome in outcomes}) == 2
+    assert all(outcome.output_path is not None and outcome.output_path not in {first, second} for outcome in outcomes)
+    assert len({outcome.audit_path for outcome in outcomes}) == 2
+
+
+def test_batch_reserves_sanitized_equivalent_output_and_audit_names(tmp_path: Path):
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    (input_dir / "a b").write_bytes(_damaged_jpeg())
+    (input_dir / "a_b").write_bytes(_damaged_jpeg())
+
+    outcomes = recover_batch(
+        input_dir,
+        tmp_path / "output",
+        RecoveryConfig(per_file_seconds=20, workers=2, batch_seconds=30),
+    )
+
+    assert len({outcome.output_path for outcome in outcomes}) == 2
+    assert len({outcome.audit_path for outcome in outcomes}) == 2
+    assert all(outcome.output_path is not None and outcome.output_path.is_file() for outcome in outcomes)
+    assert all(outcome.audit_path.is_file() for outcome in outcomes)
+
+
+def test_recover_one_never_overwrites_preexisting_output_or_audit(tmp_path: Path):
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    existing_output = output_dir / "source.jpg"
+    existing_audit = output_dir / "source.audit.json"
+    existing_output.write_bytes(b"existing output")
+    existing_audit.write_bytes(b"existing audit")
+
+    outcome = recover_one(source, output_dir, RecoveryConfig(per_file_seconds=20))
+
+    assert existing_output.read_bytes() == b"existing output"
+    assert existing_audit.read_bytes() == b"existing audit"
+    assert outcome.output_path is not None and outcome.output_path != existing_output
+    assert outcome.audit_path != existing_audit
+    assert outcome.output_path.is_file() and outcome.audit_path.is_file()
+
+
+def test_recover_one_publishes_without_hard_link_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+
+    def unsupported_link(*args, **kwargs):
+        raise OSError("hard links are unavailable")
+
+    monkeypatch.setattr(os, "link", unsupported_link)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+
+    assert outcome.output_path is not None and outcome.output_path.is_file()
+    assert outcome.audit_path.is_file()
+    assert not any(warning.startswith("publish_error:") for warning in outcome.warnings)
+    assert not any(warning.startswith("audit_write_error:") for warning in outcome.warnings)
+
+
+def test_staging_unlink_failure_cannot_reclassify_committed_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+    original_unlink = Path.unlink
+
+    def fail_staging_unlink(path: Path, *args, **kwargs):
+        if path.suffix == ".stage":
+            raise PermissionError("staging handle is open")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_staging_unlink)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert outcome.output_path is not None and outcome.output_path.is_file()
+    assert audit["output_path"] == str(outcome.output_path)
+    assert audit["selected"] is not None
+    assert not any((tmp_path / "output").glob("*.stage"))
+    assert "staging_cleanup_error:PermissionError" not in outcome.warnings
+
+
+def test_long_numeric_stem_is_capped_for_output_and_audit_components(tmp_path: Path):
+    extended_root = Path("\\\\?\\" + str(tmp_path.resolve()))
+    source = extended_root / ("9" * 245)
+    source.write_bytes(_damaged_jpeg())
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+
+    assert outcome.output_path is not None and outcome.output_path.is_file()
+    assert outcome.audit_path.is_file()
+    assert len(outcome.output_path.name) <= 255
+    assert len(outcome.audit_path.name) <= 255
+    assert not any(warning.startswith("audit_write_error:") for warning in outcome.warnings)
+
+
+def test_public_recover_one_enforces_hard_wall_clock_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+    monkeypatch.setattr(pipeline, "_single_worker", _slow_single_worker, raising=False)
+
+    started = time.monotonic()
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=0.1))
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0
+    assert outcome.file_type is FileType.UNKNOWN
+    assert outcome.output_path is None
+    assert "per_file_deadline_exceeded" in outcome.warnings
+    assert outcome.audit_path.is_file()
+
+
+def test_outer_timeout_retains_progress_from_terminated_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source_bytes = _damaged_jpeg()
+    source.write_bytes(source_bytes)
+    monkeypatch.setattr(pipeline, "_single_worker", _progress_then_slow_worker)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=3.0))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert outcome.file_type is FileType.UNKNOWN
+    assert "per_file_deadline_exceeded" in outcome.warnings
+    assert audit["source_size"] == len(source_bytes)
+    assert audit["source_sha256"]
+    assert audit["detection"]["scores"]["JPEG"] > 0.7
+    assert audit["detection"]["evidence"]
+
+
+def test_timeout_cleanup_drains_progress_buffered_during_process_stop():
+    class Process:
+        alive = True
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+        def terminate(self) -> None:
+            self.alive = False
+
+        def join(self, timeout: float) -> None:
+            assert timeout == pipeline._PROCESS_CLEANUP_SECONDS
+
+    process = Process()
+
+    class Connection:
+        received = False
+
+        def poll(self) -> bool:
+            return not process.alive and not self.received
+
+        def recv(self) -> tuple[str, str]:
+            self.received = True
+            return "progress", "latest audit"
+
+    status, payload, latest = pipeline._stop_and_drain(process, Connection())
+
+    assert status is None
+    assert payload is None
+    assert latest == "latest audit"
+
+
+def test_timeout_uses_a_buffered_worker_result_as_final_audit_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source_bytes = _damaged_jpeg()
+    source.write_bytes(source_bytes)
+    monkeypatch.setattr(pipeline, "_single_worker", _result_then_slow_worker)
+    original_drain = pipeline._drain_connection
+    original_stop = pipeline._stop_process
+    stopped = False
+
+    def delayed_drain(connection):
+        if not stopped:
+            return None, None, None
+        return original_drain(connection)
+
+    def tracked_stop(process):
+        nonlocal stopped
+        original_stop(process)
+        stopped = True
+
+    monkeypatch.setattr(pipeline, "_drain_connection", delayed_drain)
+    monkeypatch.setattr(pipeline, "_stop_process", tracked_stop)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=3.0))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert "per_file_deadline_exceeded" in outcome.warnings
+    assert audit["source_size"] == len(source_bytes)
+    assert audit["source_sha256"]
+    assert audit["detection"]["evidence"]
+
+
+def test_zero_budget_audit_retains_source_metadata_and_detection(tmp_path: Path):
+    source = tmp_path / "source"
+    source_bytes = _damaged_jpeg()
+    source.write_bytes(source_bytes)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=0.0))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert outcome.file_type is FileType.UNKNOWN
+    assert outcome.detection_state is DecisionState.FINAL_UNKNOWN
+    assert audit["source_size"] == len(source_bytes)
+    assert audit["source_sha256"]
+    assert audit["detection"]["scores"]["JPEG"] > 0.7
+    assert audit["detection"]["evidence"]
+    assert "per_file_deadline_exceeded" in audit["warnings"]
+
+
+def test_escalated_final_unknown_audit_retains_diagnostics_and_candidates(tmp_path: Path):
+    source = tmp_path / "mystery"
+    source.write_bytes(b"not a supported file format")
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert outcome.file_type is FileType.UNKNOWN
+    assert audit["detection"]["state"] == "final_unknown"
+    assert audit["detection"]["scores"] == {"EML": 0.0, "JPEG": 0.0, "PDF": 0.0}
+    assert audit["source_validations"]
+    assert audit["candidates"]
+    assert any(candidate["validation"]["warnings"] for candidate in audit["candidates"])
+
+
+def test_validator_uses_spawn_and_converts_crash_and_timeout_to_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    module = tmp_path / "validator_probe.py"
+    module.write_text(
+        "from __future__ import annotations\n"
+        "import os\n"
+        "import time\n"
+        "from recover_tool.core.model import ValidationResult\n"
+        "def pid(path):\n"
+        "    return ValidationResult(True, 1.0, 1.0, (), {'pid': os.getpid()})\n"
+        "def crash(path):\n"
+        "    raise RuntimeError('probe')\n"
+        "def hang(path):\n"
+        "    time.sleep(5)\n"
+        "    return ValidationResult(True, 1.0, 1.0, (), {})\n",
+        encoding="ascii",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = tmp_path / "source"
+    source.write_bytes(b"local")
+
+    isolated, isolated_warnings = _run_validator(source, "validator_probe:pid", 5.0)
+    crashed, crash_warnings = _run_validator(source, "validator_probe:crash", 5.0)
+    timed_out, timeout_warnings = _run_validator(source, "validator_probe:hang", 0.1)
+
+    assert isolated is not None and isolated.metrics["pid"] != os.getpid()
+    assert isolated_warnings == ()
+    assert crashed is None
+    assert crash_warnings == ("validator_crash:validator_probe:crash",)
+    assert timed_out is None
+    assert timeout_warnings == ("validator_timeout:validator_probe:hang",)
+
+
+def test_batch_is_sorted_and_one_failure_does_not_stop_other_files(tmp_path: Path):
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    (input_dir / "b-broken").write_bytes(b"unsupported")
+    (input_dir / "a-image").write_bytes(_damaged_jpeg())
+
+    outcomes = recover_batch(
+        input_dir,
+        tmp_path / "output",
+        RecoveryConfig(per_file_seconds=20, workers=2, batch_seconds=30),
+    )
+
+    assert [outcome.source_path.name for outcome in outcomes] == ["a-image", "b-broken"]
+    assert outcomes[0].file_type is FileType.JPEG
+    assert outcomes[0].output_path is not None
+    assert outcomes[1].file_type is FileType.UNKNOWN
+    assert all(outcome.audit_path.is_file() for outcome in outcomes)
+
+
+def test_batch_deadline_records_every_unscheduled_path(tmp_path: Path):
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    for name in ("c", "a", "b"):
+        (input_dir / name).write_bytes(_damaged_jpeg())
+
+    outcomes = recover_batch(
+        input_dir,
+        tmp_path / "output",
+        RecoveryConfig(workers=2, batch_seconds=0.0),
+    )
+
+    assert [outcome.source_path.name for outcome in outcomes] == ["a", "b", "c"]
+    assert all(outcome.warnings == ("batch_deadline_exceeded",) for outcome in outcomes)
+    assert all(outcome.audit_path.is_file() for outcome in outcomes)
+
+
+def test_all_cli_commands_remain_offline_and_batch_honors_audit_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    calls: list[str] = []
+
+    def blocked(name: str):
+        def fail(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"network primitive used: {name}")
+
+        return fail
+
+    monkeypatch.setattr("socket.socket", blocked("socket.socket"))
+    monkeypatch.setattr("urllib.request.urlopen", blocked("urllib.request.urlopen"))
+    monkeypatch.setattr("http.client.HTTPConnection", blocked("http.client.HTTPConnection"))
+
+    source = tmp_path / "random.bin"
+    source.write_bytes(_damaged_jpeg())
+    batch_input = tmp_path / "batch-input"
+    batch_input.mkdir()
+    (batch_input / "9").write_bytes(_damaged_jpeg())
+    repair_output = tmp_path / "repair-output"
+    batch_output = tmp_path / "batch-output"
+    audit_output = tmp_path / "reports"
+
+    assert main(["inspect", str(source)]) == 0
+    assert main(["repair", str(source), "--output", str(repair_output)]) == 0
+    assert main(
+        [
+            "batch",
+            str(batch_input),
+            "--output",
+            str(batch_output),
+            "--workers",
+            "1",
+            "--audit",
+            str(audit_output),
+        ]
+    ) == 0
+
+    assert calls == []
+    assert (batch_output / "09.jpg").is_file()
+    assert list(audit_output.glob("*.audit.json"))
+    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert {item["command"] for item in printed} == {"inspect", "repair", "batch"}
+
+
+def test_cli_returns_nonzero_for_unknown_repair_and_failed_batch(tmp_path: Path):
+    unknown = tmp_path / "unknown"
+    unknown.write_bytes(b"unsupported")
+    batch_input = tmp_path / "batch"
+    batch_input.mkdir()
+    (batch_input / "unknown").write_bytes(b"unsupported")
+
+    repair_status = main(["repair", str(unknown), "--output", str(tmp_path / "repair")])
+    batch_status = main(
+        [
+            "batch",
+            str(batch_input),
+            "--output",
+            str(tmp_path / "batch-output"),
+            "--audit",
+            str(tmp_path / "batch-audit"),
+            "--workers",
+            "1",
+        ]
+    )
+
+    assert repair_status != 0
+    assert batch_status != 0
+
+
+def test_runtime_pipeline_does_not_load_evaluation_modules(tmp_path: Path):
+    before = {name for name in sys.modules if name.startswith("recover_tool.evaluation")}
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+
+    recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+
+    after = {name for name in sys.modules if name.startswith("recover_tool.evaluation")}
+    assert after == before
+
+
+def test_audit_uses_stable_candidate_names_not_random_temporary_paths(tmp_path: Path):
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+
+    audit_text = outcome.audit_path.read_text(encoding="utf-8")
+    assert "recover-tool-" not in audit_text
+    assert '"output_path":"candidate-0.jpg"' in audit_text
+
+
+def test_temporary_cleanup_failure_is_retained_as_an_audit_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+    monkeypatch.setattr(pipeline, "_single_worker", _cleanup_failure_single_worker)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+
+    assert "temporary_cleanup_error:PermissionError" in outcome.warnings
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+    assert "temporary_cleanup_error:PermissionError" in audit["warnings"]

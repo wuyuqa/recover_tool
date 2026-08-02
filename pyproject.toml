@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recover-tool"
+version = "0.1.0"
+requires-python = "==3.11.*"
+dependencies = [
+  "Pillow==12.3.0",
+  "pypdf==6.14.2",
+  "pikepdf==10.11.0",
+  "pypdfium2==5.12.1",
+]
+
+[project.scripts]
+recover-tool = "recover_tool.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = ["integration: requires the local competition dataset"]
