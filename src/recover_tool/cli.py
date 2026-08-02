@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any, Sequence
+
+from recover_tool.core.audit import serialize_audit
+from recover_tool.pipeline import (
+    RecoveryConfig,
+    RecoveryOutcome,
+    _recover_batch,
+    inspect_path,
+    recover_one,
+)
+
+_DEFAULTS = RecoveryConfig()
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
+
+
+def _nonnegative_float(value: str) -> float:
+    parsed = float(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return parsed
+
+
+def _outcome_payload(outcome: RecoveryOutcome) -> dict[str, Any]:
+    return {
+        "source_path": outcome.source_path,
+        "file_type": outcome.file_type,
+        "detection_state": outcome.detection_state,
+        "output_path": outcome.output_path,
+        "audit_path": outcome.audit_path,
+        "selected_sha256": outcome.selected_sha256,
+        "warnings": outcome.warnings,
+    }
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="recover-tool")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    inspect_command = commands.add_parser("inspect")
+    inspect_command.add_argument("path", type=Path)
+    inspect_command.add_argument("--max-bytes", type=_positive_int, default=_DEFAULTS.max_bytes)
+
+    repair_command = commands.add_parser("repair")
+    repair_command.add_argument("path", type=Path)
+    repair_command.add_argument("--output", type=Path, required=True)
+    repair_command.add_argument("--timeout", type=_nonnegative_float, default=_DEFAULTS.per_file_seconds)
+    repair_command.add_argument("--max-bytes", type=_positive_int, default=_DEFAULTS.max_bytes)
+    repair_command.add_argument("--max-candidates", type=_positive_int, default=_DEFAULTS.max_candidates)
+
+    batch_command = commands.add_parser("batch")
+    batch_command.add_argument("path", type=Path)
+    batch_command.add_argument("--output", type=Path, required=True)
+    batch_command.add_argument("--audit", type=Path, required=True)
+    batch_command.add_argument("--workers", type=_positive_int, default=_DEFAULTS.workers)
+    batch_command.add_argument("--timeout", type=_nonnegative_float, default=_DEFAULTS.per_file_seconds)
+    batch_command.add_argument("--batch-seconds", type=_nonnegative_float, default=_DEFAULTS.batch_seconds)
+    batch_command.add_argument("--max-bytes", type=_positive_int, default=_DEFAULTS.max_bytes)
+    batch_command.add_argument("--max-candidates", type=_positive_int, default=_DEFAULTS.max_candidates)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = _parser().parse_args(argv)
+    if arguments.command == "inspect":
+        payload = inspect_path(arguments.path, RecoveryConfig(max_bytes=arguments.max_bytes))
+        print(serialize_audit({"command": "inspect", **payload}))
+        return 0
+    if arguments.command == "repair":
+        config = RecoveryConfig(
+            per_file_seconds=arguments.timeout,
+            max_bytes=arguments.max_bytes,
+            max_candidates=arguments.max_candidates,
+        )
+        outcome = recover_one(arguments.path, arguments.output, config)
+        print(serialize_audit({"command": "repair", "outcome": _outcome_payload(outcome)}))
+        return 0
+
+    config = RecoveryConfig(
+        per_file_seconds=arguments.timeout,
+        max_bytes=arguments.max_bytes,
+        max_candidates=arguments.max_candidates,
+        workers=arguments.workers,
+        batch_seconds=arguments.batch_seconds,
+    )
+    outcomes = _recover_batch(arguments.path, arguments.output, config, arguments.audit)
+    print(
+        serialize_audit(
+            {
+                "command": "batch",
+                "outcomes": tuple(_outcome_payload(outcome) for outcome in outcomes),
+            }
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

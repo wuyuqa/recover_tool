@@ -59,11 +59,14 @@ def _serialize(value: Any) -> Any:
     return value
 
 
-def write_audit(path: Path, payload: Any) -> None:
-    encoded = json.dumps(
+def serialize_audit(payload: Any) -> str:
+    return json.dumps(
         _serialize(payload),
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
-    ).encode("utf-8")
-    atomic_publish(encoded, path)
+    )
+
+
+def write_audit(path: Path, payload: Any) -> None:
+    atomic_publish(serialize_audit(payload).encode("utf-8"), path)
