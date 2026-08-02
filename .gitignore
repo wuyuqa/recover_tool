@@ -1,0 +1,8 @@
+.worktrees/
+.worktrees/
+.superpowers/
+.artifacts/
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
