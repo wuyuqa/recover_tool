@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from recover_tool.core.model import DecisionState, DetectionResult, FileType
 from tests.builders.eml import multipart_eml
 from tests.builders.jpeg import baseline_jpeg
 from tests.builders.pdf import minimal_pdf
@@ -88,6 +89,31 @@ def test_runtime_isolation_audit_rejects_literal_dynamic_evaluation_import(tmp_p
     ).body[1].value
 
     assert _imports_evaluation(node, tmp_path / "core" / "module.py", tmp_path)
+
+
+def test_threshold_calibration_parses_each_development_and_negative_sample_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from recover_tool.evaluation import gate
+
+    samples = (
+        gate._SyntheticSample("jpeg", "jpeg", FileType.JPEG, b"jpeg"),
+        gate._SyntheticSample("pdf", "pdf", FileType.PDF, b"pdf"),
+    )
+    calls: list[bytes] = []
+
+    def detected(data: bytes, _config):
+        calls.append(data)
+        file_type = FileType.JPEG if data == b"jpeg" else FileType.PDF
+        scores = {FileType.JPEG: 0.0, FileType.PDF: 0.0, FileType.EML: 0.0}
+        scores[file_type] = 1.0
+        return DetectionResult(file_type, DecisionState.CONFIDENT, scores, (), (), 1.0)
+
+    monkeypatch.setattr(gate, "_detect_bytes", detected)
+
+    gate._calibrate(samples, {"jpeg", "pdf"}, (("negative", b"negative"),))
+
+    assert calls == [b"jpeg", b"pdf", b"negative"]
 
 
 def test_gate_lists_failed_sample_ids_and_cli_returns_one(tmp_path: Path) -> None:

@@ -17,6 +17,20 @@ def test_headerless_pdf_is_detected_from_object_graph():
     assert evidence.score >= 0.70
 
 
+def test_correlated_object_graph_and_stream_identify_tail_damaged_pdf():
+    damaged = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /A 2 0 R /B 3 0 R >> endobj\n"
+        b"2 0 obj << /Payload 3 0 R >> endobj\n"
+        b"3 0 obj << /Length 2 >>\nstream\nxx\nendstream\nendobj\n"
+    )
+
+    evidence = detect_pdf(damaged)
+
+    assert evidence.score >= 0.70
+    assert any(item.code == "pdf.correlated_object_graph" for item in evidence.evidence)
+
+
 def test_obj_and_endstream_bytes_inside_stream_are_not_objects():
     data = minimal_pdf(stream_payload=b"fake 99 0 obj endobj endstream bytes")
 

@@ -18,6 +18,22 @@ def test_eml_without_mime_version_remains_detectable():
     assert evidence.score >= 0.70
 
 
+def test_identity_header_cluster_identifies_missing_separator_eml():
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"To: recipient@example.test\r\n"
+        b"Date: Tue, 01 Jan 2024 00:00:00 +0000\r\n"
+        b"Subject: damaged message\r\n"
+        b"Message-ID: <example@test>\r\n"
+        b"body without a header separator\r\n"
+    )
+
+    evidence = detect_eml(damaged)
+
+    assert evidence.score >= 0.70
+    assert any(item.code == "eml.identity_header_cluster" for item in evidence.evidence)
+
+
 def test_missing_header_body_separator_is_diagnosed():
     data = multipart_eml().replace(b"\r\n\r\n", b"", 1)
 

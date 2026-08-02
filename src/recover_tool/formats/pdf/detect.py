@@ -52,6 +52,15 @@ def detect_pdf(data: bytes) -> FormatEvidence:
         evidence.append(Evidence("pdf.stream_pair", 0.15, valid_stream.marker_offset, "matched stream and endstream"))
     if _has_page_chain(graph.objects):
         evidence.append(Evidence("pdf.page_tree", 0.25, None, "coherent Catalog to Pages to Page chain"))
+    if len(graph.objects) >= 3 and len(resolved_references) >= 2 and valid_stream is not None:
+        evidence.append(
+            Evidence(
+                "pdf.correlated_object_graph",
+                0.50,
+                graph.objects[0].offset,
+                "multiple indirect objects, resolved references, and a valid stream",
+            )
+        )
     if graph.startxref_valid and graph.xref_entries and graph.trailer and all(
         not entry.in_use or entry.matches_object is True for entry in graph.xref_entries
     ):

@@ -117,6 +117,22 @@ def detect_jpeg(data: bytes) -> FormatEvidence:
     if eoi_segment is not None:
         award("jpeg.eoi", 0.05, eoi_segment.offset, "end of image marker")
 
+    marker_anchors = sum(
+        item is not None
+        for item in (app_segment, dqt_segment, dht_segment, valid_frame, valid_scan, eoi_segment)
+    )
+    if marker_anchors >= 3 and (dqt_segment is not None or dht_segment is not None):
+        award(
+            "jpeg.correlated_marker_topology",
+            0.35,
+            next(
+                segment.offset
+                for segment in segments
+                if segment is dqt_segment or segment is dht_segment
+            ),
+            "multiple format-specific markers form a coherent JPEG topology",
+        )
+
     invalid_length_issue = next(
         (issue for issue in structure.issues if issue.category == "invalid_segment_length"), None
     )

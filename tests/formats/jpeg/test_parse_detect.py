@@ -100,6 +100,33 @@ def test_removing_only_soi_preserves_high_confidence_detection():
     assert detect_jpeg(baseline_jpeg()[2:]).score >= 0.70
 
 
+def test_correlated_table_and_marker_anchors_identify_frame_damaged_jpeg():
+    dqt = bytes([0]) + bytes(range(64))
+    dht = bytes([0]) + bytes([1]) + bytes(15) + bytes([0])
+    damaged = (
+        b"\xff\xd8"
+        + _segment(0xE1, b"Exif\x00\x00")
+        + _segment(0xDB, dqt)
+        + _segment(0xC4, dht)
+        + b"\xff\xd9"
+    )
+
+    evidence = detect_jpeg(damaged)
+
+    assert evidence.score >= 0.70
+    assert any(item.code == "jpeg.correlated_marker_topology" for item in evidence.evidence)
+
+
+def test_app_quantization_and_eoi_anchors_identify_missing_frame_jpeg():
+    dqt = bytes([0]) + bytes(range(64))
+    damaged = b"\xff\xd8" + _segment(0xE1, b"Exif\x00\x00") + _segment(0xDB, dqt) + b"\xff\xd9"
+
+    evidence = detect_jpeg(damaged)
+
+    assert evidence.score >= 0.70
+    assert any(item.code == "jpeg.correlated_marker_topology" for item in evidence.evidence)
+
+
 def test_progressive_scans_reenter_header_and_retain_entropy_bounds_and_selectors():
     structure = parse_jpeg(baseline_jpeg(size=(32, 32), progressive=True))
     assert any(frame.marker == 0xC2 for frame in structure.frames)

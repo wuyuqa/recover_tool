@@ -43,6 +43,15 @@ def detect_eml(data: bytes) -> FormatEvidence:
     names = {header.name.lower() for header in headers}
     if {b"from", b"date", b"message-id"}.issubset(names):
         evidence.append(Evidence("eml.identity_headers", 0.15, 0, "From, Date, and Message-ID headers"))
+    if {b"from", b"to", b"date", b"subject", b"message-id"}.issubset(names):
+        evidence.append(
+            Evidence(
+                "eml.identity_header_cluster",
+                0.55,
+                0,
+                "complete sender, recipient, date, subject, and message identity header cluster",
+            )
+        )
     if b"mime-version" in names or b"content-type" in names or b"content-transfer-encoding" in names:
         if valid_headers >= 2:
             evidence.append(Evidence("eml.mime_headers", 0.15, 0, "MIME-related headers"))

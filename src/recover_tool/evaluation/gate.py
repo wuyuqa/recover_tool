@@ -14,8 +14,8 @@ from typing import Any, Callable, Iterable
 
 from pypdf import PdfReader
 
-from recover_tool.core.model import DetectionResult, FileType, ValidationResult
-from recover_tool.detection.fusion import ThresholdConfig
+from recover_tool.core.model import DetectionResult, FileType, FormatEvidence, ValidationResult
+from recover_tool.detection.fusion import ThresholdConfig, fuse_evidence
 from recover_tool.evaluation.corpus import CorpusPair, iter_training_pairs
 from recover_tool.evaluation.metrics import normalized_lcs, pixel_match
 from recover_tool.evaluation.mutations import MutationSpec, apply_mutation
@@ -160,13 +160,37 @@ def _calibrate(
     best = ThresholdConfig()
     best_key = (-1.0, -1.0, -1.0, -1.0)
     development = tuple(sample for sample in samples if sample.group_id in development_groups)
+    baseline = ThresholdConfig()
+    detected_development = tuple(
+        (sample, _detect_bytes(sample.data, baseline)) for sample in development
+    )
+    detected_negatives = tuple(
+        (sample_id, _detect_bytes(data, baseline)) for sample_id, data in negatives
+    )
+
+    def refusion(detection: DetectionResult, config: ThresholdConfig) -> DetectionResult:
+        return fuse_evidence(
+            tuple(
+                FormatEvidence(
+                    file_type,
+                    detection.scores.get(file_type, 0.0),
+                    (),
+                    (),
+                    detection.coverage,
+                )
+                for file_type in _FILE_TYPES
+            ),
+            threshold_config=config,
+        )
+
     for config in candidates:
         known_correct = sum(
-            _detect_bytes(sample.data, config).selected is sample.file_type
-            for sample in development
+            refusion(detection, config).selected is sample.file_type
+            for sample, detection in detected_development
         )
         false_positives = sum(
-            _detect_bytes(data, config).selected in _FILE_TYPES for _, data in negatives
+            refusion(detection, config).selected in _FILE_TYPES
+            for _, detection in detected_negatives
         )
         known_rate = known_correct / max(1, len(development))
         negative_rate = false_positives / max(1, len(negatives))
