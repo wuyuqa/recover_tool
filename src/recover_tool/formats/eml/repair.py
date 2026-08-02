@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import base64
+import re
+
+from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType, PatchOp, PatchOpKind, PatchPlan
+from recover_tool.formats.eml.model import EmlStructure, MimePart
+
+_BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
+_MAX_ISSUES = 64
+_MAX_PLANS = 3
+_MAX_SOURCE_BYTES = 16 << 20
+
+
+def _issue(offset: int, end_offset: int, precision: DamagePrecision, category: str, detail: str, strategies: tuple[str, ...]) -> DamageIssue:
+    return DamageIssue(
+        FileType.EML,
+        offset,
+        max(offset, end_offset),
+        precision,
+        category,
+        2,
+        (Evidence(category, -0.15, offset, detail),),
+        strategies,
+    )
+
+
+def _lines(data: bytes, start: int, end: int) -> tuple[tuple[int, int, int], ...]:
+    result: list[tuple[int, int, int]] = []
+    cursor = start
+    while cursor < end:
+        line_start = cursor
+        while cursor < end and data[cursor] not in (10, 13):
+            cursor += 1
+        content_end = cursor
+        if cursor < end:
+            cursor += 2 if data[cursor] == 13 and cursor + 1 < end and data[cursor + 1] == 10 else 1
+        result.append((line_start, content_end, cursor))
+    return tuple(result)
+
+
+def _leaf_parts(part: MimePart) -> tuple[MimePart, ...]:
+    pending = [part]
+    leaves: list[MimePart] = []
+    while pending:
+        current = pending.pop()
+        if current.children:
+            pending.extend(reversed(current.children))
+        else:
+            leaves.append(current)
+    return tuple(leaves)
+
+
+def _header(part: MimePart, name: bytes) -> bool:
+    wanted = name.lower()
+    return any(field.name.lower() == wanted for field in part.headers)
+
+
+def _marker_counts(data: bytes) -> dict[bytes, tuple[int, int]]:
+    counts: dict[bytes, list[int]] = {}
+    for start, content_end, _ in _lines(data, 0, len(data)):
+        line = data[start:content_end].rstrip(b" \t")
+        if not line.startswith(b"--"):
+            continue
+        token = line[2:]
+        closing = token.endswith(b"--")
+        if closing:
+            token = token[:-2]
+        if not token or len(token) > 200 or not re.fullmatch(rb"[A-Za-z0-9'()+_,./:=?-]+", token):
+            continue
+        current = counts.setdefault(token, [0, 0])
+        current[1 if closing else 0] += 1
+    return {token: (open_count, close_count) for token, (open_count, close_count) in counts.items()}
+
+
+def _boundary_evidence(data: bytes) -> tuple[bytes, ...]:
+    return tuple(
+        token
+        for token, (open_count, close_count) in _marker_counts(data).items()
+        if open_count >= 2 or (open_count >= 1 and close_count >= 1)
+    )
+
+
+def _coherent_base64(data: bytes) -> bool:
+    lines = [data[start:end] for start, end, _ in _lines(data, 0, len(data)) if data[start:end]]
+    if not lines or any(len(line) > 76 for line in lines):
+        return False
+    if len(lines) > 1 and any(len(line) != 76 for line in lines[:-1]):
+        return False
+    compact = b"".join(lines)
+    return len(compact) >= 8 and len(compact) % 4 == 0 and _BASE64.fullmatch(compact) is not None
+
+
+def _coherent_quoted_printable(data: bytes) -> bool:
+    lines = [data[start:end] for start, end, _ in _lines(data, 0, len(data))]
+    escapes = 0
+    soft_breaks = 0
+    for line in lines:
+        if len(line) > 76:
+            return False
+        index = 0
+        while index < len(line):
+            if line[index] != 61:
+                index += 1
+                continue
+            if index == len(line) - 1:
+                soft_breaks += 1
+                break
+            if index + 2 >= len(line) or not re.fullmatch(rb"[0-9A-Fa-f]{2}", line[index + 1 : index + 3]):
+                return False
+            escapes += 1
+            index += 3
+    return escapes >= 2 and soft_breaks >= 1
+
+
+def _attachment_type(encoded: bytes) -> bytes:
+    """Classify only complete, internally consistent decoded signatures."""
+    if not _coherent_base64(encoded):
+        return b"application/octet-stream"
+    decoded = base64.b64decode(b"".join(encoded.splitlines()), validate=True)
+    if decoded.startswith(b"\xff\xd8") and decoded.endswith(b"\xff\xd9"):
+        return b"image/jpeg"
+    if decoded.startswith(b"%PDF-") and b"%%EOF" in decoded[-1024:]:
+        return b"application/pdf"
+    return b"application/octet-stream"
+
+
+def _terminal_base64_padding(data: bytes, part: MimePart) -> tuple[int, bytes] | None:
+    if part.transfer_encoding is None or part.transfer_encoding.strip().lower() != b"base64":
+        return None
+    lines = [(start, end) for start, end, _ in _lines(data, part.body_offset, part.body_end_offset) if end > start]
+    if not lines or any(end - start != 76 for start, end in lines[:-1]):
+        return None
+    final_start, final_end = lines[-1]
+    compact = b"".join(data[start:end] for start, end in lines)
+    remainder = len(compact) % 4
+    if remainder not in {2, 3} or b"=" in compact or not re.fullmatch(rb"[A-Za-z0-9+/]+", compact):
+        return None
+    return final_end, b"==" if remainder == 2 else b"="
+
+
+def _base64_gaps(data: bytes, part: MimePart) -> tuple[tuple[int, int, int], ...]:
+    if part.transfer_encoding is None or part.transfer_encoding.strip().lower() != b"base64":
+        return ()
+    lines = _lines(data, part.body_offset, part.body_end_offset)
+    nonempty = [(start, end, line_end) for start, end, line_end in lines if end > start]
+    if len(nonempty) < 3:
+        return ()
+    gaps: list[tuple[int, int, int]] = []
+    for index, (start, end, line_end) in enumerate(nonempty[:-1]):
+        line = data[start:end]
+        following = nonempty[index + 1][1] - nonempty[index + 1][0]
+        if len(line) < 76 and len(line) % 4 == 0 and following >= len(line) and _BASE64.fullmatch(line) is not None:
+            gaps.append((end, line_end, nonempty[index + 1][0]))
+    return tuple(gaps)
+
+
+def diagnose_eml(data: bytes, structure: EmlStructure) -> tuple[DamageIssue, ...]:
+    """Report only byte-local EML damage evidence; no payload is reconstructed."""
+    if len(data) > _MAX_SOURCE_BYTES:
+        return tuple(structure.issues[:_MAX_ISSUES])
+    issues = list(structure.issues[:_MAX_ISSUES])
+    names = {field.name.lower() for field in structure.headers}
+    boundary_tokens = _boundary_evidence(data)
+    if b"mime-version" not in names and (b"content-type" in names or b"content-transfer-encoding" in names or boundary_tokens):
+        issues.append(_issue(0, 0, DamagePrecision.BOUNDED, "eml.missing_mime_version", "MIME syntax is present without a MIME-Version header", ("insert_mime_version",)))
+    if b"content-type" not in names and boundary_tokens:
+        issues.append(_issue(structure.body_offset, structure.body_offset, DamagePrecision.BOUNDED, "eml.missing_multipart_content_type", "repeated MIME delimiter token has no top-level Content-Type", ("insert_inferred_multipart_content_type",)))
+    for part in _leaf_parts(structure.parts[0]):
+        terminal_padding = _terminal_base64_padding(data, part)
+        if terminal_padding is not None:
+            offset, padding = terminal_padding
+            issues.append(_issue(offset, offset, DamagePrecision.EXACT, "eml.base64_terminal_padding", "Base64 data ends with an unambiguous missing padding suffix", ("insert_terminal_base64_padding",)))
+        for gap_start, gap_end, _ in _base64_gaps(data, part):
+            issues.append(_issue(gap_start, gap_end, DamagePrecision.BOUNDED, "eml.base64_content_gap", "a non-final Base64 line is shorter than the surrounding encoded record width", ("preserve_prefix", "emit_partial_suffix")))
+            if len(issues) >= _MAX_ISSUES:
+                break
+    unique = {(item.offset, item.end_offset, item.category): item for item in issues}
+    return tuple(sorted(unique.values(), key=lambda item: (item.offset, item.end_offset, item.category))[:_MAX_ISSUES])
+
+
+def _plan(name: str, operations: list[PatchOp], assumptions: tuple[str, ...], source_length: int) -> PatchPlan:
+    ordered = tuple(sorted(operations, key=lambda operation: (operation.offset, operation.delete_length)))
+    changed = sum(operation.delete_length for operation in ordered)
+    inserted = sum(len(operation.data) for operation in ordered)
+    return PatchPlan(name, ordered, assumptions, float(changed + inserted), max(0.0, 1.0 - changed / max(1, source_length)))
+
+
+def _header_insert_offset(part: MimePart) -> int | None:
+    return part.headers[-1].end_offset if part.headers else None
+
+
+def _partial_suffix_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
+    root = structure.parts[0]
+    boundary = root.boundary
+    if boundary is None:
+        return None
+    close = b"--" + boundary + b"--"
+    close_offset = data.rfind(close)
+    if close_offset < 0:
+        return None
+    for part in _leaf_parts(root):
+        for _, _, suffix_start in _base64_gaps(data, part):
+            suffix = data[suffix_start : part.body_end_offset]
+            if not _coherent_base64(suffix):
+                continue
+            if not suffix.endswith((b"\n", b"\r")):
+                suffix += b"\r\n"
+            recovered = (
+                b"--" + boundary + b"\r\n"
+                b"Content-Type: application/octet-stream\r\n"
+                b"Content-Transfer-Encoding: base64\r\n"
+                b"Content-Disposition: attachment; x-recovery-status=partial\r\n\r\n"
+                + suffix
+            )
+            operation = PatchOp(PatchOpKind.INSERT, close_offset, 0, recovered, "preserve a coherent Base64 suffix as a separately identified partial attachment")
+            return _plan("eml.partial_base64_suffix", [operation], ("a Base64 line-width discontinuity indicates missing content; no payload characters were inferred",), len(data))
+    return None
+
+
+def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan, ...]:
+    """Create a small, deterministic set of evidence-backed EML patch plans."""
+    if len(data) > _MAX_SOURCE_BYTES or not structure.parts:
+        return ()
+    root = structure.parts[0]
+    names = {field.name.lower() for field in structure.headers}
+    boundaries = _boundary_evidence(data)
+    operations: list[PatchOp] = []
+    assumptions: list[str] = []
+    header_offset = _header_insert_offset(root)
+
+    # A file beginning with repeated delimiters and coherent child parts has
+    # enough evidence for a new top-level tree; all child bytes stay in place.
+    if not root.headers and boundaries and root.children and data.startswith(b"--" + boundaries[0]):
+        operations.append(
+            PatchOp(
+                PatchOpKind.INSERT,
+                0,
+                0,
+                b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=" + boundaries[0] + b"\r\n\r\n",
+                "wrap surviving delimiter-separated parts in a minimal multipart tree",
+            )
+        )
+        assumptions.append("the source begins with repeated multipart delimiters and surviving child headers")
+
+    separator_missing = any(issue.category == "eml.missing_header_body_separator" for issue in structure.issues)
+    body_line = data[structure.body_offset : data.find(b"\n", structure.body_offset) if data.find(b"\n", structure.body_offset) >= 0 else len(data)]
+    valid_body_transition = bool(root.headers) and structure.body_offset > root.headers[-1].end_offset and b":" not in body_line.split(b" ", 1)[0]
+    if separator_missing and valid_body_transition:
+        operations.append(PatchOp(PatchOpKind.INSERT, structure.body_offset, 0, b"\r\n", "restore the empty line after a valid header block"))
+        assumptions.append("the first non-header line begins the body")
+
+    mime_evidence = b"content-type" in names or b"content-transfer-encoding" in names or bool(boundaries)
+    if b"mime-version" not in names and mime_evidence and header_offset is not None:
+        insertion = next((field.offset for field in structure.headers if field.name.lower() in {b"content-type", b"content-transfer-encoding"}), header_offset)
+        operations.append(PatchOp(PatchOpKind.INSERT, insertion, 0, b"MIME-Version: 1.0\r\n", "restore MIME-Version from independent MIME evidence"))
+        assumptions.append("MIME syntax independently establishes MIME-Version 1.0")
+
+    if b"content-type" not in names and boundaries and header_offset is not None:
+        boundary = boundaries[0]
+        operations.append(PatchOp(PatchOpKind.INSERT, header_offset, 0, b"Content-Type: multipart/mixed; boundary=" + boundary + b"\r\n", "declare the repeated delimiter token as the multipart boundary"))
+        assumptions.append("repeated delimiter lines identify a multipart/mixed boundary")
+
+    for part in _leaf_parts(root):
+        insertion = _header_insert_offset(part)
+        if insertion is None:
+            continue
+        body = data[part.body_offset : part.body_end_offset]
+        coherent_base64 = _coherent_base64(body)
+        if not _header(part, b"content-type") and coherent_base64:
+            operations.append(PatchOp(PatchOpKind.INSERT, insertion, 0, b"Content-Type: " + _attachment_type(body) + b"\r\n", "classify only an internally consistent decoded attachment signature"))
+            assumptions.append("unlabelled coherent Base64 data is retained as a conservatively typed attachment")
+        terminal_padding = _terminal_base64_padding(data, part)
+        if terminal_padding is not None:
+            offset, padding = terminal_padding
+            operations.append(PatchOp(PatchOpKind.INSERT, offset, 0, padding, "restore only syntactically required terminal Base64 padding"))
+            assumptions.append("Base64 terminal padding is uniquely determined by the final quantum length")
+        if _header(part, b"content-transfer-encoding"):
+            continue
+        if coherent_base64:
+            operations.append(PatchOp(PatchOpKind.INSERT, insertion, 0, b"Content-Transfer-Encoding: base64\r\n", "declare coherent Base64 transfer syntax"))
+            assumptions.append("Base64 alphabet, padding, and encoded line widths are coherent")
+        elif _coherent_quoted_printable(body):
+            operations.append(PatchOp(PatchOpKind.INSERT, insertion, 0, b"Content-Transfer-Encoding: quoted-printable\r\n", "declare coherent quoted-printable transfer syntax"))
+            assumptions.append("quoted-printable escapes and soft line breaks are coherent")
+
+    plans: list[PatchPlan] = []
+    suffix_plan = _partial_suffix_plan(data, structure)
+    if suffix_plan is not None:
+        plans.append(suffix_plan)
+    if operations:
+        plans.append(_plan("eml.header_and_transfer_repair", operations, tuple(dict.fromkeys(assumptions)), len(data)))
+    return tuple(plans[:_MAX_PLANS])
