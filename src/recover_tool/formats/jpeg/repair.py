@@ -1257,6 +1257,18 @@ def generate_hard_jpeg_plans(
         return ()
     candidate_limit = min(max_candidates, 3)
     plans = list(generate_jpeg_plans(data, structure, max_candidates=candidate_limit))
+    if plans:
+        from recover_tool.core.patches import apply_patch_plan
+        from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
+
+        for plan in plans:
+            if plan.name != "jpeg.exact_marker_repair" or not plan.operations:
+                continue
+            try:
+                if validate_jpeg_bytes(apply_patch_plan(data, plan)).loadable:
+                    return (plan,)
+            except Exception:
+                continue
 
     from recover_tool.formats.jpeg.coefficients import (
         HuffmanTable,

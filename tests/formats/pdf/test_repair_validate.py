@@ -17,6 +17,35 @@ from recover_tool.formats.pdf.validate import validate_pdf
 from tests.builders.pdf import minimal_pdf, two_page_pdf
 
 
+_REPORTLAB_COMMENT = b"%\x93\x8c\x8b\x9e ReportLab Generated PDF document http://www.reportlab.com\n"
+
+
+def _reportlab_like_pdf(source: bytes) -> bytes:
+    old_header = b"%PDF-1.7\n"
+    new_header = b"%PDF-1.3\n" + _REPORTLAB_COMMENT
+    delta = len(new_header) - len(old_header)
+    updated = source.replace(old_header, new_header, 1)
+    xref_start = updated.index(b"xref\n")
+    trailer_start = updated.index(b"trailer\n")
+    prefix = updated[:xref_start]
+    xref = updated[xref_start:trailer_start]
+    suffix = updated[trailer_start:]
+
+    def shift_row(match: re.Match[bytes]) -> bytes:
+        offset = int(match.group(1))
+        if offset == 0:
+            return match.group(0)
+        return f"{offset + delta:010d}".encode() + match.group(2)
+
+    xref = re.sub(rb"^(\d{10})( 00000 n .*)$", shift_row, xref, flags=re.M)
+
+    def shift_startxref(match: re.Match[bytes]) -> bytes:
+        return b"startxref\n" + str(int(match.group(1)) + delta).encode()
+
+    suffix = re.sub(rb"startxref\n(\d+)", shift_startxref, suffix)
+    return prefix + xref + suffix
+
+
 def _xref_offsets(data: bytes) -> dict[int, int]:
     section = data[data.index(b"xref\n") : data.index(b"trailer\n")]
     rows = section.splitlines()[2:]
@@ -56,6 +85,22 @@ def test_missing_xref_is_rebuilt_without_changing_stream_payload(tmp_path: Path)
     result = validate_pdf(output)
     assert result.loadable is True
     assert result.metrics["rendered_pages"] == 1
+    assert result.metrics["non_blank_pages"] == 1
+
+
+def test_missing_reportlab_pdf_header_is_restored_without_rewriting_objects(tmp_path: Path):
+    clean = _reportlab_like_pdf(minimal_pdf(text="header repair"))
+    damaged = clean[:1] + clean[10:-len(b"%%EOF\n")]
+
+    plan = generate_pdf_plans(damaged, parse_pdf(damaged))[0]
+    candidate = apply_patch_plan(damaged, plan)
+    output = tmp_path / "header-restored.pdf"
+    output.write_bytes(candidate)
+    result = validate_pdf(output)
+
+    assert plan.name == "pdf.reportlab_header_repair"
+    assert candidate == clean
+    assert result.loadable is True
     assert result.metrics["non_blank_pages"] == 1
 
 

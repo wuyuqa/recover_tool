@@ -181,6 +181,22 @@ def test_progressive_boundary_repair_keeps_exact_rgb_pixels(tmp_path):
         assert repaired_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
 
 
+def test_loadable_basic_marker_repair_skips_coefficient_recovery(monkeypatch):
+    clean = baseline_jpeg(size=(31, 19), color=(22, 85, 143), progressive=True)
+    damaged = clean[2:-2]
+
+    import recover_tool.formats.jpeg.coefficients as coefficients
+
+    def unexpected_decode(*args, **kwargs):
+        raise AssertionError("loadable basic marker repair should not enter coefficient recovery")
+
+    monkeypatch.setattr(coefficients, "decode_scan_coefficients", unexpected_decode)
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert [plan.name for plan in plans] == ["jpeg.exact_marker_repair"]
+
+
 def _ifd_entry(tag: int, field_type: int, value: int, *, endian: str) -> bytes:
     byte_order = "little" if endian == "II" else "big"
     encoded = value.to_bytes(2 if field_type == 3 else 4, byte_order)

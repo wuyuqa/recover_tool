@@ -31,6 +31,9 @@ _PATH_PAINT_OPERATORS = {b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"
 _CONTENT_WHITESPACE = b"\x00\x09\x0a\x0c\x0d\x20"
 _CONTENT_DELIMITERS = b"()<>[]{}/%"
 _CONTENT_NUMBER = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
+_REPORTLAB_BINARY_COMMENT_PREFIX = b"%\x93\x8c\x8b\x9e"
+_REPORTLAB_HEADER_INSERTION = b"PDF-1.3\n%"
+_EOF_INSERTION = b"%%EOF\n"
 
 
 def _entry(obj: PdfObject, key: bytes) -> PdfValue | None:
@@ -70,6 +73,46 @@ def _issue(category: str, graph: PdfGraph, detail: str) -> DamageIssue:
         2,
         (Evidence(f"pdf.{category}", 0.0, 0, detail),),
         ("canonical_pdf_reconstruction",),
+    )
+
+
+def _reportlab_header_repair(data: bytes) -> PatchPlan | None:
+    if data.startswith(b"%PDF-"):
+        return None
+    if not data.startswith(_REPORTLAB_BINARY_COMMENT_PREFIX):
+        return None
+    first_line_end = data.find(b"\n", 0, 256)
+    first_line = data[: first_line_end if first_line_end >= 0 else min(len(data), 256)]
+    if b"ReportLab Generated PDF document" not in first_line:
+        return None
+    operations = [
+        PatchOp(
+            PatchOpKind.INSERT,
+            1,
+            0,
+            _REPORTLAB_HEADER_INSERTION,
+            "restore the missing PDF header version before the surviving ReportLab binary comment",
+        )
+    ]
+    if b"%%EOF" not in data[-1024:] and re.search(rb"startxref\s+\d+\s*\Z", data):
+        operations.append(
+            PatchOp(
+                PatchOpKind.INSERT,
+                len(data),
+                0,
+                _EOF_INSERTION,
+                "restore the missing EOF marker after a complete startxref value",
+            )
+        )
+    return PatchPlan(
+        "pdf.reportlab_header_repair",
+        tuple(operations),
+        (
+            "the source starts with a surviving ReportLab binary PDF comment",
+            "object bytes and stream payloads are preserved without canonical rewriting",
+        ),
+        estimated_cost=float(sum(len(operation.data) for operation in operations)),
+        source_preservation=1.0,
     )
 
 
@@ -631,6 +674,10 @@ def _source_preservation(graph: PdfGraph, selected: tuple[CanonicalObject, ...])
 
 
 def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
+    plans: list[PatchPlan] = []
+    header_plan = _reportlab_header_repair(data)
+    if header_plan is not None:
+        plans.append(header_plan)
     physical = _physical_objects(graph)
     page_records: list[tuple[PdfObject, PdfValue, PdfValue | None, tuple[PdfObject, ...]]] = []
     for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
@@ -640,7 +687,7 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
         if candidate is not None:
             page_records.append((page, *candidate))
     if not page_records:
-        return ()
+        return tuple(plans)
 
     maximum = max((obj.number for obj in graph.objects), default=0)
     catalogs = sorted(
@@ -676,7 +723,7 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
             existing = canonical.get(dependency.number)
             serialized = canonical_object_from_source(graph, dependency)
             if existing is not None and existing != serialized:
-                return ()
+                return tuple(plans)
             canonical[dependency.number] = serialized
 
     page_refs: PdfValue = tuple((page.number, page.generation, b"R") for page, *_ in page_records)
@@ -704,9 +751,9 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     try:
         output = serialize_canonical(tuple(canonical.values()), root_key)
     except ValueError:
-        return ()
+        return tuple(plans)
     preservation = _source_preservation(graph, tuple(canonical.values()))
-    return (
+    plans.append(
         PatchPlan(
             "canonical_pdf_reconstruction",
             (
@@ -727,3 +774,4 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
             source_preservation=preservation,
         ),
     )
+    return tuple(plans)
