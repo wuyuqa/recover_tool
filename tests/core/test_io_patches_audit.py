@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from recover_tool.core.audit import evidence_bytes, write_audit
-from recover_tool.core.io import atomic_publish, read_source
+from recover_tool.core.io import atomic_publish, atomic_publish_new, read_source
 from recover_tool.core.model import (
     CandidateResult,
     DamageIssue,
@@ -63,6 +64,43 @@ def test_read_and_atomic_publish(tmp_path: Path):
     assert target.read_bytes() == b"fixed"
 
 
+def test_read_source_enforces_limit_from_open_stream_not_pre_read_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source.write_bytes(b"0123456789")
+    original_stat = Path.stat
+
+    def stale_stat(path: Path, *args, **kwargs):
+        result = original_stat(path, *args, **kwargs)
+        if path == source:
+            return type("StaleStat", (), {"st_size": 0})()
+        return result
+
+    monkeypatch.setattr(Path, "stat", stale_stat)
+
+    with pytest.raises(ValueError, match="maximum size"):
+        read_source(source, max_bytes=4)
+
+
+def test_read_source_requests_only_maximum_plus_one_bytes(monkeypatch: pytest.MonkeyPatch):
+    reads: list[int] = []
+
+    class RecordingStream(BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            reads.append(size)
+            return super().read(size)
+
+    stream = RecordingStream(b"abc")
+    monkeypatch.setattr(Path, "open", lambda self, mode: stream)
+    monkeypatch.setattr(Path, "stat", lambda self: type("Stat", (), {"st_size": 3})())
+
+    artifact = read_source(Path("source"), max_bytes=3)
+
+    assert artifact.data == b"abc"
+    assert reads == [4]
+
+
 def test_atomic_publish_cleans_up_temporary_file_when_replace_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -75,6 +113,18 @@ def test_atomic_publish_cleans_up_temporary_file_when_replace_fails(
     with pytest.raises(OSError, match="replace failed"):
         atomic_publish(b"fixed", target)
 
+    assert list(target.parent.glob(f".{target.name}.*.tmp")) == []
+
+
+def test_atomic_publish_new_never_replaces_an_existing_destination(tmp_path: Path):
+    target = tmp_path / "recover" / "01.jpg"
+    target.parent.mkdir()
+    target.write_bytes(b"existing")
+
+    with pytest.raises(FileExistsError):
+        atomic_publish_new(b"new", target)
+
+    assert target.read_bytes() == b"existing"
     assert list(target.parent.glob(f".{target.name}.*.tmp")) == []
 
 

@@ -17,13 +17,11 @@ class SourceArtifact:
 
 def read_source(path: Path, max_bytes: int) -> SourceArtifact:
     source = Path(path)
-    size = source.stat().st_size
-    if size > max_bytes:
-        raise ValueError("source exceeds maximum size")
-
     with source.open("rb") as handle:
-        data = handle.read()
-    return SourceArtifact(source, size, hashlib.sha256(data).hexdigest(), data)
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("source exceeds maximum size")
+    return SourceArtifact(source, len(data), hashlib.sha256(data).hexdigest(), data)
 
 
 def atomic_publish(data: bytes, target: Path) -> None:
@@ -36,6 +34,22 @@ def atomic_publish(data: bytes, target: Path) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def atomic_publish_new(data: bytes, target: Path) -> None:
+    """Atomically publish to a destination that must not already exist."""
+    destination = Path(target)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, destination)
     finally:
         if temporary.exists():
             temporary.unlink()

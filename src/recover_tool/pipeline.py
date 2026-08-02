@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import multiprocessing
 import os
 import re
@@ -10,10 +11,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import Any, Callable
+from uuid import uuid4
 
-from recover_tool.core.audit import write_audit
+from recover_tool.core.audit import serialize_audit, write_audit_new
 from recover_tool.core.candidates import rank_candidates
-from recover_tool.core.io import atomic_publish, read_source
+from recover_tool.core.io import atomic_publish_new, read_source
 from recover_tool.core.model import (
     CandidateResult,
     DamageIssue,
@@ -53,6 +55,9 @@ _WINDOWS_RESERVED = {
     *(f"COM{number}" for number in range(1, 10)),
     *(f"LPT{number}" for number in range(1, 10)),
 }
+_STEM_LIMIT = 80
+_PROCESS_CLEANUP_SECONDS = 0.25
+_ZERO_BUDGET_AUDIT_GRACE_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +80,45 @@ class RecoveryOutcome:
     warnings: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _Destinations:
+    audit_path: Path
+    jpeg_path: Path
+    pdf_path: Path
+    eml_path: Path
+    staging_path: Path
+
+    def output_path(self, file_type: FileType) -> Path:
+        if file_type is FileType.JPEG:
+            return self.jpeg_path
+        if file_type is FileType.PDF:
+            return self.pdf_path
+        if file_type is FileType.EML:
+            return self.eml_path
+        raise ValueError("UNKNOWN has no output path")
+
+    @property
+    def output_paths(self) -> tuple[Path, Path, Path]:
+        return self.jpeg_path, self.pdf_path, self.eml_path
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerResult:
+    outcome: RecoveryOutcome
+    audit_json: str
+    staging_path: Path | None
+
+
+@dataclass(slots=True)
+class _BatchJob:
+    path: Path
+    destinations: _Destinations
+    process: Any
+    connection: Any
+    deadline: float
+    latest_audit_json: str | None = None
+
+
 def _empty_detection() -> DetectionResult:
     return DetectionResult(
         FileType.UNKNOWN,
@@ -93,33 +137,74 @@ def _deduplicate(items: list[str]) -> tuple[str, ...]:
 def _safe_stem(path: Path) -> str:
     stem = path.stem.strip()
     if re.fullmatch(r"[0-9]+", stem):
-        return f"{int(stem):02d}"
-    stem = re.sub(r"[\x00-\x1f<>:\"/\\|?*\s]+", "_", stem).strip(" ._")
-    stem = re.sub(r"_+", "_", stem)
-    if not stem:
-        stem = "recovered"
-    if stem.upper() in _WINDOWS_RESERVED:
-        stem = f"_{stem}"
-    return stem[:120]
+        stem = f"{int(stem):02d}"
+    else:
+        stem = re.sub(r"[\x00-\x1f<>:\"/\\|?*\s]+", "_", stem).strip(" ._")
+        stem = re.sub(r"_+", "_", stem)
+        if not stem:
+            stem = "recovered"
+        if stem.upper() in _WINDOWS_RESERVED:
+            stem = f"_{stem}"
+    return stem[:_STEM_LIMIT]
 
 
-def _audit_path(source: Path, audit_dir: Path) -> Path:
-    return Path(audit_dir) / f"{_safe_stem(source)}.audit.json"
+def _canonical(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
 
 
-def _output_path(source: Path, output_dir: Path, file_type: FileType) -> Path:
-    extension = _EXTENSIONS[file_type]
-    target = Path(output_dir) / f"{_safe_stem(source)}{extension}"
-    try:
-        same_as_source = target.resolve(strict=False) == source.resolve(strict=False)
-    except OSError:
-        same_as_source = target.absolute() == source.absolute()
-    if same_as_source:
-        target = target.with_name(f"{target.stem}.recovered{extension}")
-    return target
+def _suffixed_stem(stem: str, ordinal: int) -> str:
+    suffix = "" if ordinal == 1 else f"-{ordinal}"
+    return f"{stem[: max(1, _STEM_LIMIT - len(suffix))]}{suffix}"
 
 
-def _detect(data: bytes) -> tuple[DetectionResult, tuple[str, ...]]:
+def _candidate_destinations(
+    source: Path,
+    output_dir: Path,
+    audit_dir: Path,
+    stem: str,
+) -> tuple[Path, Path, Path, Path]:
+    output_root = Path(output_dir)
+    audit_root = Path(audit_dir)
+    return (
+        output_root / f"{stem}.jpg",
+        output_root / f"{stem}.pdf",
+        output_root / f"{stem}.eml",
+        audit_root / f"{stem}.audit.json",
+    )
+
+
+def _reserve_destinations(
+    sources: tuple[Path, ...],
+    output_dir: Path,
+    audit_dir: Path,
+) -> dict[Path, _Destinations]:
+    reserved = {_canonical(path) for path in sources}
+    result: dict[Path, _Destinations] = {}
+    for source in sources:
+        base = _safe_stem(source)
+        ordinal = 1
+        while True:
+            stem = _suffixed_stem(base, ordinal)
+            jpeg, pdf, eml, audit = _candidate_destinations(source, output_dir, audit_dir, stem)
+            candidates = (jpeg, pdf, eml, audit)
+            if all(_canonical(path) not in reserved and not path.exists() for path in candidates):
+                break
+            ordinal += 1
+        reserved.update(_canonical(path) for path in candidates)
+        output_root = Path(output_dir)
+        while True:
+            staging = output_root / f".{stem}.{uuid4().hex}.stage"
+            if _canonical(staging) not in reserved and not staging.exists():
+                break
+        reserved.add(_canonical(staging))
+        result[source] = _Destinations(audit, jpeg, pdf, eml, staging)
+    return result
+
+
+def _detect(
+    data: bytes,
+    on_progress: Callable[[DetectionResult, tuple[str, ...]], None] | None = None,
+) -> tuple[DetectionResult, tuple[str, ...]]:
     detectors: tuple[tuple[FileType, Callable[[bytes], FormatEvidence]], ...] = (
         (FileType.JPEG, detect_jpeg),
         (FileType.PDF, detect_pdf),
@@ -142,6 +227,8 @@ def _detect(data: bytes) -> tuple[DetectionResult, tuple[str, ...]]:
                     0.0,
                 )
             )
+        if on_progress is not None:
+            on_progress(fuse_evidence(tuple(results)), tuple(warnings))
     return fuse_evidence(tuple(results)), tuple(warnings)
 
 
@@ -171,6 +258,15 @@ def _validator_process(path: str, name: str, connection: Any) -> None:
         connection.close()
 
 
+def _stop_process(process: Any) -> None:
+    if process.is_alive():
+        process.terminate()
+        process.join(_PROCESS_CLEANUP_SECONDS)
+    if process.is_alive() and hasattr(process, "kill"):
+        process.kill()
+        process.join(_PROCESS_CLEANUP_SECONDS)
+
+
 def _run_validator(
     path: Path,
     name: str,
@@ -185,16 +281,14 @@ def _run_validator(
         args=(str(Path(path)), name, sending),
         daemon=False,
     )
+    started = False
     try:
         process.start()
+        started = True
         sending.close()
         process.join(budget_seconds)
         if process.is_alive():
-            process.terminate()
-            process.join(2.0)
-            if process.is_alive() and hasattr(process, "kill"):
-                process.kill()
-                process.join(2.0)
+            _stop_process(process)
             return None, (f"validator_timeout:{name}",)
         try:
             status, payload = receiving.recv() if receiving.poll() else ("error", None)
@@ -204,16 +298,14 @@ def _run_validator(
             return payload, ()
         return None, (f"validator_crash:{name}",)
     except (OSError, RuntimeError, ValueError):
-        if process.is_alive():
-            process.terminate()
-            process.join(2.0)
+        if started:
+            _stop_process(process)
         return None, (f"validator_crash:{name}",)
     finally:
         sending.close()
         receiving.close()
-        if process.is_alive():
-            process.terminate()
-            process.join(2.0)
+        if started:
+            _stop_process(process)
         process.close()
 
 
@@ -254,6 +346,7 @@ class _PipelineAdapter(DiagnosticAdapter):
         self.built: tuple[tuple[PatchPlan, bytes], ...] | None = None
         self.validations: dict[str, ValidationResult] = {}
         self.warnings: list[str] = []
+        self.on_change: Callable[[], None] | None = None
 
     @property
     def validator_name(self) -> str:
@@ -267,6 +360,8 @@ class _PipelineAdapter(DiagnosticAdapter):
             result, warnings = _run_validator(self.source_path, self.validator_name, self._budget())
             self.warnings.extend(warnings)
             self.source_validation = result or ValidationResult(False, 0.0, 0.0, warnings, {})
+            if self.on_change is not None:
+                self.on_change()
         return self.source_validation
 
     def build_candidates(self, data: bytes) -> tuple[tuple[PatchPlan, bytes], ...]:
@@ -280,6 +375,8 @@ class _PipelineAdapter(DiagnosticAdapter):
             except Exception as error:
                 self.warnings.append(f"candidate_build_error:{plan.name}:{type(error).__name__}")
         self.built = tuple(candidates)
+        if self.on_change is not None:
+            self.on_change()
         return self.built
 
     def validate_candidate(self, path: Path) -> ValidationResult:
@@ -296,80 +393,212 @@ class _PipelineAdapter(DiagnosticAdapter):
         self.warnings.extend(warnings)
         validation = result or ValidationResult(False, 0.0, 0.0, warnings, {})
         self.validations[digest] = validation
+        if self.on_change is not None:
+            self.on_change()
         return validation
 
 
-def _failure_payload(source: Path, warning: str) -> dict[str, Any]:
+def _audit_payload(
+    source_path: Path,
+    source_size: int | None,
+    source_sha256: str | None,
+    detection: DetectionResult,
+    source_validations: dict[FileType, ValidationResult],
+    issues: tuple[DamageIssue, ...],
+    candidates: tuple[CandidateResult, ...],
+    selected: CandidateResult | None,
+    output_path: Path | None,
+    selected_sha256: str | None,
+    warnings: tuple[str, ...],
+) -> dict[str, Any]:
     return {
         "schema_version": 1,
-        "source_path": source,
-        "source_size": None,
-        "source_sha256": None,
-        "detection": _empty_detection(),
-        "source_validations": {},
-        "issues": (),
-        "candidates": (),
-        "selected": None,
-        "output_path": None,
-        "selected_sha256": None,
-        "warnings": (warning,),
+        "source_path": source_path,
+        "source_size": source_size,
+        "source_sha256": source_sha256,
+        "detection": detection,
+        "source_validations": source_validations,
+        "issues": issues,
+        "candidates": candidates,
+        "selected": selected,
+        "output_path": output_path,
+        "selected_sha256": selected_sha256,
+        "warnings": warnings,
     }
 
 
-def _failure_outcome(
+def _base_failure_payload(source: Path, warning: str) -> dict[str, Any]:
+    return _audit_payload(
+        source,
+        None,
+        None,
+        _empty_detection(),
+        {},
+        (),
+        (),
+        None,
+        None,
+        None,
+        (warning,),
+    )
+
+
+def _failure_payload_from_progress(
     source: Path,
-    audit_dir: Path,
     warning: str,
-) -> RecoveryOutcome:
-    audit_path = _audit_path(source, audit_dir)
-    try:
-        write_audit(audit_path, _failure_payload(source, warning))
-        warnings = (warning,)
-    except Exception as error:
-        warnings = (warning, f"audit_write_error:{type(error).__name__}")
-    return RecoveryOutcome(
+    audit_json: str | None,
+) -> dict[str, Any]:
+    payload = json.loads(audit_json) if audit_json is not None else json.loads(serialize_audit(_base_failure_payload(source, warning)))
+    detection = payload.get("detection") or json.loads(serialize_audit(_empty_detection()))
+    conflicts = list(detection.get("conflicts") or ())
+    conflicts.append(
+        {
+            "code": f"pipeline.{warning}",
+            "weight": -1.0,
+            "offset": None,
+            "detail": warning,
+        }
+    )
+    detection["selected"] = FileType.UNKNOWN.value
+    detection["state"] = DecisionState.FINAL_UNKNOWN.value
+    detection["conflicts"] = conflicts
+    payload["detection"] = detection
+    payload["selected"] = None
+    payload["output_path"] = None
+    payload["selected_sha256"] = None
+    payload["warnings"] = list(dict.fromkeys([*(payload.get("warnings") or ()), warning]))
+    return payload
+
+
+def _emit_progress(progress: Callable[[str], None] | None, payload: dict[str, Any]) -> str:
+    audit_json = serialize_audit(payload)
+    if progress is not None:
+        progress(audit_json)
+    return audit_json
+
+
+def _diagnostic_records(
+    adapters: dict[FileType, _PipelineAdapter],
+) -> tuple[tuple[DamageIssue, ...], tuple[CandidateResult, ...]]:
+    issues: list[DamageIssue] = []
+    candidates: list[CandidateResult] = []
+    for file_type in _TYPE_ORDER:
+        adapter = adapters[file_type]
+        issues.extend(adapter.issues)
+        for index, (plan, data) in enumerate(adapter.built or ()):
+            digest = sha256(data).hexdigest()
+            validation = adapter.validations.get(digest)
+            if validation is None:
+                validation = ValidationResult(False, 0.0, 0.0, ("candidate_not_validated",), {})
+            path = Path(f"{file_type.value.lower()}-candidate-{index}{_EXTENSIONS[file_type]}")
+            candidates.append(CandidateResult(plan, path, validation, 0.0))
+    return tuple(issues), tuple(candidates)
+
+
+def _worker_failure(
+    source: Path,
+    destinations: _Destinations,
+    warning: str,
+    audit_json: str | None = None,
+) -> _WorkerResult:
+    payload = _failure_payload_from_progress(source, warning, audit_json)
+    warnings = tuple(payload["warnings"])
+    outcome = RecoveryOutcome(
         source,
         FileType.UNKNOWN,
         DecisionState.FINAL_UNKNOWN,
         None,
-        audit_path,
+        destinations.audit_path,
         None,
         warnings,
     )
+    return _WorkerResult(outcome, json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")), None)
 
 
-def _recover_one(
+def _recover_one_impl(
     path: Path,
-    output_dir: Path,
-    audit_dir: Path,
+    destinations: _Destinations,
     config: RecoveryConfig,
-) -> RecoveryOutcome:
+    deadline: float,
+    progress: Callable[[str], None] | None = None,
+) -> _WorkerResult:
     source_path = Path(path)
-    audit_path = _audit_path(source_path, audit_dir)
+    latest_audit_json: str | None = None
     try:
         artifact = read_source(source_path, max_bytes=max(0, config.max_bytes))
     except Exception as error:
-        return _failure_outcome(source_path, audit_dir, f"source_error:{type(error).__name__}")
+        return _worker_failure(source_path, destinations, f"source_error:{type(error).__name__}")
 
-    deadline = monotonic() + max(0.0, config.per_file_seconds)
     warnings: list[str] = []
-    detection, detector_warnings = _detect(artifact.data)
-    warnings.extend(detector_warnings)
-    if monotonic() >= deadline:
-        return _failure_outcome(source_path, audit_dir, "per_file_deadline_exceeded")
+    latest_audit_json = _emit_progress(
+        progress,
+        _audit_payload(
+            source_path,
+            artifact.size,
+            artifact.sha256,
+            _empty_detection(),
+            {},
+            (),
+            (),
+            None,
+            None,
+            None,
+            (),
+        ),
+    )
 
-    output_path: Path | None = None
-    selected_sha256: str | None = None
-    selected: CandidateResult | None = None
-    candidates: tuple[CandidateResult, ...] = ()
-    all_issues: tuple[DamageIssue, ...] = ()
-    source_validations: dict[FileType, ValidationResult] = {}
+    def detector_progress(partial_detection: DetectionResult, partial_warnings: tuple[str, ...]) -> None:
+        nonlocal latest_audit_json
+        latest_audit_json = _emit_progress(
+            progress,
+            _audit_payload(
+                source_path,
+                artifact.size,
+                artifact.sha256,
+                partial_detection,
+                {},
+                (),
+                (),
+                None,
+                None,
+                None,
+                partial_warnings,
+            ),
+        )
+
+    detection, detector_warnings = _detect(artifact.data, detector_progress)
+    warnings.extend(detector_warnings)
+    latest_audit_json = _emit_progress(
+        progress,
+        _audit_payload(
+            source_path,
+            artifact.size,
+            artifact.sha256,
+            detection,
+            {},
+            (),
+            (),
+            None,
+            None,
+            None,
+            _deduplicate(warnings),
+        ),
+    )
+    if monotonic() >= deadline:
+        return _worker_failure(source_path, destinations, "per_file_deadline_exceeded", latest_audit_json)
 
     try:
         temporary = TemporaryDirectory(prefix="recover-tool-")
     except OSError as error:
-        return _failure_outcome(source_path, audit_dir, f"temporary_error:{type(error).__name__}")
+        return _worker_failure(
+            source_path,
+            destinations,
+            f"temporary_error:{type(error).__name__}",
+            latest_audit_json,
+        )
+
     cleanup_attempted = False
+    staging_path: Path | None = None
     try:
         root = Path(temporary.name)
         source_copy = root / "source.bin"
@@ -378,6 +607,37 @@ def _recover_one(
             file_type: _PipelineAdapter(file_type, source_copy, deadline, config.max_candidates)
             for file_type in _TYPE_ORDER
         }
+
+        def adapter_progress() -> None:
+            nonlocal latest_audit_json
+            partial_validations = {
+                adapter.file_type: adapter.source_validation
+                for adapter in adapters.values()
+                if adapter.source_validation is not None
+            }
+            partial_issues, partial_candidates = _diagnostic_records(adapters)
+            partial_warnings = _deduplicate(
+                [*warnings, *(warning for adapter in adapters.values() for warning in adapter.warnings)]
+            )
+            latest_audit_json = _emit_progress(
+                progress,
+                _audit_payload(
+                    source_path,
+                    artifact.size,
+                    artifact.sha256,
+                    detection,
+                    partial_validations,
+                    partial_issues,
+                    partial_candidates,
+                    None,
+                    None,
+                    None,
+                    partial_warnings,
+                ),
+            )
+
+        for adapter in adapters.values():
+            adapter.on_change = adapter_progress
         if detection.state in {DecisionState.AMBIGUOUS, DecisionState.UNKNOWN_CANDIDATE}:
             detection = escalate_detection(
                 artifact.data,
@@ -385,86 +645,175 @@ def _recover_one(
                 adapters,
                 budget_seconds=max(0.0, deadline - monotonic()),
             )
-        final_type = detection.selected if detection.selected in _TYPE_ORDER else FileType.UNKNOWN
+        source_validations = {
+            adapter.file_type: adapter.source_validation
+            for adapter in adapters.values()
+            if adapter.source_validation is not None
+        }
         for adapter in adapters.values():
             warnings.extend(adapter.warnings)
-            if adapter.source_validation is not None:
-                source_validations[adapter.file_type] = adapter.source_validation
-        if final_type is not FileType.UNKNOWN and monotonic() < deadline:
-            adapter = adapters[final_type]
-            source_validation = adapter.validate_source(artifact.data)
-            source_validations[final_type] = source_validation
-            built = adapter.build_candidates(artifact.data)
-            all_issues = adapter.issues
-            if not built and source_validation.loadable:
-                built = (
-                    (
-                        PatchPlan("source_passthrough", (), (), 0.0, 1.0),
-                        artifact.data,
-                    ),
+        issues, diagnostic_candidates = _diagnostic_records(adapters)
+        latest_audit_json = _emit_progress(
+            progress,
+            _audit_payload(
+                source_path,
+                artifact.size,
+                artifact.sha256,
+                detection,
+                source_validations,
+                issues,
+                diagnostic_candidates,
+                None,
+                None,
+                None,
+                _deduplicate(warnings),
+            ),
+        )
+        final_type = detection.selected if detection.selected in _TYPE_ORDER else FileType.UNKNOWN
+        if final_type is FileType.UNKNOWN:
+            cleanup_attempted = True
+            try:
+                temporary.cleanup()
+            except OSError as error:
+                warnings.append(f"temporary_cleanup_error:{type(error).__name__}")
+            issues, diagnostic_candidates = _diagnostic_records(adapters)
+            payload = _audit_payload(
+                source_path,
+                artifact.size,
+                artifact.sha256,
+                detection,
+                source_validations,
+                issues,
+                diagnostic_candidates,
+                None,
+                None,
+                None,
+                _deduplicate(warnings),
+            )
+            return _WorkerResult(
+                RecoveryOutcome(
+                    source_path,
+                    FileType.UNKNOWN,
+                    detection.state,
+                    None,
+                    destinations.audit_path,
+                    None,
+                    _deduplicate(warnings),
+                ),
+                serialize_audit(payload),
+                None,
+            )
+
+        adapter = adapters[final_type]
+        source_validation = adapter.validate_source(artifact.data)
+        source_validations[final_type] = source_validation
+        built = adapter.build_candidates(artifact.data)
+        if not built and source_validation.loadable:
+            built = ((PatchPlan("source_passthrough", (), (), 0.0, 1.0), artifact.data),)
+        materialized: list[CandidateResult] = []
+        for index, (plan, candidate_data) in enumerate(built[: max(0, config.max_candidates)]):
+            if monotonic() >= deadline:
+                warnings.extend(adapter.warnings)
+                issues, _ = _diagnostic_records(adapters)
+                partial_payload = _audit_payload(
+                    source_path,
+                    artifact.size,
+                    artifact.sha256,
+                    detection,
+                    source_validations,
+                    issues,
+                    tuple(materialized),
+                    None,
+                    None,
+                    None,
+                    _deduplicate(warnings),
                 )
-            materialized: list[CandidateResult] = []
-            for index, (plan, candidate_data) in enumerate(built[: max(0, config.max_candidates)]):
-                if monotonic() >= deadline:
-                    warnings.append("per_file_deadline_exceeded")
-                    break
-                candidate_path = root / f"candidate-{index}{_EXTENSIONS[final_type]}"
-                candidate_path.write_bytes(candidate_data)
-                validation = adapter.validate_candidate(candidate_path)
-                materialized.append(CandidateResult(plan, candidate_path, validation, 0.0))
-            candidates = tuple(materialized)
-            ranked = rank_candidates(source_validation, candidates)
-            if ranked:
-                best = ranked[0]
-                candidate_data = best.output_path.read_bytes()
-                target = _output_path(source_path, output_dir, final_type)
-                try:
-                    atomic_publish(candidate_data, target)
-                    output_path = target
-                    selected_sha256 = sha256(candidate_data).hexdigest()
-                    selected = replace(best, output_path=target)
-                except OSError as error:
-                    warnings.append(f"publish_error:{type(error).__name__}")
-            warnings.extend(adapter.warnings)
+                return _worker_failure(
+                    source_path,
+                    destinations,
+                    "per_file_deadline_exceeded",
+                    serialize_audit(partial_payload),
+                )
+            candidate_path = root / f"candidate-{index}{_EXTENSIONS[final_type]}"
+            candidate_path.write_bytes(candidate_data)
+            validation = adapter.validate_candidate(candidate_path)
+            materialized.append(CandidateResult(plan, candidate_path, validation, 0.0))
+            current_issues, _ = _diagnostic_records(adapters)
+            latest_audit_json = _emit_progress(
+                progress,
+                _audit_payload(
+                    source_path,
+                    artifact.size,
+                    artifact.sha256,
+                    detection,
+                    source_validations,
+                    current_issues,
+                    tuple(
+                        replace(candidate, output_path=Path(candidate.output_path.name))
+                        for candidate in materialized
+                    ),
+                    None,
+                    None,
+                    None,
+                    _deduplicate([*warnings, *adapter.warnings]),
+                ),
+            )
+
+        candidates = tuple(materialized)
+        ranked = rank_candidates(source_validation, candidates)
+        output_path: Path | None = None
+        selected_sha256: str | None = None
+        selected: CandidateResult | None = None
+        if ranked:
+            best = ranked[0]
+            candidate_data = best.output_path.read_bytes()
+            atomic_publish_new(candidate_data, destinations.staging_path)
+            staging_path = destinations.staging_path
+            output_path = destinations.output_path(final_type)
+            selected_sha256 = sha256(candidate_data).hexdigest()
+            selected = replace(best, output_path=output_path)
+
+        warnings.extend(adapter.warnings)
         cleanup_attempted = True
         try:
             temporary.cleanup()
         except OSError as error:
             warnings.append(f"temporary_cleanup_error:{type(error).__name__}")
-        warnings_tuple = _deduplicate(warnings)
         audit_candidates = tuple(
             replace(candidate, output_path=Path(candidate.output_path.name))
             for candidate in candidates
         )
-        payload = {
-            "schema_version": 1,
-            "source_path": source_path,
-            "source_size": artifact.size,
-            "source_sha256": artifact.sha256,
-            "detection": detection,
-            "source_validations": source_validations,
-            "issues": all_issues,
-            "candidates": audit_candidates,
-            "selected": selected,
-            "output_path": output_path,
-            "selected_sha256": selected_sha256,
-            "warnings": warnings_tuple,
-        }
-        try:
-            write_audit(audit_path, payload)
-        except Exception as error:
-            warnings_tuple = _deduplicate([*warnings_tuple, f"audit_write_error:{type(error).__name__}"])
-        return RecoveryOutcome(
+        final_issues, _ = _diagnostic_records(adapters)
+        payload = _audit_payload(
+            source_path,
+            artifact.size,
+            artifact.sha256,
+            detection,
+            source_validations,
+            final_issues,
+            audit_candidates,
+            selected,
+            output_path,
+            selected_sha256,
+            _deduplicate(warnings),
+        )
+        outcome = RecoveryOutcome(
             source_path,
             final_type,
             detection.state,
             output_path,
-            audit_path,
+            destinations.audit_path,
             selected_sha256,
-            warnings_tuple,
+            _deduplicate(warnings),
         )
+        return _WorkerResult(outcome, serialize_audit(payload), staging_path)
     except Exception as error:
-        return _failure_outcome(source_path, audit_dir, f"pipeline_crash:{type(error).__name__}")
+        return _worker_failure(
+            source_path,
+            destinations,
+            f"pipeline_crash:{type(error).__name__}",
+            latest_audit_json,
+        )
     finally:
         if not cleanup_attempted:
             try:
@@ -473,8 +822,227 @@ def _recover_one(
                 pass
 
 
+def _worker_entry(
+    source: str,
+    destinations: _Destinations,
+    config: RecoveryConfig,
+    deadline: float,
+    connection: Any,
+) -> None:
+    def progress(audit_json: str) -> None:
+        connection.send(("progress", audit_json))
+
+    try:
+        result = _recover_one_impl(Path(source), destinations, config, deadline, progress)
+        connection.send(("result", result))
+    except BaseException as error:
+        try:
+            connection.send(("error", type(error).__name__))
+        except (BrokenPipeError, EOFError, OSError):
+            pass
+    finally:
+        connection.close()
+
+
+_single_worker = _worker_entry
+_batch_worker = _worker_entry
+
+
+def _cleanup_staging(destinations: _Destinations) -> tuple[str, ...]:
+    try:
+        if destinations.staging_path.exists():
+            destinations.staging_path.unlink()
+    except OSError as error:
+        return (f"staging_cleanup_error:{type(error).__name__}",)
+    return ()
+
+
+def _publish_staging(staging_path: Path, output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    os.link(staging_path, output_path)
+    staging_path.unlink()
+
+
+def _write_final_audit(
+    outcome: RecoveryOutcome,
+    payload: dict[str, Any],
+) -> RecoveryOutcome:
+    payload["warnings"] = list(outcome.warnings)
+    try:
+        write_audit_new(outcome.audit_path, payload)
+        return outcome
+    except Exception as error:
+        return replace(
+            outcome,
+            warnings=_deduplicate([*outcome.warnings, f"audit_write_error:{type(error).__name__}"]),
+        )
+
+
+def _finalize_worker_result(
+    result: _WorkerResult,
+    destinations: _Destinations,
+) -> RecoveryOutcome:
+    outcome = result.outcome
+    payload = json.loads(result.audit_json)
+    if result.staging_path is not None and outcome.output_path is not None:
+        try:
+            _publish_staging(result.staging_path, outcome.output_path)
+        except Exception as error:
+            cleanup_warnings = _cleanup_staging(destinations)
+            warning = (
+                "publish_collision"
+                if isinstance(error, FileExistsError)
+                else f"publish_error:{type(error).__name__}"
+            )
+            outcome = replace(
+                outcome,
+                output_path=None,
+                selected_sha256=None,
+                warnings=_deduplicate([*outcome.warnings, warning, *cleanup_warnings]),
+            )
+            payload["selected"] = None
+            payload["output_path"] = None
+            payload["selected_sha256"] = None
+    else:
+        cleanup_warnings = _cleanup_staging(destinations)
+        if cleanup_warnings:
+            outcome = replace(
+                outcome,
+                warnings=_deduplicate([*outcome.warnings, *cleanup_warnings]),
+            )
+    return _write_final_audit(outcome, payload)
+
+
+def _finalize_failure(
+    source: Path,
+    destinations: _Destinations,
+    warning: str,
+    latest_audit_json: str | None,
+) -> RecoveryOutcome:
+    cleanup_warnings = _cleanup_staging(destinations)
+    payload = _failure_payload_from_progress(source, warning, latest_audit_json)
+    warnings = _deduplicate([*payload["warnings"], *cleanup_warnings])
+    outcome = RecoveryOutcome(
+        source,
+        FileType.UNKNOWN,
+        DecisionState.FINAL_UNKNOWN,
+        None,
+        destinations.audit_path,
+        None,
+        warnings,
+    )
+    return _write_final_audit(outcome, payload)
+
+
+def _drain_connection(connection: Any) -> tuple[str | None, Any, str | None]:
+    status: str | None = None
+    payload: Any = None
+    latest: str | None = None
+    while True:
+        try:
+            ready = connection.poll()
+        except (BrokenPipeError, EOFError, OSError):
+            return status or "error", payload, latest
+        if not ready:
+            break
+        try:
+            message, value = connection.recv()
+        except (EOFError, OSError):
+            return status or "error", payload, latest
+        if message == "progress":
+            latest = value
+        else:
+            status, payload = message, value
+    return status, payload, latest
+
+
+def _stop_and_drain(process: Any, connection: Any) -> tuple[str | None, Any, str | None]:
+    _stop_process(process)
+    return _drain_connection(connection)
+
+
+def _latest_audit_json(
+    current: str | None,
+    payload: Any,
+    latest: str | None,
+) -> str | None:
+    if isinstance(payload, _WorkerResult):
+        return payload.audit_json
+    return latest or current
+
+
 def recover_one(path: Path, output_dir: Path, config: RecoveryConfig) -> RecoveryOutcome:
-    return _recover_one(Path(path), Path(output_dir), Path(output_dir), config)
+    source = Path(path)
+    started_at = monotonic()
+    destinations = _reserve_destinations((source,), Path(output_dir), Path(output_dir))[source]
+    deadline = started_at + max(0.0, config.per_file_seconds)
+    outer_deadline = (
+        deadline
+        if config.per_file_seconds > 0
+        else started_at + _ZERO_BUDGET_AUDIT_GRACE_SECONDS
+    )
+    context = multiprocessing.get_context("spawn")
+    receiving, sending = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_single_worker,
+        args=(str(source), destinations, config, deadline, sending),
+        daemon=False,
+    )
+    latest_audit_json: str | None = None
+    process_started = False
+    try:
+        process.start()
+        process_started = True
+        sending.close()
+        while True:
+            status, payload, latest = _drain_connection(receiving)
+            latest_audit_json = latest or latest_audit_json
+            if status == "result" and isinstance(payload, _WorkerResult):
+                process.join(_PROCESS_CLEANUP_SECONDS)
+                return _finalize_worker_result(payload, destinations)
+            if status == "error":
+                _, stopped_payload, latest = _stop_and_drain(process, receiving)
+                latest_audit_json = _latest_audit_json(
+                    latest_audit_json,
+                    stopped_payload,
+                    latest,
+                )
+                return _finalize_failure(source, destinations, "worker_crash", latest_audit_json)
+            if not process.is_alive():
+                status, payload, latest = _drain_connection(receiving)
+                latest_audit_json = latest or latest_audit_json
+                if status == "result" and isinstance(payload, _WorkerResult):
+                    return _finalize_worker_result(payload, destinations)
+                return _finalize_failure(source, destinations, "worker_crash", latest_audit_json)
+            if monotonic() >= outer_deadline:
+                status, payload, latest = _drain_connection(receiving)
+                latest_audit_json = latest or latest_audit_json
+                if status == "result" and isinstance(payload, _WorkerResult):
+                    process.join(_PROCESS_CLEANUP_SECONDS)
+                    return _finalize_worker_result(payload, destinations)
+                _, stopped_payload, latest = _stop_and_drain(process, receiving)
+                latest_audit_json = _latest_audit_json(
+                    latest_audit_json,
+                    stopped_payload,
+                    latest,
+                )
+                return _finalize_failure(
+                    source,
+                    destinations,
+                    "per_file_deadline_exceeded",
+                    latest_audit_json,
+                )
+            sleep(0.005)
+    except (OSError, RuntimeError, ValueError):
+        if process_started:
+            _stop_process(process)
+        return _finalize_failure(source, destinations, "worker_start_error", latest_audit_json)
+    finally:
+        sending.close()
+        receiving.close()
+        if process_started:
+            _stop_process(process)
+        process.close()
 
 
 def inspect_path(path: Path, config: RecoveryConfig | None = None) -> dict[str, Any]:
@@ -490,42 +1058,20 @@ def inspect_path(path: Path, config: RecoveryConfig | None = None) -> dict[str, 
     }
 
 
-def _batch_worker(
-    source: str,
-    output_dir: str,
-    audit_dir: str,
-    config: RecoveryConfig,
-    connection: Any,
-) -> None:
-    try:
-        outcome = _recover_one(Path(source), Path(output_dir), Path(audit_dir), config)
-        connection.send(("ok", outcome))
-    except BaseException as error:
-        try:
-            connection.send(("error", type(error).__name__))
-        except (BrokenPipeError, EOFError, OSError):
-            pass
-    finally:
-        connection.close()
-
-
-@dataclass(slots=True)
-class _BatchJob:
-    path: Path
-    process: Any
-    connection: Any
-    started: float
-
-
-def _finish_job(job: _BatchJob, terminate: bool = False) -> None:
-    if terminate and job.process.is_alive():
-        job.process.terminate()
-    job.process.join(2.0)
-    if job.process.is_alive() and hasattr(job.process, "kill"):
-        job.process.kill()
-        job.process.join(2.0)
+def _finish_job(
+    job: _BatchJob,
+    terminate: bool = False,
+) -> tuple[str | None, Any, str | None]:
+    drained: tuple[str | None, Any, str | None] = (None, None, None)
+    if terminate:
+        drained = _stop_and_drain(job.process, job.connection)
+    else:
+        job.process.join(_PROCESS_CLEANUP_SECONDS)
+        if job.process.is_alive():
+            drained = _stop_and_drain(job.process, job.connection)
     job.connection.close()
     job.process.close()
+    return drained
 
 
 def _recover_batch(
@@ -540,7 +1086,8 @@ def _recover_batch(
     paths = tuple(sorted((path for path in source_root.iterdir() if path.is_file()), key=lambda path: path.name))
     if not paths:
         return ()
-    deadline = monotonic() + max(0.0, config.batch_seconds)
+    destinations = _reserve_destinations(paths, output_root, audit_root)
+    batch_deadline = monotonic() + max(0.0, config.batch_seconds)
     cpu_limit = min(os.cpu_count() or 1, 4)
     worker_limit = max(1, min(config.workers, cpu_limit, len(paths)))
     context = multiprocessing.get_context("spawn")
@@ -549,69 +1096,124 @@ def _recover_batch(
     outcomes: dict[Path, RecoveryOutcome] = {}
 
     while pending or running:
-        now = monotonic()
-        completed_keys: list[str] = []
+        completed: list[str] = []
         for key, job in tuple(running.items()):
-            if job.connection.poll():
-                try:
-                    status, payload = job.connection.recv()
-                except (EOFError, OSError):
-                    status, payload = "error", None
+            status, payload, latest = _drain_connection(job.connection)
+            job.latest_audit_json = latest or job.latest_audit_json
+            if status == "result" and isinstance(payload, _WorkerResult):
+                _finish_job(job)
+                outcomes[job.path] = _finalize_worker_result(payload, job.destinations)
+                completed.append(key)
+            elif status == "error":
+                _, stopped_payload, latest = _finish_job(job, terminate=True)
+                job.latest_audit_json = _latest_audit_json(
+                    job.latest_audit_json,
+                    stopped_payload,
+                    latest,
+                )
+                outcomes[job.path] = _finalize_failure(
+                    job.path,
+                    job.destinations,
+                    "worker_crash",
+                    job.latest_audit_json,
+                )
+                completed.append(key)
+            elif not job.process.is_alive():
+                status, payload, latest = _drain_connection(job.connection)
+                job.latest_audit_json = latest or job.latest_audit_json
                 _finish_job(job)
                 outcomes[job.path] = (
-                    payload
-                    if status == "ok" and isinstance(payload, RecoveryOutcome)
-                    else _failure_outcome(job.path, audit_root, "worker_crash")
+                    _finalize_worker_result(payload, job.destinations)
+                    if status == "result" and isinstance(payload, _WorkerResult)
+                    else _finalize_failure(
+                        job.path,
+                        job.destinations,
+                        "worker_crash",
+                        job.latest_audit_json,
+                    )
                 )
-                completed_keys.append(key)
-            elif not job.process.is_alive():
-                _finish_job(job)
-                outcomes[job.path] = _failure_outcome(job.path, audit_root, "worker_crash")
-                completed_keys.append(key)
-            elif now - job.started >= max(0.0, config.per_file_seconds):
-                _finish_job(job, terminate=True)
-                outcomes[job.path] = _failure_outcome(
-                    job.path,
-                    audit_root,
-                    "per_file_deadline_exceeded",
-                )
-                completed_keys.append(key)
-        for key in completed_keys:
+                completed.append(key)
+        for key in completed:
             running.pop(key, None)
 
         now = monotonic()
-        if now >= deadline:
+        if now >= batch_deadline:
             for key, job in tuple(running.items()):
-                _finish_job(job, terminate=True)
-                outcomes[job.path] = _failure_outcome(job.path, audit_root, "batch_deadline_exceeded")
+                _, stopped_payload, latest = _finish_job(job, terminate=True)
+                job.latest_audit_json = _latest_audit_json(
+                    job.latest_audit_json,
+                    stopped_payload,
+                    latest,
+                )
+                outcomes[job.path] = _finalize_failure(
+                    job.path,
+                    job.destinations,
+                    "batch_deadline_exceeded",
+                    job.latest_audit_json,
+                )
                 running.pop(key, None)
             for path in pending:
-                outcomes[path] = _failure_outcome(path, audit_root, "batch_deadline_exceeded")
+                outcomes[path] = _finalize_failure(
+                    path,
+                    destinations[path],
+                    "batch_deadline_exceeded",
+                    None,
+                )
             pending.clear()
             break
 
-        while pending and len(running) < worker_limit and monotonic() < deadline:
+        timed_out: list[str] = []
+        for key, job in running.items():
+            if now >= job.deadline:
+                _, stopped_payload, latest = _finish_job(job, terminate=True)
+                job.latest_audit_json = _latest_audit_json(
+                    job.latest_audit_json,
+                    stopped_payload,
+                    latest,
+                )
+                outcomes[job.path] = _finalize_failure(
+                    job.path,
+                    job.destinations,
+                    "per_file_deadline_exceeded",
+                    job.latest_audit_json,
+                )
+                timed_out.append(key)
+        for key in timed_out:
+            running.pop(key, None)
+
+        while pending and len(running) < worker_limit and monotonic() < batch_deadline:
             path = pending.pop(0)
             receiving, sending = context.Pipe(duplex=False)
+            started_at = monotonic()
+            deadline = started_at + max(0.0, config.per_file_seconds)
             process = context.Process(
                 target=_batch_worker,
-                args=(str(path), str(output_root), str(audit_root), config, sending),
+                args=(str(path), destinations[path], config, deadline, sending),
                 daemon=False,
             )
             try:
                 process.start()
                 sending.close()
-                running[str(path)] = _BatchJob(path, process, receiving, monotonic())
+                running[str(path)] = _BatchJob(
+                    path,
+                    destinations[path],
+                    process,
+                    receiving,
+                    deadline,
+                )
             except (OSError, RuntimeError, ValueError):
                 sending.close()
                 receiving.close()
-                if process.is_alive():
-                    process.terminate()
-                    process.join(2.0)
+                _stop_process(process)
                 process.close()
-                outcomes[path] = _failure_outcome(path, audit_root, "worker_start_error")
+                outcomes[path] = _finalize_failure(
+                    path,
+                    destinations[path],
+                    "worker_start_error",
+                    None,
+                )
         if running:
-            sleep(0.01)
+            sleep(0.005)
 
     return tuple(outcomes[path] for path in paths)
 

@@ -43,7 +43,13 @@ def _outcome_payload(outcome: RecoveryOutcome) -> dict[str, Any]:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="recover-tool")
+    parser = argparse.ArgumentParser(
+        prog="recover-tool",
+        description=(
+            "inspect exits 0 after local analysis; repair and batch exit 0 only when "
+            "every requested recovery publishes an output, otherwise 1"
+        ),
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     inspect_command = commands.add_parser("inspect")
@@ -83,7 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         outcome = recover_one(arguments.path, arguments.output, config)
         print(serialize_audit({"command": "repair", "outcome": _outcome_payload(outcome)}))
-        return 0
+        return 0 if outcome.output_path is not None else 1
 
     config = RecoveryConfig(
         per_file_seconds=arguments.timeout,
@@ -101,7 +107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
         )
     )
-    return 0
+    return 0 if all(outcome.output_path is not None for outcome in outcomes) else 1
 
 
 if __name__ == "__main__":

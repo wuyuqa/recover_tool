@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Mapping
 
-from recover_tool.core.io import atomic_publish
+from recover_tool.core.io import atomic_publish, atomic_publish_new
 from recover_tool.core.model import PatchOp
 
 
@@ -70,3 +70,7 @@ def serialize_audit(payload: Any) -> str:
 
 def write_audit(path: Path, payload: Any) -> None:
     atomic_publish(serialize_audit(payload).encode("utf-8"), path)
+
+
+def write_audit_new(path: Path, payload: Any) -> None:
+    atomic_publish_new(serialize_audit(payload).encode("utf-8"), path)
