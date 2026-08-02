@@ -385,6 +385,26 @@ def test_indirect_image_mask_true_resource_qualifies_and_validates(tmp_path: Pat
     assert result.metrics["non_blank_pages"] == 1
 
 
+@pytest.mark.parametrize(
+    "image_mask",
+    [b"bogus", b"/Maybe"],
+    ids=["keyword", "name"],
+)
+def test_invalid_image_mask_values_do_not_fall_back_to_normal_image(image_mask: bytes):
+    payload = b"/Im0 Do"
+    resources = b"<< /XObject << /Im0 5 0 R >> >>"
+    image = (
+        b"5 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+        b"/ImageMask "
+        + image_mask
+        + b" /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\n"
+        b"stream\n\xff\x00\x00\nendstream\nendobj\n"
+    )
+    damaged = _damaged_pdf_with_resources(payload, resources, image)
+
+    assert generate_pdf_plans(damaged, parse_pdf(damaged)) == ()
+
+
 def test_text_font_state_persists_across_text_objects():
     payload = b"BT /F1 12 Tf ET BT (persistent font) Tj ET"
     resources = b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
