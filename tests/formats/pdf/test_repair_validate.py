@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import zlib
 from pathlib import Path
 
+import pytest
+
 from recover_tool.core.patches import apply_patch_plan
+from recover_tool.formats.pdf import validate as pdf_validate
 from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.repair import diagnose_pdf, generate_pdf_plans
 from recover_tool.formats.pdf.serialize import serialize_pdf
@@ -92,7 +96,8 @@ def test_missing_page_object_salvages_only_surviving_page(tmp_path: Path):
 
 
 def test_flate_payload_containing_endstream_bytes_is_preserved_exactly():
-    payload = zlib.compress(b"prefix endstream suffix" * 20)
+    payload = zlib.compress(b"prefix endstream suffix" * 20, level=0)
+    assert b"endstream" in payload
     source = minimal_pdf(stream_payload=payload).replace(b"/Length ", b"/Filter /FlateDecode /Length ")
     damaged = source[: source.index(b"xref")]
     graph = parse_pdf(damaged)
@@ -135,3 +140,143 @@ def test_validator_captures_parser_repair_warnings_and_reduces_score(tmp_path: P
     assert result.metrics["warning_count"] >= 1
     assert result.structural_score < 1.0
     assert result.metrics["non_blank_pages"] == 1
+
+
+def test_generation_collision_keeps_one_page_and_matching_kids_reference():
+    source = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R 3 1 R] /Count 2 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length 26 >>\nstream\n0 0 10 10 re f % old page\nendstream\nendobj\n"
+        b"3 1 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R >> endobj\n"
+        b"5 0 obj << /Length 26 >>\nstream\n0 0 20 20 re f % new page\nendstream\nendobj\n"
+    )
+
+    candidate = apply_patch_plan(source, generate_pdf_plans(source, parse_pdf(source))[0])
+    rebuilt = parse_pdf(candidate)
+    pages = [obj for obj in rebuilt.objects if dict(obj.dictionary).get(b"Type") == b"Page"]
+    pages_root = next(obj for obj in rebuilt.objects if dict(obj.dictionary).get(b"Type") == b"Pages")
+
+    assert [(page.number, page.generation) for page in pages] == [(3, 1)]
+    assert dict(pages_root.dictionary)[b"Kids"] == ((3, 1, b"R"),)
+    assert dict(pages_root.dictionary)[b"Count"] == 1
+
+
+def test_empty_content_stream_does_not_produce_a_reconstruction_plan():
+    source = minimal_pdf(stream_payload=b"")
+    damaged = source[: source.index(b"xref")]
+
+    assert generate_pdf_plans(damaged, parse_pdf(damaged)) == ()
+
+
+def test_real_media_box_values_remain_numeric_in_canonical_output():
+    source = minimal_pdf().replace(b"[0 0 200 200]", b"[0.5 0 200.25 200]")
+    damaged = source[: source.index(b"xref")]
+
+    plans = generate_pdf_plans(damaged, parse_pdf(damaged))
+
+    assert plans
+    candidate = apply_patch_plan(damaged, plans[0])
+    assert b"/MediaBox [0.5 0 200.25 200]" in candidate
+    assert b"/0.5" not in candidate
+    assert b"/200.25" not in candidate
+
+
+def test_source_preservation_counts_only_bytes_copied_verbatim():
+    source = minimal_pdf(text="preservation payload")
+    damaged = source[: source.index(b"xref")]
+    graph = parse_pdf(damaged)
+    stream = next(obj.stream for obj in graph.objects if obj.stream is not None)
+    physical_object_bytes = sum(obj.end_offset - obj.offset for obj in graph.objects if obj.standalone)
+
+    plan = generate_pdf_plans(damaged, graph)[0]
+
+    expected = (stream.data_end_offset - stream.data_offset) / physical_object_bytes
+    assert plan.source_preservation == pytest.approx(expected)
+    assert 0.0 < plan.source_preservation < 1.0
+    assert plan.estimated_cost > 0.0
+
+
+def test_classic_xref_rejects_generation_outside_five_digit_in_use_range():
+    source = minimal_pdf().replace(b"1 0 obj", b"1 100000 obj")
+    graph = parse_pdf(source)
+
+    with pytest.raises(ValueError, match="generation"):
+        serialize_pdf(graph, (1, 2, 3, 4))
+
+
+def test_canonical_serialization_is_deterministic():
+    graph = parse_pdf(minimal_pdf())
+
+    assert serialize_pdf(graph, (1, 2, 3, 4)) == serialize_pdf(graph, (1, 2, 3, 4))
+
+
+def test_run_child_timeout_is_an_incomplete_parser_result(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    def time_out(*args, **kwargs):
+        raise subprocess.TimeoutExpired("pdf-parser", 1)
+
+    monkeypatch.setattr(pdf_validate.subprocess, "run", time_out)
+
+    result, warnings = pdf_validate._run_child("pass", tmp_path / "input.pdf", "pikepdf")
+
+    assert result == {"opened": False, "completed": False}
+    assert warnings == ("pikepdf:timeout",)
+
+
+@pytest.mark.parametrize("failed_child", ["pikepdf", "pypdf", "pypdfium2"])
+def test_validator_rejects_late_child_errors(
+    failed_child: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    results = {
+        "pikepdf": {"opened": True, "page_count": 1, "object_count": 4},
+        "pypdf": {"opened": True, "page_count": 1, "dangling_refs": 0},
+        "pypdfium2": {"opened": True, "rendered_pages": 1, "non_blank_pages": 1},
+    }
+    results[failed_child]["error"] = "LateChildError"
+
+    def injected(script: str, path: Path, name: str):
+        del script, path
+        return results[name], (f"{name}:LateChildError",) if name == failed_child else ()
+
+    monkeypatch.setattr(pdf_validate, "_run_child", injected)
+
+    result = validate_pdf(tmp_path / "input.pdf")
+
+    assert result.loadable is False
+    assert result.structural_score < 1.0
+    assert result.metrics["warning_count"] == 1
+
+
+def test_repeated_parser_warnings_are_counted_without_deduplication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    def injected(script: str, path: Path, name: str):
+        del script, path
+        if name == "pikepdf":
+            return {"opened": True, "page_count": 1, "object_count": 4}, ("pikepdf:repair", "pikepdf:repair")
+        if name == "pypdf":
+            return {"opened": True, "page_count": 1, "dangling_refs": 0}, ()
+        return {"opened": True, "rendered_pages": 1, "non_blank_pages": 1}, ()
+
+    monkeypatch.setattr(pdf_validate, "_run_child", injected)
+
+    result = validate_pdf(tmp_path / "input.pdf")
+
+    assert result.warnings == ("pikepdf:repair", "pikepdf:repair")
+    assert result.metrics["warning_count"] == 2
+
+
+def test_oversized_media_box_is_rejected_before_raster_allocation(tmp_path: Path):
+    source = minimal_pdf().replace(b"[0 0 200 200]", b"[0 0 1000000 1000000]")
+    path = tmp_path / "oversized.pdf"
+    path.write_bytes(source)
+
+    result = validate_pdf(path)
+
+    assert result.loadable is False
+    assert result.metrics["rendered_pages"] == 0
+    assert any(warning == "pypdfium2:RenderLimitError" for warning in result.warnings)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from recover_tool.formats.pdf.model import PdfToken
 
 _WHITESPACE = b"\x00\x09\x0a\x0c\x0d\x20"
@@ -11,6 +13,7 @@ _MAX_STREAM_FALLBACK_SCAN = 16_777_216
 _MAX_STREAM_CANDIDATES = 128
 _MAX_CONTINUATION_SCAN = 1_048_576
 _MAX_CONTINUATION_DEPTH = 8
+_REAL = re.compile(rb"[+-]?(?:\d+\.\d*|\.\d+)\Z")
 
 
 def _is_boundary(data: bytes, offset: int) -> bool:
@@ -228,8 +231,10 @@ def _tokenize_pdf(data: bytes, continuation_depth: int) -> tuple[PdfToken, ...]:
             offset += 1
             continue
         value = data[offset:end]
-        numeric = len(value) <= _MAX_NUMERIC_LEXEME and value.lstrip(b"+-").isdigit()
-        kind = "INTEGER" if numeric else "KEYWORD"
+        bounded = len(value) <= _MAX_NUMERIC_LEXEME
+        integer = bounded and value.lstrip(b"+-").isdigit()
+        real = bounded and _REAL.fullmatch(value) is not None
+        kind = "INTEGER" if integer else "REAL" if real else "KEYWORD"
         tokens.append(PdfToken(kind, value, offset, end))
         offset = end
         if value != b"stream":

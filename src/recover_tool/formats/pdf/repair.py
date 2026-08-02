@@ -9,12 +9,13 @@ from recover_tool.core.model import (
     PatchOpKind,
     PatchPlan,
 )
-from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfValue
+from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReal, PdfValue
 from recover_tool.formats.pdf.serialize import (
     CanonicalObject,
     canonical_object_from_source,
     serialize_canonical,
     serialize_dictionary,
+    valid_classic_object_key,
 )
 
 _MAX_DIAGNOSTIC_ISSUES = 64
@@ -76,13 +77,24 @@ def diagnose_pdf(data: bytes, graph: PdfGraph) -> tuple[DamageIssue, ...]:
 
 
 def _physical_objects(graph: PdfGraph) -> dict[tuple[int, int], PdfObject]:
-    result: dict[tuple[int, int], PdfObject] = {}
+    candidates: dict[int, list[PdfObject]] = {}
     duplicate_keys = set(graph.duplicate_object_keys)
     for obj in graph.objects:
         key = (obj.number, obj.generation)
-        if obj.standalone and key not in duplicate_keys:
-            result[key] = obj
-    return result
+        if obj.standalone and key not in duplicate_keys and valid_classic_object_key(*key):
+            candidates.setdefault(obj.number, []).append(obj)
+    xref_keys = {
+        (entry.number, entry.generation)
+        for entry in graph.xref_entries
+        if entry.in_use and not entry.compressed and entry.matches_object is True
+    }
+    selected: dict[tuple[int, int], PdfObject] = {}
+    for objects in candidates.values():
+        matched = [obj for obj in objects if (obj.number, obj.generation) in xref_keys]
+        pool = matched or objects
+        representative = max(pool, key=lambda item: (item.generation, item.offset))
+        selected[(representative.number, representative.generation)] = representative
+    return selected
 
 
 def _trailer_reference(graph: PdfGraph, key: bytes) -> tuple[int, int] | None:
@@ -109,7 +121,7 @@ def _inherited(
 
 
 def _is_media_box(value: PdfValue | None) -> bool:
-    return isinstance(value, tuple) and len(value) == 4 and all(isinstance(item, int) for item in value)
+    return isinstance(value, tuple) and len(value) == 4 and all(isinstance(item, (int, PdfReal)) for item in value)
 
 
 def _dependency_closure(
@@ -136,6 +148,7 @@ def _dependency_closure(
 
 
 def _page_candidate(
+    graph: PdfGraph,
     page: PdfObject,
     physical: dict[tuple[int, int], PdfObject],
 ) -> tuple[PdfValue, PdfValue | None, tuple[PdfObject, ...]] | None:
@@ -149,6 +162,9 @@ def _page_candidate(
     for reference in content_refs:
         content = physical.get(reference)
         if content is None or content.stream is None or not content.stream.valid:
+            return None
+        payload = graph.source[content.stream.data_offset : content.stream.data_end_offset]
+        if not payload.strip() or (content.stream.decoded is not None and not content.stream.decoded.strip()):
             return None
     resources = _inherited(page, b"Resources", physical)
     resource_refs = _references(resources)
@@ -172,16 +188,17 @@ def _page_body(
     return serialize_dictionary(entries, overrides=overrides)
 
 
-def _source_preservation(graph: PdfGraph, selected: tuple[PdfObject, ...]) -> float:
+def _source_preservation(graph: PdfGraph, selected: tuple[CanonicalObject, ...]) -> float:
     all_ranges = {
         (obj.offset, obj.end_offset)
         for obj in graph.objects
         if obj.standalone and 0 <= obj.offset < obj.end_offset <= graph.data_length
     }
     selected_ranges = {
-        (obj.offset, obj.end_offset)
+        source_range
         for obj in selected
-        if obj.standalone and 0 <= obj.offset < obj.end_offset <= graph.data_length
+        for source_range in obj.source_ranges
+        if 0 <= source_range[0] < source_range[1] <= graph.data_length
     }
     denominator = sum(end - start for start, end in all_ranges)
     numerator = sum(end - start for start, end in selected_ranges)
@@ -194,7 +211,7 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
         if _entry(page, b"Type") != b"Page":
             continue
-        candidate = _page_candidate(page, physical)
+        candidate = _page_candidate(graph, page, physical)
         if candidate is not None:
             page_records.append((page, *candidate))
     if not page_records:
@@ -223,22 +240,19 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     pages_key = (pages_number, pages_root.generation if pages_root is not None else 0)
 
     canonical: dict[int, CanonicalObject] = {}
-    selected_sources: dict[tuple[int, int], PdfObject] = {}
     for page, media_box, resources, dependencies in page_records:
         canonical[page.number] = CanonicalObject(
             page.number,
             page.generation,
             _page_body(page, pages_key, media_box, resources),
-            ((page.offset, page.end_offset),),
+            (),
         )
-        selected_sources[(page.number, page.generation)] = page
         for dependency in dependencies:
             existing = canonical.get(dependency.number)
             serialized = canonical_object_from_source(graph, dependency)
             if existing is not None and existing != serialized:
                 return ()
             canonical[dependency.number] = serialized
-            selected_sources[(dependency.number, dependency.generation)] = dependency
 
     page_refs: PdfValue = tuple((page.number, page.generation, b"R") for page, *_ in page_records)
     pages_body = serialize_dictionary(
@@ -253,24 +267,20 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
         pages_number,
         pages_key[1],
         pages_body,
-        ((pages_root.offset, pages_root.end_offset),) if pages_root is not None else (),
+        (),
     )
     canonical[catalog_number] = CanonicalObject(
         catalog_number,
         root_key[1],
         catalog_body,
-        ((catalog.offset, catalog.end_offset),) if catalog is not None else (),
+        (),
     )
-    if pages_root is not None:
-        selected_sources[(pages_root.number, pages_root.generation)] = pages_root
-    if catalog is not None:
-        selected_sources[(catalog.number, catalog.generation)] = catalog
 
     try:
         output = serialize_canonical(tuple(canonical.values()), root_key)
     except ValueError:
         return ()
-    preservation = _source_preservation(graph, tuple(selected_sources.values()))
+    preservation = _source_preservation(graph, tuple(canonical.values()))
     return (
         PatchPlan(
             "canonical_pdf_reconstruction",

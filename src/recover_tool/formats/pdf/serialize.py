@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfValue
+from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReal, PdfValue
 
 _MAX_CLASSIC_XREF_OBJECT = 100_000
+_MAX_CLASSIC_XREF_GENERATION = 65_534
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,8 @@ def serialize_value(value: PdfValue) -> bytes:
         return b"false"
     if isinstance(value, int):
         return str(value).encode("ascii")
+    if isinstance(value, PdfReal):
+        return value.lexeme
     if isinstance(value, bytes):
         if value.startswith((b"(", b"<")) or value in {b"true", b"false", b"null"}:
             return value
@@ -73,7 +76,8 @@ def serialize_dictionary(
 def canonical_object_from_source(graph: PdfGraph, obj: PdfObject) -> CanonicalObject:
     if not obj.standalone:
         raise ValueError("container-backed objects cannot be serialized standalone")
-    source_range = ((obj.offset, obj.end_offset),)
+    if not valid_classic_object_key(obj.number, obj.generation):
+        raise ValueError("object number or generation exceeds classic xref range")
     if obj.stream is not None:
         if not obj.stream.valid:
             raise ValueError("stream boundary is ambiguous")
@@ -87,15 +91,23 @@ def canonical_object_from_source(graph: PdfGraph, obj: PdfObject) -> CanonicalOb
             obj.number,
             obj.generation,
             dictionary + b"\nstream\n" + payload + b"\nendstream",
-            source_range,
+            ((obj.stream.data_offset, obj.stream.data_end_offset),) if payload else (),
         )
     if obj.dictionary:
         body = serialize_dictionary(obj.dictionary, drop=frozenset({b"Linearized"}))
     else:
-        body = graph.source[obj.body_offset : obj.body_end_offset].strip()
+        raw_body = graph.source[obj.body_offset : obj.body_end_offset]
+        leading = len(raw_body) - len(raw_body.lstrip())
+        trailing = len(raw_body.rstrip())
+        body = raw_body[leading:trailing]
     if not body:
         raise ValueError("object has no serializable body")
-    return CanonicalObject(obj.number, obj.generation, body, source_range)
+    source_ranges = () if obj.dictionary else ((obj.body_offset + leading, obj.body_offset + trailing),)
+    return CanonicalObject(obj.number, obj.generation, body, source_ranges)
+
+
+def valid_classic_object_key(number: int, generation: int) -> bool:
+    return 1 <= number <= _MAX_CLASSIC_XREF_OBJECT and 0 <= generation <= _MAX_CLASSIC_XREF_GENERATION
 
 
 def serialize_canonical(objects: tuple[CanonicalObject, ...], root: tuple[int, int]) -> bytes:
@@ -105,10 +117,12 @@ def serialize_canonical(objects: tuple[CanonicalObject, ...], root: tuple[int, i
     numbers = [item.number for item in ordered]
     if len(numbers) != len(set(numbers)):
         raise ValueError("object numbers must be unique")
+    if any(not valid_classic_object_key(item.number, item.generation) for item in ordered):
+        raise ValueError("object number or generation exceeds classic xref range")
     maximum = max(numbers)
     if maximum < 1 or maximum > _MAX_CLASSIC_XREF_OBJECT:
         raise ValueError("object number exceeds bounded classic xref range")
-    if root[0] not in set(numbers):
+    if root not in {(item.number, item.generation) for item in ordered}:
         raise ValueError("Root must reference a serialized object")
 
     output = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")

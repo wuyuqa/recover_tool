@@ -6,7 +6,12 @@ from typing import TypeAlias
 from recover_tool.core.model import DamageIssue
 
 
-PdfScalar: TypeAlias = bytes | int | bool | None
+@dataclass(frozen=True, slots=True)
+class PdfReal:
+    lexeme: bytes
+
+
+PdfScalar: TypeAlias = bytes | int | PdfReal | bool | None
 PdfValue: TypeAlias = PdfScalar | tuple["PdfValue", ...] | tuple[tuple[bytes, "PdfValue"], ...]
 
 

@@ -5,7 +5,7 @@ import zlib
 from collections import Counter
 
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType
-from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReference, PdfStream, PdfToken, PdfValue, PdfXrefEntry
+from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReal, PdfReference, PdfStream, PdfToken, PdfValue, PdfXrefEntry
 from recover_tool.formats.pdf.tokenize import tokenize_pdf
 
 _MAX_ISSUES = 64
@@ -44,6 +44,8 @@ def _parse_value(tokens: tuple[PdfToken, ...], index: int, stop: int, depth: int
         if index + 2 < stop and tokens[index + 1].kind == "INTEGER" and tokens[index + 2].value == b"R":
             return (int(token.value), int(tokens[index + 1].value), b"R"), index + 3
         return int(token.value), index + 1
+    if token.kind == "REAL":
+        return PdfReal(token.value), index + 1
     if token.kind in {"NAME", "STRING", "HEX_STRING", "KEYWORD"}:
         return token.value, index + 1
     if token.kind == "ARRAY_START":
