@@ -326,6 +326,106 @@ def _as_dictionary(
     return None
 
 
+def _number_array(value: PdfValue | None, length: int | None = None) -> bool:
+    return (
+        isinstance(value, tuple)
+        and (length is None or len(value) == length)
+        and all(isinstance(item, (int, PdfReal)) and not isinstance(item, bool) for item in value)
+    )
+
+
+def _usable_font(entries: dict[bytes, PdfValue], physical: dict[tuple[int, int], PdfObject]) -> bool:
+    if entries.get(b"Type") != b"Font":
+        return False
+    subtype = entries.get(b"Subtype")
+    base_font = entries.get(b"BaseFont")
+    if subtype in {b"Type1", b"MMType1", b"TrueType"}:
+        return isinstance(base_font, bytes) and bool(base_font)
+    if subtype == b"Type0":
+        descendants = entries.get(b"DescendantFonts")
+        return (
+            isinstance(base_font, bytes)
+            and bool(base_font)
+            and isinstance(entries.get(b"Encoding"), bytes)
+            and isinstance(descendants, tuple)
+            and bool(descendants)
+            and all(_as_dictionary(item, physical) is not None for item in descendants)
+        )
+    if subtype == b"Type3":
+        return (
+            _number_array(entries.get(b"FontBBox"), 4)
+            and _number_array(entries.get(b"FontMatrix"), 6)
+            and _as_dictionary(entries.get(b"CharProcs"), physical) is not None
+            and entries.get(b"Encoding") is not None
+            and isinstance(entries.get(b"FirstChar"), int)
+            and not isinstance(entries.get(b"FirstChar"), bool)
+            and isinstance(entries.get(b"LastChar"), int)
+            and not isinstance(entries.get(b"LastChar"), bool)
+            and _number_array(entries.get(b"Widths"))
+        )
+    return False
+
+
+def _usable_xobject(entries: dict[bytes, PdfValue], resource: PdfObject | None) -> bool:
+    if (
+        resource is None
+        or resource.stream is None
+        or not resource.stream.valid
+        or entries.get(b"Type") != b"XObject"
+    ):
+        return False
+    subtype = entries.get(b"Subtype")
+    if subtype == b"Form":
+        return _number_array(entries.get(b"BBox"), 4)
+    if subtype != b"Image":
+        return False
+    width = entries.get(b"Width")
+    height = entries.get(b"Height")
+    if (
+        not isinstance(width, int)
+        or isinstance(width, bool)
+        or width <= 0
+        or not isinstance(height, int)
+        or isinstance(height, bool)
+        or height <= 0
+    ):
+        return False
+    bits = entries.get(b"BitsPerComponent")
+    if entries.get(b"ImageMask") is True:
+        return bits is None or bits == 1
+    return isinstance(bits, int) and not isinstance(bits, bool) and bits in {1, 2, 4, 8, 16} and entries.get(b"ColorSpace") is not None
+
+
+def _usable_shading(entries: dict[bytes, PdfValue], resource: PdfObject | None) -> bool:
+    if entries.get(b"Type") not in {None, b"Shading"} or entries.get(b"ColorSpace") is None:
+        return False
+    shading_type = entries.get(b"ShadingType")
+    if not isinstance(shading_type, int) or isinstance(shading_type, bool) or shading_type not in range(1, 8):
+        return False
+    if shading_type == 1:
+        return entries.get(b"Function") is not None
+    if shading_type in {2, 3}:
+        coordinate_count = 4 if shading_type == 2 else 6
+        return _number_array(entries.get(b"Coords"), coordinate_count) and entries.get(b"Function") is not None
+    if resource is None or resource.stream is None or not resource.stream.valid:
+        return False
+    required_integers = (b"BitsPerCoordinate", b"BitsPerComponent", b"BitsPerFlag")
+    if any(
+        not isinstance(entries.get(key), int)
+        or isinstance(entries.get(key), bool)
+        or entries.get(key) <= 0
+        for key in required_integers
+    ):
+        return False
+    if not _number_array(entries.get(b"Decode")):
+        return False
+    return shading_type != 5 or (
+        isinstance(entries.get(b"VerticesPerRow"), int)
+        and not isinstance(entries.get(b"VerticesPerRow"), bool)
+        and entries.get(b"VerticesPerRow") >= 2
+    )
+
+
 def _usable_resource_names(
     resources: PdfValue | None,
     category: bytes,
@@ -347,11 +447,11 @@ def _usable_resource_names(
         if dictionary is None:
             continue
         entries = dict(dictionary)
-        if category == b"Font" and (entries.get(b"Type") == b"Font" or b"Subtype" in entries):
+        if category == b"Font" and _usable_font(entries, physical):
             usable.add(name)
-        elif category == b"XObject" and resource is not None and entries.get(b"Subtype") in {b"Image", b"Form"}:
+        elif category == b"XObject" and _usable_xobject(entries, resource):
             usable.add(name)
-        elif category == b"Shading" and (b"ShadingType" in entries or entries.get(b"Type") == b"Shading"):
+        elif category == b"Shading" and _usable_shading(entries, resource):
             usable.add(name)
     return frozenset(usable)
 
@@ -421,14 +521,12 @@ def _content_has_rendering_evidence(
             if in_text or arrays:
                 return False
             in_text = True
-            active_font = None
             operands.clear()
             continue
         if operator == b"ET":
             if not in_text:
                 return False
             in_text = False
-            active_font = None
             operands.clear()
             continue
         if in_text and operator == b"Tf":

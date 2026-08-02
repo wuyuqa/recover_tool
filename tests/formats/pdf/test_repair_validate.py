@@ -262,6 +262,125 @@ def test_rendering_operators_without_usable_state_or_resources_do_not_qualify(pa
     assert generate_pdf_plans(damaged, parse_pdf(damaged)) == ()
 
 
+@pytest.mark.parametrize(
+    ("payload", "resources", "extra_objects"),
+    [
+        (
+            b"BT /F1 12 Tf (bogus font) Tj ET",
+            b"<< /Font << /F1 << /Type /Font /Subtype /Bogus /BaseFont /Helvetica >> >> >>",
+            (),
+        ),
+        (
+            b"/Im0 Do",
+            b"<< /XObject << /Im0 5 0 R >> >>",
+            (
+                b"5 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+                b"/ColorSpace /DeviceRGB /BitsPerComponent 8 >>\nendobj\n",
+            ),
+        ),
+        (
+            b"/Fm0 Do",
+            b"<< /XObject << /Fm0 5 0 R >> >>",
+            (b"5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 10 10] >>\nendobj\n",),
+        ),
+        (
+            b"/Shade0 sh",
+            b"<< /Shading << /Shade0 << /Type /Shading /ColorSpace /DeviceRGB >> >> >>",
+            (),
+        ),
+        (
+            b"/Shade0 sh",
+            b"<< /Shading << /Shade0 << /Type /Shading /ShadingType 99 /ColorSpace /DeviceRGB >> >> >>",
+            (),
+        ),
+    ],
+    ids=["bogus-font", "streamless-image", "streamless-form", "shading-without-type", "invalid-shading-type"],
+)
+def test_malformed_rendering_resources_do_not_qualify(
+    payload: bytes,
+    resources: bytes,
+    extra_objects: tuple[bytes, ...],
+):
+    damaged = _damaged_pdf_with_resources(payload, resources, *extra_objects)
+
+    assert generate_pdf_plans(damaged, parse_pdf(damaged)) == ()
+
+
+@pytest.mark.parametrize(
+    ("payload", "resources", "extra_objects"),
+    [
+        (
+            b"BT /F1 12 Tf (direct font) Tj ET",
+            b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+            (),
+        ),
+        (
+            b"BT /F1 12 Tf (indirect font) Tj ET",
+            b"<< /Font << /F1 5 0 R >> >>",
+            (b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",),
+        ),
+        (
+            b"/Im0 Do",
+            b"<< /XObject << /Im0 5 0 R >> >>",
+            (
+                b"5 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+                b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\n"
+                b"stream\n\xff\x00\x00\nendstream\nendobj\n",
+            ),
+        ),
+        (
+            b"/Fm0 Do",
+            b"<< /XObject << /Fm0 5 0 R >> >>",
+            (
+                b"5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 15 >>\n"
+                b"stream\n0 0 10 10 re f\nendstream\nendobj\n",
+            ),
+        ),
+        (
+            b"/Shade0 sh",
+            (
+                b"<< /Shading << /Shade0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+                b"/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>"
+            ),
+            (),
+        ),
+        (
+            b"/Shade0 sh",
+            b"<< /Shading << /Shade0 5 0 R >> >>",
+            (
+                b"5 0 obj << /Type /Shading /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+                b"/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>\nendobj\n",
+            ),
+        ),
+    ],
+    ids=["direct-font", "indirect-font", "image-stream", "form-stream", "direct-shading", "indirect-shading"],
+)
+def test_usable_direct_and_indirect_resources_qualify(
+    payload: bytes,
+    resources: bytes,
+    extra_objects: tuple[bytes, ...],
+):
+    damaged = _damaged_pdf_with_resources(payload, resources, *extra_objects)
+
+    assert generate_pdf_plans(damaged, parse_pdf(damaged))
+
+
+def test_text_font_state_persists_across_text_objects():
+    payload = b"BT /F1 12 Tf ET BT (persistent font) Tj ET"
+    resources = b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
+    damaged = _damaged_pdf_with_resources(payload, resources)
+
+    assert generate_pdf_plans(damaged, parse_pdf(damaged))
+
+
+def test_new_text_object_without_prior_font_state_does_not_qualify():
+    payload = b"BT ET BT (still fontless) Tj ET"
+    resources = b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
+    damaged = _damaged_pdf_with_resources(payload, resources)
+
+    assert generate_pdf_plans(damaged, parse_pdf(damaged)) == ()
+
+
 def test_binary_inline_image_with_delimiter_byte_is_rendering_evidence():
     payload = b"q BI /W 1 /H 1 /BPC 8 /CS /RGB ID \xff>\x00 EI Q"
     source = minimal_pdf(stream_payload=payload)
