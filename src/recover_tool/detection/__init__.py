@@ -1,0 +1,1 @@
+"""Format-independent detection coordination."""
