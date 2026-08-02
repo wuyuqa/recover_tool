@@ -16,7 +16,7 @@ from recover_tool.core.model import (
     PatchPlan,
     ValidationResult,
 )
-from recover_tool.detection.fusion import escalate_detection, fuse_evidence
+from recover_tool.detection.fusion import ThresholdConfig, escalate_detection, fuse_evidence
 from recover_tool.core.candidates import rank_candidates
 
 
@@ -52,6 +52,23 @@ def test_confident_ambiguous_and_unknown_candidate_states():
     assert confident.selected is FileType.JPEG and confident.state is DecisionState.CONFIDENT
     assert ambiguous.selected is None and ambiguous.state is DecisionState.AMBIGUOUS
     assert unknown.selected is None and unknown.state is DecisionState.UNKNOWN_CANDIDATE
+
+
+def test_fusion_accepts_serializable_threshold_config_without_changing_defaults():
+    results = (
+        ev(FileType.JPEG, 0.69),
+        ev(FileType.PDF, 0.10),
+        ev(FileType.EML, 0.05),
+    )
+
+    assert fuse_evidence(results).state is DecisionState.AMBIGUOUS
+    configured = fuse_evidence(
+        results,
+        threshold_config=ThresholdConfig(confident_threshold=0.65),
+    )
+
+    assert configured.state is DecisionState.CONFIDENT
+    assert configured.selected is FileType.JPEG
 
 
 def test_fusion_clamps_scores_deduplicates_evidence_and_uses_deterministic_coverage():

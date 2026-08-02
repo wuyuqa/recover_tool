@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+
+import pytest
+
+from tests.builders.eml import multipart_eml
+from tests.builders.jpeg import baseline_jpeg
+from tests.builders.pdf import minimal_pdf
+
+
+def _write_pair(root: Path, file_id: int, suffix: str, data: bytes) -> None:
+    ident = f"{file_id:02d}"
+    (root / "damaged").mkdir(parents=True, exist_ok=True)
+    (root / "reference" / ident).mkdir(parents=True, exist_ok=True)
+    (root / "damaged" / f"{ident}_6").write_bytes(data)
+    (root / "reference" / ident / f"{ident}{suffix}").write_bytes(data)
+
+
+def test_gate_report_contains_metrics_and_per_file_evidence(tmp_path: Path) -> None:
+    for index in range(1, 6):
+        _write_pair(tmp_path, index, ".jpg", baseline_jpeg())
+        _write_pair(tmp_path, index + 10, ".pdf", minimal_pdf())
+        _write_pair(tmp_path, index + 20, ".eml", multipart_eml())
+
+    negative = tmp_path / "negative"
+    negative.mkdir()
+    for name, payload in {
+        "image.png": b"\x89PNG\r\n\x1a\n",
+        "archive.zip": b"PK\x03\x04",
+        "word.docx": b"PK\x03\x04[Content_Types].xml",
+        "video.mp4": b"\x00\x00\x00\x18ftypmp42",
+        "note.txt": b"plain text",
+        "random.bin": bytes(range(32)),
+    }.items():
+        (negative / name).write_bytes(payload)
+
+    report_path = tmp_path / ".artifacts" / "gate.json"
+    from recover_tool.evaluation.gate import run_gate
+
+    corpus_before = {
+        path.relative_to(tmp_path): path.read_bytes()
+        for path in tmp_path.rglob("*")
+        if path.is_file() and ".artifacts" not in path.parts
+    }
+    report = run_gate(tmp_path, report_path)
+    loaded = json.loads(report_path.read_text(encoding="utf-8"))
+    corpus_after = {
+        path.relative_to(tmp_path): path.read_bytes()
+        for path in tmp_path.rglob("*")
+        if path.is_file() and ".artifacts" not in path.parts
+    }
+
+    for key in (
+        "known_recall",
+        "unknown_false_positive_rate",
+        "easy_load_rate",
+        "medium_structure_rate",
+        "hard_non_regression_rate",
+        "elapsed_seconds",
+    ):
+        assert key in loaded["metrics"]
+    assert loaded["files"]
+    assert loaded["counts"]["training"] == 15
+    assert loaded["counts"]["synthetic_holdout"] == 18
+    assert loaded["counts"]["negative"] == 6
+    assert all({"sample_id", "expected", "decision", "evidence"} <= set(item) for item in loaded["files"])
+    assert report == loaded
+    assert corpus_after == corpus_before
+
+
+def test_gate_rejects_reports_outside_artifacts(tmp_path: Path) -> None:
+    from recover_tool.evaluation.gate import run_gate
+
+    _write_pair(tmp_path, 1, ".jpg", baseline_jpeg())
+
+    with pytest.raises(ValueError, match=r"\.artifacts"):
+        run_gate(tmp_path, tmp_path / "gate.json")
+
+
+def test_runtime_isolation_audit_rejects_literal_dynamic_evaluation_import(tmp_path: Path) -> None:
+    from recover_tool.evaluation.gate import _imports_evaluation
+
+    node = ast.parse(
+        "import importlib\nimportlib.import_module('recover_tool.evaluation.metrics')\n"
+    ).body[1].value
+
+    assert _imports_evaluation(node, tmp_path / "core" / "module.py", tmp_path)
+
+
+def test_gate_lists_failed_sample_ids_and_cli_returns_one(tmp_path: Path) -> None:
+    from recover_tool.evaluation.gate import main
+
+    _write_pair(tmp_path, 1, ".jpg", baseline_jpeg())
+    (tmp_path / "damaged" / "01_6").write_bytes(b"not a recoverable competition format")
+    report_path = tmp_path / ".artifacts" / "failed-gate.json"
+
+    assert main(["--root", str(tmp_path), "--report", str(report_path)]) == 1
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["passed"] is False
+    assert report["gates"]["training_known_recall"] == {
+        "passed": False,
+        "failed_sample_ids": ["01"],
+    }

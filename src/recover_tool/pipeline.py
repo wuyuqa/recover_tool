@@ -28,7 +28,12 @@ from recover_tool.core.model import (
     ValidationResult,
 )
 from recover_tool.core.patches import apply_patch_plan
-from recover_tool.detection.fusion import DiagnosticAdapter, escalate_detection, fuse_evidence
+from recover_tool.detection.fusion import (
+    DiagnosticAdapter,
+    ThresholdConfig,
+    escalate_detection,
+    fuse_evidence,
+)
 from recover_tool.formats.eml.detect import detect_eml
 from recover_tool.formats.eml.parse import parse_eml
 from recover_tool.formats.eml.repair import diagnose_eml, generate_eml_plans
@@ -67,6 +72,7 @@ class RecoveryConfig:
     max_candidates: int = 3
     workers: int = min(os.cpu_count() or 1, 4)
     batch_seconds: float = 6600.0
+    threshold_config: ThresholdConfig | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +210,7 @@ def _reserve_destinations(
 def _detect(
     data: bytes,
     on_progress: Callable[[DetectionResult, tuple[str, ...]], None] | None = None,
+    threshold_config: ThresholdConfig | None = None,
 ) -> tuple[DetectionResult, tuple[str, ...]]:
     detectors: tuple[tuple[FileType, Callable[[bytes], FormatEvidence]], ...] = (
         (FileType.JPEG, detect_jpeg),
@@ -228,8 +235,11 @@ def _detect(
                 )
             )
         if on_progress is not None:
-            on_progress(fuse_evidence(tuple(results)), tuple(warnings))
-    return fuse_evidence(tuple(results)), tuple(warnings)
+            on_progress(
+                fuse_evidence(tuple(results), threshold_config=threshold_config),
+                tuple(warnings),
+            )
+    return fuse_evidence(tuple(results), threshold_config=threshold_config), tuple(warnings)
 
 
 def _load_validator(name: str) -> Callable[[Path], ValidationResult]:
@@ -566,7 +576,11 @@ def _recover_one_impl(
             ),
         )
 
-    detection, detector_warnings = _detect(artifact.data, detector_progress)
+    detection, detector_warnings = _detect(
+        artifact.data,
+        detector_progress,
+        config.threshold_config,
+    )
     warnings.extend(detector_warnings)
     latest_audit_json = _emit_progress(
         progress,
@@ -1046,7 +1060,7 @@ def recover_one(path: Path, output_dir: Path, config: RecoveryConfig) -> Recover
 def inspect_path(path: Path, config: RecoveryConfig | None = None) -> dict[str, Any]:
     selected_config = config or RecoveryConfig()
     artifact = read_source(Path(path), max_bytes=max(0, selected_config.max_bytes))
-    detection, warnings = _detect(artifact.data)
+    detection, warnings = _detect(artifact.data, threshold_config=selected_config.threshold_config)
     return {
         "source_path": artifact.path,
         "source_size": artifact.size,

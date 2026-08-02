@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +21,21 @@ from recover_tool.core.model import (
 _TYPE_ORDER = (FileType.JPEG, FileType.PDF, FileType.EML)
 _TYPE_INDEX = {file_type: index for index, file_type in enumerate(_TYPE_ORDER)}
 _SCORE_TOLERANCE = 1e-12
+
+
+@dataclass(frozen=True, slots=True)
+class ThresholdConfig:
+    version: str = "1"
+    confident_threshold: float = 0.70
+    unknown_threshold: float = 0.35
+    margin: float = 0.15
+
+    def __post_init__(self) -> None:
+        values = (self.confident_threshold, self.unknown_threshold, self.margin)
+        if not all(isfinite(value) and 0.0 <= value <= 1.0 for value in values):
+            raise ValueError("thresholds must be finite values from 0.0 to 1.0")
+        if self.unknown_threshold > self.confident_threshold:
+            raise ValueError("unknown_threshold cannot exceed confident_threshold")
 
 
 class DiagnosticAdapter(Protocol):
@@ -64,8 +80,14 @@ def fuse_evidence(
     confident_threshold: float = 0.70,
     unknown_threshold: float = 0.35,
     margin: float = 0.15,
+    *,
+    threshold_config: ThresholdConfig | None = None,
 ) -> DetectionResult:
     """Fuse detector output using stable format ordering and explicit thresholds."""
+    if threshold_config is not None:
+        confident_threshold = threshold_config.confident_threshold
+        unknown_threshold = threshold_config.unknown_threshold
+        margin = threshold_config.margin
     known_results = tuple(result for result in results if result.file_type in _TYPE_INDEX)
     ordered_results = tuple(
         sorted(
