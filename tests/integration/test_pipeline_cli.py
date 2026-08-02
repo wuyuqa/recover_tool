@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from recover_tool import __version__
 import recover_tool.pipeline as pipeline
 from recover_tool.cli import main
 from recover_tool.core.model import DecisionState, FileType
@@ -89,6 +90,15 @@ def _result_then_slow_worker(source, destinations, config, deadline, connection)
     )
     connection.send(("result", pipeline._WorkerResult(outcome, audit_json, None)))
     time.sleep(5)
+
+
+def test_cli_reports_formal_version(capsys: pytest.CaptureFixture[str]):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--version"])
+
+    assert exit_info.value.code == 0
+    assert __version__ == "1.0.0"
+    assert capsys.readouterr().out.strip() == "recover-tool 1.0.0"
 
 
 def test_random_filename_does_not_change_detection_or_repair(tmp_path: Path):

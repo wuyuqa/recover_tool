@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 from typing import Any, Sequence
 
+from recover_tool import __version__
 from recover_tool.core.audit import serialize_audit
 from recover_tool.pipeline import (
     RecoveryConfig,
@@ -50,6 +51,7 @@ def _parser() -> argparse.ArgumentParser:
             "every requested recovery publishes an output, otherwise 1"
         ),
     )
+    parser.add_argument("--version", action="version", version=f"recover-tool {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
     inspect_command = commands.add_parser("inspect")
