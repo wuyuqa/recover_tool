@@ -255,3 +255,17 @@ def test_rank_candidates_applies_hard_gates_scores_and_deterministic_ties():
 
     assert [item.plan.name for item in ranked] == ["b", "a"]
     assert ranked[0].total_score == 0.40 * 0.8 + 0.35 * 0.4 + 0.20 * 0.9
+
+
+def test_rank_candidates_does_not_let_unloadable_source_yield_block_repair():
+    source = validation(loadable=False, structural_score=0.55, content_yield=0.9)
+    repaired = CandidateResult(
+        plan("repaired", preservation=1.0),
+        Path("repaired"),
+        validation(loadable=True, structural_score=1.0, content_yield=0.3),
+        0.0,
+    )
+
+    ranked = rank_candidates(source, (repaired,))
+
+    assert [item.plan.name for item in ranked] == ["repaired"]

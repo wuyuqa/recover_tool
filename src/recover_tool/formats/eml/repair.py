@@ -88,7 +88,7 @@ def _header_run_after_separator(data: bytes, part: MimePart) -> tuple[int, int] 
     return part.headers[-1].end_offset, end_offset
 
 
-def _merged_transfer_header(data: bytes, part: MimePart) -> tuple[int, int] | None:
+def _merged_transfer_header_detail(data: bytes, part: MimePart) -> tuple[int, int, bytes] | None:
     """Locate an encoded body line joined directly to a transfer header value."""
     for field in part.headers:
         if field.name.lower() != b"content-transfer-encoding":
@@ -104,8 +104,13 @@ def _merged_transfer_header(data: bytes, part: MimePart) -> tuple[int, int] | No
             else:
                 valid_suffix = suffix.startswith(b"=") and re.fullmatch(rb"[=0-9A-Fa-f]{3,}", suffix) is not None
             if valid_suffix:
-                return field.value_offset + len(token), field.value_end_offset
+                return field.value_offset + len(token), field.value_end_offset, token
     return None
+
+
+def _merged_transfer_header(data: bytes, part: MimePart) -> tuple[int, int] | None:
+    detail = _merged_transfer_header_detail(data, part)
+    return None if detail is None else detail[:2]
 
 
 def _marker_counts(data: bytes) -> dict[bytes, tuple[int, int]]:
@@ -468,6 +473,111 @@ def _merged_boundary_separator(data: bytes, root: MimePart, boundaries: tuple[by
     return None
 
 
+def _safe_qp_split_offset(data: bytes, start: int, end: int) -> int | None:
+    offset = min(end, start + 75)
+    while offset > start:
+        after_equal = data[offset - 1 : offset] == b"="
+        after_first_hex = (
+            offset >= start + 2
+            and data[offset - 2 : offset - 1] == b"="
+            and re.fullmatch(rb"[0-9A-Fa-f]", data[offset - 1 : offset]) is not None
+        )
+        if not after_equal and not after_first_hex:
+            return offset
+        offset -= 1
+    return None
+
+
+def _quoted_printable_soft_wrap_operations(
+    data: bytes,
+    ranges: tuple[tuple[int, int], ...],
+) -> tuple[PatchOp, ...]:
+    operations: list[PatchOp] = []
+    for line_start, line_end in ranges:
+        if line_end <= line_start:
+            continue
+        segment_start = line_start
+        while line_end - segment_start > 76:
+            split = _safe_qp_split_offset(data, segment_start, line_end)
+            if split is None:
+                break
+            operations.append(
+                PatchOp(
+                    PatchOpKind.INSERT,
+                    split,
+                    0,
+                    b"=\r\n",
+                    "soft-wrap an overlong quoted-printable physical line without changing decoded bytes",
+                )
+            )
+            segment_start = split
+    return tuple(operations)
+
+
+def _merged_quoted_printable_ranges(
+    data: bytes,
+    root: MimePart,
+    suffix_start: int,
+    suffix_end: int,
+) -> tuple[tuple[int, int], ...]:
+    ranges = [(suffix_start, suffix_end)]
+    ranges.extend(
+        (start, end)
+        for start, end, _ in _lines(data, root.body_offset, root.body_end_offset)
+        if end > start
+    )
+    return tuple(ranges)
+
+
+def _append_unique_operations(operations: list[PatchOp], additions: tuple[PatchOp, ...]) -> None:
+    seen = {
+        (operation.kind, operation.offset, operation.delete_length, operation.data)
+        for operation in operations
+    }
+    for operation in additions:
+        key = (operation.kind, operation.offset, operation.delete_length, operation.data)
+        if key in seen:
+            continue
+        seen.add(key)
+        operations.append(operation)
+
+
+def _translated_qp_wraps_after_insertion(
+    data: bytes,
+    insertion_offset: int,
+    insertion: bytes,
+) -> tuple[PatchOp, ...]:
+    patched = data[:insertion_offset] + insertion + data[insertion_offset:]
+    from recover_tool.formats.eml.parse import parse_eml
+
+    structure = parse_eml(patched)
+    if not structure.parts:
+        return ()
+    translated: list[PatchOp] = []
+    for part in _leaf_parts(structure.parts[0]):
+        if part.transfer_encoding is None or part.transfer_encoding.strip().lower() not in {b"quoted-printable", b"quopri"}:
+            continue
+        ranges = tuple(
+            (start, end)
+            for start, end, _ in _lines(patched, part.body_offset, part.body_end_offset)
+            if end > start
+        )
+        for operation in _quoted_printable_soft_wrap_operations(patched, ranges):
+            offset = operation.offset
+            if offset <= insertion_offset:
+                continue
+            translated.append(
+                PatchOp(
+                    operation.kind,
+                    offset - len(insertion),
+                    operation.delete_length,
+                    operation.data,
+                    operation.reason,
+                )
+            )
+    return tuple(translated)
+
+
 def _partial_suffix_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
     root = structure.parts[0]
     boundary = root.boundary
@@ -531,12 +641,42 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
 
     separator_missing = any(issue.category == "eml.missing_header_body_separator" for issue in structure.issues)
     merged_boundary_offset = _merged_boundary_separator(data, root, boundaries)
+    merged_transfer = _merged_transfer_header_detail(data, root)
     body_line = data[structure.body_offset : data.find(b"\n", structure.body_offset) if data.find(b"\n", structure.body_offset) >= 0 else len(data)]
     valid_body_transition = bool(root.headers) and structure.body_offset > root.headers[-1].end_offset and b":" not in body_line.split(b" ", 1)[0]
+    if merged_transfer is not None:
+        suffix_start, suffix_end, transfer_token = merged_transfer
+        operations.append(
+            PatchOp(
+                PatchOpKind.INSERT,
+                suffix_start,
+                0,
+                b"\r\n\r\n",
+                "separate a transfer-encoding header merged with its first body line",
+            )
+        )
+        assumptions.append("the transfer-encoding token is followed by syntax-valid encoded body bytes")
+        if transfer_token in {b"quoted-printable", b"quopri"}:
+            wrap_operations = _quoted_printable_soft_wrap_operations(
+                data,
+                _merged_quoted_printable_ranges(data, root, suffix_start, suffix_end),
+            )
+            _append_unique_operations(operations, wrap_operations)
+            if wrap_operations:
+                assumptions.append("overlong quoted-printable physical lines are split with soft breaks only")
     if separator_missing:
         if merged_boundary_offset is not None:
-            operations.append(PatchOp(PatchOpKind.INSERT, merged_boundary_offset, 0, b"\r\n\r\n", "separate a boundary marker merged into Content-Type"))
+            separator = b"\r\n\r\n"
+            operations.append(PatchOp(PatchOpKind.INSERT, merged_boundary_offset, 0, separator, "separate a boundary marker merged into Content-Type"))
             assumptions.append("the declared boundary token is independently repeated and was joined directly to its first delimiter")
+            wrap_operations = _translated_qp_wraps_after_insertion(
+                data,
+                merged_boundary_offset,
+                separator,
+            )
+            _append_unique_operations(operations, wrap_operations)
+            if wrap_operations:
+                assumptions.append("overlong quoted-printable physical lines are split after reparsing the recovered MIME tree")
         elif valid_body_transition:
             operations.append(PatchOp(PatchOpKind.INSERT, structure.body_offset, 0, b"\r\n", "restore the empty line after a valid header block"))
             assumptions.append("the first non-header line begins the body")
@@ -565,6 +705,18 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
             offset, padding = terminal_padding
             operations.append(PatchOp(PatchOpKind.INSERT, offset, 0, padding, "restore only syntactically required terminal Base64 padding"))
             assumptions.append("Base64 terminal padding is uniquely determined by the final quantum length")
+        if part.transfer_encoding is not None and part.transfer_encoding.strip().lower() in {b"quoted-printable", b"quopri"}:
+            wrap_operations = _quoted_printable_soft_wrap_operations(
+                data,
+                tuple(
+                    (start, end)
+                    for start, end, _ in _lines(data, part.body_offset, part.body_end_offset)
+                    if end > start
+                ),
+            )
+            _append_unique_operations(operations, wrap_operations)
+            if wrap_operations:
+                assumptions.append("overlong quoted-printable physical lines are split with soft breaks only")
         if _header(part, b"content-transfer-encoding"):
             continue
         if coherent_base64:

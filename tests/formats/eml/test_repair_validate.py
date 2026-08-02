@@ -226,6 +226,109 @@ def test_diagnosis_locates_a_transfer_header_merged_with_its_first_body_line():
     assert "insert_header_body_separator" in issue.strategies
 
 
+def test_merged_transfer_header_body_is_repaired_without_payload_guessing(tmp_path):
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"Content-Transfer-Encoding: base64QUJDRA==\r\n"
+        b"\r\n"
+    )
+
+    plan = generate_eml_plans(damaged, parse_eml(damaged))[0]
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "merged-transfer.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
+
+    assert b"Content-Transfer-Encoding: base64\r\n\r\nQUJDRA==" in repaired
+    assert repaired.count(b"QUJDRA==") == 1
+    assert validation.loadable is True
+    assert validation.metrics["defect_count"] == 0
+
+
+def test_overlong_quoted_printable_lines_are_soft_wrapped_without_changing_text(tmp_path):
+    body = b"=E4" * 26
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"Content-Transfer-Encoding: quoted-printable"
+        + body
+        + b"\r\n"
+    )
+
+    plan = generate_eml_plans(damaged, parse_eml(damaged))[0]
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "soft-wrapped.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+
+    assert b"Content-Transfer-Encoding: quoted-printable\r\n\r\n" in repaired
+    assert b"=\r\n" in repaired
+    assert message.get_payload(decode=True) == (b"\xe4" * 26) + b"\r\n"
+    assert validation.loadable is True
+    assert validation.metrics["defect_count"] == 0
+
+
+def test_declared_quoted_printable_overlong_line_is_soft_wrapped(tmp_path):
+    body = b"=E4" * 26
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"Content-Transfer-Encoding: quoted-printable\r\n"
+        b"\r\n"
+        + body
+        + b"\r\n"
+    )
+
+    plan = generate_eml_plans(damaged, parse_eml(damaged))[0]
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "declared-soft-wrapped.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+
+    assert b"=\r\n" in repaired
+    assert message.get_payload(decode=True) == (b"\xe4" * 26) + b"\r\n"
+    assert validation.loadable is True
+    assert validation.metrics["defect_count"] == 0
+
+
+def test_boundary_separator_repair_rescans_child_quoted_printable_body(tmp_path):
+    body = b"=E4" * 26
+    clean = (
+        b"From: sender@example.test\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=outer\r\n"
+        b"\r\n"
+        b"--outer\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"Content-Transfer-Encoding: quoted-printable\r\n"
+        b"\r\n"
+        + body
+        + b"\r\n"
+        b"--outer\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"\r\n"
+        b"second part\r\n"
+        b"--outer--\r\n"
+    )
+    damaged = clean.replace(b"\r\n\r\n--outer", b"--outer", 1)
+
+    plan = generate_eml_plans(damaged, parse_eml(damaged))[0]
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "boundary-rescan.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+    leaf = next(part for part in message.walk() if part.get("Content-Transfer-Encoding") == "quoted-printable")
+
+    assert b"=\r\n" in repaired
+    assert leaf.get_payload(decode=True) == b"\xe4" * 26
+    assert validation.loadable is True
+    assert validation.metrics["defect_count"] == 0
+
+
 def test_diagnosis_locates_an_unlabelled_base64_record_gap_without_repairing_it():
     encoded_line = b"QUJD" * 19
     damaged = (

@@ -23,7 +23,7 @@ def _is_accepted(source_validation: ValidationResult, candidate: CandidateResult
         return False
     if _has_fatal_warning(validation.warnings):
         return False
-    if validation.content_yield < source_validation.content_yield:
+    if source_validation.loadable and validation.content_yield < source_validation.content_yield:
         return False
     if not 0.0 <= candidate.plan.source_preservation <= 1.0:
         return False
