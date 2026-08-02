@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from recover_tool.core.model import (
     DamageIssue,
     DamagePrecision,
@@ -17,14 +19,18 @@ from recover_tool.formats.pdf.serialize import (
     serialize_dictionary,
     valid_classic_object_key,
 )
-from recover_tool.formats.pdf.tokenize import tokenize_pdf
-
 _MAX_DIAGNOSTIC_ISSUES = 64
 _MAX_DEPENDENCIES = 4096
 _MAX_CONTENT_STREAM_BYTES = 1_048_576
 _MAX_CONTENT_TOKENS = 65_536
+_MAX_CONTENT_NESTING = 64
+_MAX_CONTENT_NUMERIC_LEXEME = 64
+_MAX_INLINE_IMAGE_PARAMETERS = 256
 _PATH_OPERANDS = {b"m": 2, b"l": 2, b"c": 6, b"v": 4, b"y": 4, b"re": 4}
 _PATH_PAINT_OPERATORS = {b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"}
+_CONTENT_WHITESPACE = b"\x00\x09\x0a\x0c\x0d\x20"
+_CONTENT_DELIMITERS = b"()<>[]{}/%"
+_CONTENT_NUMBER = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
 
 
 def _entry(obj: PdfObject, key: bytes) -> PdfValue | None:
@@ -152,92 +158,312 @@ def _dependency_closure(
     return tuple(selected.values())
 
 
-def _has_numeric_operands(tokens: tuple[PdfToken, ...], index: int, count: int) -> bool:
-    return index >= count and all(token.kind in {"INTEGER", "REAL"} for token in tokens[index - count : index])
-
-
 def _has_text(token: PdfToken) -> bool:
     if token.kind not in {"STRING", "HEX_STRING"} or len(token.value) < 2:
         return False
     return bool(token.value[1:-1].strip(b"\x00\x09\x0a\x0c\x0d\x20"))
 
 
-def _text_array_has_content(tokens: tuple[PdfToken, ...], end_index: int) -> bool:
-    depth = 0
-    has_text = False
-    for index in range(end_index, -1, -1):
-        token = tokens[index]
-        if token.kind == "ARRAY_END":
+def _scan_content_string(payload: bytes, offset: int) -> int | None:
+    depth = 1
+    cursor = offset + 1
+    while cursor < len(payload):
+        byte = payload[cursor]
+        if byte == 0x5C:
+            cursor += 2
+            continue
+        if byte == 0x28:
             depth += 1
-        elif token.kind == "ARRAY_START":
+            if depth > _MAX_CONTENT_NESTING:
+                return None
+        elif byte == 0x29:
             depth -= 1
             if depth == 0:
-                return has_text
-        elif depth == 1 and _has_text(token):
-            has_text = True
-    return False
+                return cursor + 1
+        cursor += 1
+    return None
 
 
-def _inline_image_has_data(tokens: tuple[PdfToken, ...], start_index: int, payload: bytes) -> bool:
-    data_marker: PdfToken | None = None
-    for token in tokens[start_index + 1 : min(len(tokens), start_index + 257)]:
-        if token.kind != "KEYWORD":
-            continue
-        if data_marker is None:
-            if token.value == b"ID":
-                data_marker = token
-            elif token.value == b"BI":
-                return False
-            continue
-        if token.value == b"EI":
-            return bool(payload[data_marker.end_offset : token.offset].strip())
-    return False
+def _inline_image_end(payload: bytes, marker_end: int, parameters: tuple[PdfToken, ...]) -> int | None:
+    values: dict[bytes, PdfToken] = {}
+    index = 0
+    while index + 1 < len(parameters):
+        key = parameters[index]
+        if key.kind == "NAME":
+            values[key.value] = parameters[index + 1]
+            index += 2
+        else:
+            index += 1
+    if b"F" in values or b"Filter" in values:
+        return None
+    width_token = values.get(b"W") or values.get(b"Width")
+    height_token = values.get(b"H") or values.get(b"Height")
+    bits_token = values.get(b"BPC") or values.get(b"BitsPerComponent")
+    color_token = values.get(b"CS") or values.get(b"ColorSpace")
+    if not all(token is not None and token.kind == "NUMBER" for token in (width_token, height_token, bits_token)):
+        return None
+    try:
+        width = int(width_token.value)
+        height = int(height_token.value)
+        bits = int(bits_token.value)
+    except ValueError:
+        return None
+    components = {
+        b"G": 1,
+        b"DeviceGray": 1,
+        b"RGB": 3,
+        b"DeviceRGB": 3,
+        b"CMYK": 4,
+        b"DeviceCMYK": 4,
+    }.get(color_token.value if color_token is not None and color_token.kind == "NAME" else b"")
+    if width <= 0 or height <= 0 or bits not in {1, 2, 4, 8, 16} or components is None:
+        return None
+    row_bytes = (width * components * bits + 7) // 8
+    image_bytes = row_bytes * height
+    if image_bytes <= 0 or image_bytes > _MAX_CONTENT_STREAM_BYTES:
+        return None
+    if marker_end >= len(payload) or payload[marker_end] not in _CONTENT_WHITESPACE:
+        return None
+    data_start = marker_end + (2 if payload.startswith(b"\r\n", marker_end) else 1)
+    data_end = data_start + image_bytes
+    if data_end >= len(payload) or payload[data_end] not in _CONTENT_WHITESPACE:
+        return None
+    end_marker = data_end
+    while end_marker < len(payload) and payload[end_marker] in _CONTENT_WHITESPACE:
+        end_marker += 1
+    if not payload.startswith(b"EI", end_marker):
+        return None
+    marker_boundary = end_marker + 2
+    if marker_boundary < len(payload) and payload[marker_boundary] not in _CONTENT_WHITESPACE + _CONTENT_DELIMITERS:
+        return None
+    return marker_boundary
 
 
-def _content_has_rendering_evidence(payload: bytes) -> bool:
+def _tokenize_content(payload: bytes) -> tuple[PdfToken, ...] | None:
     if not payload or len(payload) > _MAX_CONTENT_STREAM_BYTES:
-        return False
-    tokens = tuple(token for token in tokenize_pdf(payload) if token.kind != "COMMENT")
-    if not tokens or len(tokens) >= _MAX_CONTENT_TOKENS or any(
-        token.kind in {"DELIMITER", "STREAM_DATA"} for token in tokens
+        return None
+    tokens: list[PdfToken] = []
+    inline_parameters: list[PdfToken] | None = None
+    inline_start = 0
+    offset = 0
+    while offset < len(payload) and len(tokens) < _MAX_CONTENT_TOKENS:
+        byte = payload[offset]
+        if byte in _CONTENT_WHITESPACE:
+            offset += 1
+            continue
+        if byte == 0x25:
+            while offset < len(payload) and payload[offset] not in (0x0A, 0x0D):
+                offset += 1
+            continue
+        if byte == 0x28:
+            end = _scan_content_string(payload, offset)
+            if end is None:
+                return None
+            token = PdfToken("STRING", payload[offset:end], offset, end)
+        elif byte == 0x3C:
+            if payload.startswith(b"<<", offset):
+                return None
+            end = payload.find(b">", offset + 1)
+            if end < 0 or any(item not in b"0123456789abcdefABCDEF\x00\x09\x0a\x0c\x0d\x20" for item in payload[offset + 1 : end]):
+                return None
+            end += 1
+            token = PdfToken("HEX_STRING", payload[offset:end], offset, end)
+        elif byte == 0x2F:
+            end = offset + 1
+            while end < len(payload) and payload[end] not in _CONTENT_WHITESPACE + _CONTENT_DELIMITERS:
+                end += 1
+            token = PdfToken("NAME", payload[offset + 1 : end], offset, end)
+        elif byte in (0x5B, 0x5D):
+            end = offset + 1
+            token = PdfToken("ARRAY_START" if byte == 0x5B else "ARRAY_END", payload[offset:end], offset, end)
+        elif byte in b")>{}":
+            return None
+        else:
+            end = offset
+            while end < len(payload) and payload[end] not in _CONTENT_WHITESPACE + _CONTENT_DELIMITERS:
+                end += 1
+            if end == offset:
+                return None
+            value = payload[offset:end]
+            numeric = len(value) <= _MAX_CONTENT_NUMERIC_LEXEME and _CONTENT_NUMBER.fullmatch(value)
+            token = PdfToken("NUMBER" if numeric else "KEYWORD", value, offset, end)
+
+        if inline_parameters is not None:
+            if token.kind == "KEYWORD" and token.value == b"ID":
+                image_end = _inline_image_end(payload, token.end_offset, tuple(inline_parameters))
+                if image_end is None:
+                    return None
+                tokens.append(PdfToken("INLINE_IMAGE", payload[inline_start:image_end], inline_start, image_end))
+                inline_parameters = None
+                offset = image_end
+                continue
+            inline_parameters.append(token)
+            if len(inline_parameters) > _MAX_INLINE_IMAGE_PARAMETERS:
+                return None
+        elif token.kind == "KEYWORD" and token.value == b"BI":
+            inline_parameters = []
+            inline_start = token.offset
+        else:
+            tokens.append(token)
+        offset = token.end_offset
+    if offset < len(payload) or inline_parameters is not None or not tokens:
+        return None
+    return tuple(tokens)
+
+
+def _as_dictionary(
+    value: PdfValue | None,
+    physical: dict[tuple[int, int], PdfObject],
+) -> tuple[tuple[bytes, PdfValue], ...] | None:
+    reference = _reference(value)
+    if reference is not None:
+        obj = physical.get(reference)
+        return obj.dictionary if obj is not None and obj.dictionary else None
+    if isinstance(value, tuple) and all(
+        isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], bytes) for item in value
     ):
+        return value  # type: ignore[return-value]
+    return None
+
+
+def _usable_resource_names(
+    resources: PdfValue | None,
+    category: bytes,
+    physical: dict[tuple[int, int], PdfObject],
+) -> frozenset[bytes]:
+    resources_dictionary = _as_dictionary(resources, physical)
+    if resources_dictionary is None:
+        return frozenset()
+    category_value = next((value for name, value in resources_dictionary if name == category), None)
+    category_dictionary = _as_dictionary(category_value, physical)
+    if category_dictionary is None:
+        return frozenset()
+    usable: set[bytes] = set()
+    for name, value in category_dictionary:
+        reference = _reference(value)
+        direct = _as_dictionary(value, physical)
+        resource = physical.get(reference) if reference is not None else None
+        dictionary = resource.dictionary if resource is not None else direct
+        if dictionary is None:
+            continue
+        entries = dict(dictionary)
+        if category == b"Font" and (entries.get(b"Type") == b"Font" or b"Subtype" in entries):
+            usable.add(name)
+        elif category == b"XObject" and resource is not None and entries.get(b"Subtype") in {b"Image", b"Form"}:
+            usable.add(name)
+        elif category == b"Shading" and (b"ShadingType" in entries or entries.get(b"Type") == b"Shading"):
+            usable.add(name)
+    return frozenset(usable)
+
+
+def _positive_number(operand: tuple[str, object]) -> bool:
+    if operand[0] != "NUMBER" or not isinstance(operand[1], bytes):
         return False
+    try:
+        return float(operand[1]) > 0.0
+    except ValueError:
+        return False
+
+
+def _content_has_rendering_evidence(
+    payload: bytes,
+    resources: PdfValue | None,
+    physical: dict[tuple[int, int], PdfObject],
+) -> bool:
+    tokens = _tokenize_content(payload)
+    if tokens is None:
+        return False
+    fonts = _usable_resource_names(resources, b"Font", physical)
+    xobjects = _usable_resource_names(resources, b"XObject", physical)
+    shadings = _usable_resource_names(resources, b"Shading", physical)
 
     in_text = False
+    active_font: bytes | None = None
     has_path = False
-    for index, token in enumerate(tokens):
-        if token.kind != "KEYWORD":
+    operands: list[tuple[str, object]] = []
+    arrays: list[bool] = []
+    for token in tokens:
+        if token.kind == "INLINE_IMAGE":
+            if in_text or arrays:
+                return False
+            return True
+        if token.kind == "ARRAY_START":
+            if len(arrays) >= _MAX_CONTENT_NESTING:
+                return False
+            arrays.append(False)
             continue
+        if token.kind == "ARRAY_END":
+            if not arrays:
+                return False
+            has_text = arrays.pop()
+            if arrays:
+                arrays[-1] = arrays[-1] or has_text
+            else:
+                operands.append(("ARRAY_TEXT", has_text))
+            continue
+        if arrays:
+            if _has_text(token):
+                arrays[-1] = True
+            continue
+        if token.kind == "NAME":
+            operands.append(("NAME", token.value))
+            continue
+        if token.kind == "NUMBER":
+            operands.append(("NUMBER", token.value))
+            continue
+        if token.kind in {"STRING", "HEX_STRING"}:
+            operands.append(("TEXT", _has_text(token)))
+            continue
+        if token.kind != "KEYWORD":
+            return False
         operator = token.value
         if operator == b"BT":
+            if in_text or arrays:
+                return False
             in_text = True
+            active_font = None
+            operands.clear()
             continue
         if operator == b"ET":
+            if not in_text:
+                return False
             in_text = False
+            active_font = None
+            operands.clear()
             continue
-        if not in_text and operator == b"BI" and _inline_image_has_data(tokens, index, payload):
+        if in_text and operator == b"Tf":
+            active_font = None
+            if len(operands) >= 2 and operands[-2][0] == "NAME" and _positive_number(operands[-1]):
+                font_name = operands[-2][1]
+                if isinstance(font_name, bytes) and font_name in fonts:
+                    active_font = font_name
+            operands.clear()
+            continue
+        if not in_text and operator == b"Do" and operands and operands[-1][0] == "NAME" and operands[-1][1] in xobjects:
             return True
-        if not in_text and operator in {b"Do", b"sh"} and index and tokens[index - 1].kind == "NAME":
+        if not in_text and operator == b"sh" and operands and operands[-1][0] == "NAME" and operands[-1][1] in shadings:
             return True
         if in_text:
-            if operator in {b"Tj", b"'"} and index and _has_text(tokens[index - 1]):
+            if active_font is not None and operator in {b"Tj", b"'"} and operands and operands[-1] == ("TEXT", True):
                 return True
-            if operator == b"TJ" and index and tokens[index - 1].kind == "ARRAY_END":
-                if _text_array_has_content(tokens, index - 1):
+            if active_font is not None and operator == b"TJ" and operands and operands[-1] == ("ARRAY_TEXT", True):
+                return True
+            if active_font is not None and operator == b'"' and len(operands) >= 3:
+                if operands[-3][0] == operands[-2][0] == "NUMBER" and operands[-1] == ("TEXT", True):
                     return True
-            if operator == b'"' and index >= 3 and _has_text(tokens[index - 1]):
-                if _has_numeric_operands(tokens, index - 1, 2):
-                    return True
-        if not in_text and operator in _PATH_OPERANDS and _has_numeric_operands(tokens, index, _PATH_OPERANDS[operator]):
-            has_path = True
-        elif operator == b"h" and has_path:
-            continue
+        if not in_text and operator in _PATH_OPERANDS and len(operands) >= _PATH_OPERANDS[operator]:
+            required = operands[-_PATH_OPERANDS[operator] :]
+            if all(operand[0] == "NUMBER" for operand in required):
+                has_path = True
+        elif not in_text and operator == b"h" and has_path:
+            pass
         elif operator in _PATH_PAINT_OPERATORS:
-            if has_path:
+            if not in_text and has_path:
                 return True
             has_path = False
         elif operator == b"n":
             has_path = False
+        operands.clear()
     return False
 
 
@@ -253,16 +479,18 @@ def _page_candidate(
     content_refs = _references(contents)
     if not content_refs:
         return None
+    resources = _inherited(page, b"Resources", physical)
     has_rendering_content = False
     for reference in content_refs:
         content = physical.get(reference)
         if content is None or content.stream is None or not content.stream.valid:
             return None
-        if content.stream.decoded is not None and _content_has_rendering_evidence(content.stream.decoded):
+        if content.stream.decoded is not None and _content_has_rendering_evidence(
+            content.stream.decoded, resources, physical
+        ):
             has_rendering_content = True
     if not has_rendering_content:
         return None
-    resources = _inherited(page, b"Resources", physical)
     resource_refs = _references(resources)
     dependencies = _dependency_closure(content_refs + resource_refs, physical)
     if dependencies is None:
