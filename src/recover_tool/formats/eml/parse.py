@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 import re
 
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType
@@ -9,10 +10,18 @@ _FIELD_NAME = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _BOUNDARY_LINE = re.compile(rb"^--([A-Za-z0-9'()+_,./:=?-]{1,200})(--)?[ \t]*$")
 _MAX_ISSUES = 64
 _MAX_MIME_DEPTH = 32
+_MAX_BOUNDARY_MARKERS = 8_192
+_MAX_BOUNDARY_TOKENS = 256
+_MAX_PARTS = 4_096
 
 
 def _issue(category: str, offset: int, end_offset: int, detail: str) -> DamageIssue:
     return DamageIssue(FileType.EML, offset, max(offset, end_offset), DamagePrecision.BOUNDED, category, 2, (Evidence(category, 0.0, offset, detail),), ("rescan_eml_structure",))
+
+
+def _add_issue(issues: list[DamageIssue], category: str, offset: int, end_offset: int, detail: str) -> None:
+    if len(issues) < _MAX_ISSUES:
+        issues.append(_issue(category, offset, end_offset, detail))
 
 
 def _lines(data: bytes, start: int = 0, end: int | None = None) -> tuple[tuple[int, int, int], ...]:
@@ -129,7 +138,15 @@ def _decode_display(raw: bytes, declared_charset: str | None) -> tuple[str | Non
     return None, "; ".join(failures)
 
 
-def _part(data: bytes, start: int, end: int, issues: list[DamageIssue], depth: int = 0) -> MimePart:
+def _part(
+    data: bytes,
+    start: int,
+    end: int,
+    issues: list[DamageIssue],
+    markers: dict[bytes, list[tuple[int, int, bool]]],
+    part_budget: list[int],
+    depth: int = 0,
+) -> MimePart:
     headers, body_offset, _ = _header_block(data, start, end, issues)
     content_type = _header_value(headers, b"content-type")
     encoding = _header_value(headers, b"content-transfer-encoding")
@@ -139,19 +156,20 @@ def _part(data: bytes, start: int, end: int, issues: list[DamageIssue], depth: i
         issues.append(_issue("eml.display_decode", body_offset, end, decode_error))
     children: list[MimePart] = []
     if boundary is None:
-        _, _, discovered = _discover_boundaries(data)
         boundary = next(
             (
                 token
-                for token, found in discovered.items()
+                for token, found in markers.items()
                 if any(not close and body_offset <= marker_start < end for marker_start, _, close in found)
                 and any(close and body_offset <= marker_start < end for marker_start, _, close in found)
             ),
             None,
         )
     if boundary is not None and depth < _MAX_MIME_DEPTH:
-        _, _, markers = _discover_boundaries(data)
-        events = [(marker_start, marker_end, close) for marker_start, marker_end, close in markers.get(boundary, []) if body_offset <= marker_start < end]
+        found = markers.get(boundary, [])
+        first = bisect_left(found, (body_offset, -1, False))
+        last = bisect_left(found, (end, -1, False))
+        events = found[first:last]
         openings: list[tuple[int, int]] = []
         closed_at: int | None = None
         for marker_start, marker_end, close in events:
@@ -171,14 +189,19 @@ def _part(data: bytes, start: int, end: int, issues: list[DamageIssue], depth: i
         for index, (_, marker_end) in enumerate(openings):
             next_start = openings[index + 1][0] if index + 1 < len(openings) else part_end
             if marker_end <= next_start:
-                children.append(_part(data, marker_end, next_start, issues, depth + 1))
+                if part_budget[0] <= 0:
+                    _add_issue(issues, "eml.part_bound", marker_end, next_start, "MIME part count exceeded bound")
+                    break
+                part_budget[0] -= 1
+                children.append(_part(data, marker_end, next_start, issues, markers, part_budget, depth + 1))
     elif boundary is not None:
         issues.append(_issue("eml.impossible_boundary_nesting", body_offset, end, "MIME nesting depth exceeded bound"))
     return MimePart(start, end, headers, body_offset, end, content_type, encoding, _transfer_valid(data[body_offset:end], encoding), boundary, decoded_text, decode_error, tuple(children))
 
 
-def _discover_boundaries(data: bytes) -> tuple[tuple[bytes, ...], tuple[bytes, ...], dict[bytes, list[tuple[int, int, bool]]]]:
+def _discover_boundaries(data: bytes, issues: list[DamageIssue] | None = None) -> tuple[tuple[bytes, ...], tuple[bytes, ...], dict[bytes, list[tuple[int, int, bool]]]]:
     markers: dict[bytes, list[tuple[int, int, bool]]] = {}
+    marker_count = 0
     for start, content_end, line_end in _lines(data):
         line = data[start:content_end]
         if not line.startswith(b"--"):
@@ -188,7 +211,16 @@ def _discover_boundaries(data: bytes) -> tuple[tuple[bytes, ...], tuple[bytes, .
         if close:
             token = token[:-2]
         if token and _BOUNDARY_LINE.fullmatch(b"--" + token):
+            if token not in markers and len(markers) >= _MAX_BOUNDARY_TOKENS:
+                if issues is not None:
+                    _add_issue(issues, "eml.boundary_token_bound", start, line_end, "boundary token count exceeded bound")
+                break
+            if marker_count >= _MAX_BOUNDARY_MARKERS:
+                if issues is not None:
+                    _add_issue(issues, "eml.boundary_marker_bound", start, line_end, "boundary marker count exceeded bound")
+                break
             markers.setdefault(token, []).append((start, line_end, close))
+            marker_count += 1
     boundaries = tuple(token for token, found in markers.items() if sum(not close for _, _, close in found) >= 1)
     closed = tuple(token for token in boundaries if any(close for _, _, close in markers[token]))
     return boundaries, closed, markers
@@ -198,8 +230,8 @@ def parse_eml(data: bytes) -> EmlStructure:
     """Parse EML syntax directly from bytes, retaining every source coordinate."""
     issues: list[DamageIssue] = []
     headers, body_offset, _ = _header_block(data, 0, len(data), issues)
-    root = _part(data, 0, len(data), issues)
-    boundaries, closed, markers = _discover_boundaries(data)
+    boundaries, closed, markers = _discover_boundaries(data, issues)
+    root = _part(data, 0, len(data), issues, markers, [_MAX_PARTS - 1])
     content_type = _header_value(headers, b"content-type")
     declared = _boundary_from_content_type(content_type)
     if content_type is not None and b"boundary=" in content_type.lower() and b"--" in content_type:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from hypothesis import given, strategies as st
 
 from recover_tool.core.model import FileType
+from recover_tool.formats.eml import parse as eml_parse
 from recover_tool.formats.eml.detect import detect_eml
 from recover_tool.formats.eml.parse import parse_eml
 from tests.builders.eml import multipart_eml
@@ -99,6 +100,43 @@ def test_declared_charset_failure_is_diagnosed_after_fallback():
 
     assert part.decoded_text == "hello\n"
     assert any(issue.category == "eml.display_decode" for issue in parse_eml(data).issues)
+
+
+def test_boundary_markers_are_indexed_once_for_many_parts(monkeypatch):
+    data = (
+        b"Content-Type: multipart/mixed; boundary=x\n\n"
+        + b"".join(b"--x\nContent-Type: text/plain\n\nbody\n" for _ in range(128))
+        + b"--x--\n"
+    )
+    calls = 0
+    original = eml_parse._discover_boundaries
+
+    def counted(source, *args):
+        nonlocal calls
+        calls += 1
+        return original(source, *args)
+
+    monkeypatch.setattr(eml_parse, "_discover_boundaries", counted)
+
+    structure = parse_eml(data)
+
+    assert len(structure.parts[0].children) == 128
+    assert calls == 1
+
+
+def test_nested_coherent_leaf_parts_earn_transfer_and_parts_evidence():
+    data = (
+        b"From: sender@example.test\nContent-Type: multipart/mixed; boundary=outer\n\n"
+        b"--outer\nContent-Type: multipart/alternative; boundary=inner\n\n"
+        b"--inner\nContent-Type: text/plain\n\nplain\n"
+        b"--inner\nContent-Type: application/octet-stream\nContent-Transfer-Encoding: base64\n\nQUJD\n"
+        b"--inner--\n--outer--\n"
+    )
+
+    evidence = detect_eml(data)
+
+    assert any(item.code == "eml.transfer_encoding" and item.weight == 0.15 for item in evidence.evidence)
+    assert any(item.code == "eml.multipart_parts" and item.weight == 0.10 for item in evidence.evidence)
 
 
 @given(st.binary(max_size=4096))

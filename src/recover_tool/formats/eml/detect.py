@@ -21,6 +21,16 @@ def _top_header_name_ratio(data: bytes) -> tuple[int, int]:
     return invalid, total
 
 
+def _all_parts(root):
+    parts = []
+    pending = [root]
+    while pending:
+        part = pending.pop()
+        parts.append(part)
+        pending.extend(part.children)
+    return parts
+
+
 def detect_eml(data: bytes) -> FormatEvidence:
     """Score independent EML signals without relying on names or filesystem metadata."""
     structure = parse_eml(data)
@@ -39,11 +49,11 @@ def detect_eml(data: bytes) -> FormatEvidence:
     root = structure.parts[0]
     if structure.boundaries and structure.closed_boundaries:
         evidence.append(Evidence("eml.multipart_boundary", 0.20, root.body_offset, "repeated boundary with close delimiter"))
-    transfer_parts = (root,) + root.children
+    transfer_parts = _all_parts(root)
     if any(part.transfer_valid is True for part in transfer_parts):
         evidence.append(Evidence("eml.transfer_encoding", 0.15, root.body_offset, "valid transfer-encoding body"))
-    coherent_children = [part for part in root.children if part.headers and (part.content_type is not None or part.transfer_encoding is not None)]
-    if len(coherent_children) >= 2:
+    coherent_leaves = [part for part in transfer_parts if not part.children and part.headers and (part.content_type is not None or part.transfer_encoding is not None)]
+    if len(coherent_leaves) >= 2:
         evidence.append(Evidence("eml.multipart_parts", 0.10, root.body_offset, "multiple coherent MIME parts"))
     if data and data.count(b"\x00") / len(data) > 0.01:
         conflicts.append(Evidence("eml.binary_nul_ratio", -0.25, 0, "NUL bytes exceed one percent"))
