@@ -1,13 +1,16 @@
 import json
-from io import BytesIO
+import os
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
 from recover_tool.core.audit import evidence_bytes, write_audit
-from recover_tool.core.io import atomic_publish, atomic_publish_new, read_source
+from recover_tool.core.io import atomic_move_new, atomic_publish, atomic_publish_new, read_source
 from recover_tool.core.model import (
     CandidateResult,
     DamageIssue,
@@ -126,6 +129,48 @@ def test_atomic_publish_new_never_replaces_an_existing_destination(tmp_path: Pat
 
     assert target.read_bytes() == b"existing"
     assert list(target.parent.glob(f".{target.name}.*.tmp")) == []
+
+
+def test_atomic_publish_new_does_not_require_hard_link_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def unsupported_link(*args, **kwargs):
+        raise OSError("hard links are unavailable")
+
+    monkeypatch.setattr(os, "link", unsupported_link)
+    target = tmp_path / "recover" / "01.audit.json"
+
+    atomic_publish_new(b"first", target)
+
+    assert target.read_bytes() == b"first"
+    with pytest.raises(FileExistsError):
+        atomic_publish_new(b"second", target)
+    assert target.read_bytes() == b"first"
+    assert list(target.parent.glob(f".{target.name}.*.tmp")) == []
+
+
+def test_atomic_move_new_allows_exactly_one_racing_publisher(tmp_path: Path):
+    first = tmp_path / ".first.stage"
+    second = tmp_path / ".second.stage"
+    target = tmp_path / "01.jpg"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    barrier = Barrier(2)
+
+    def attempt(staging: Path) -> str:
+        barrier.wait()
+        try:
+            atomic_move_new(staging, target)
+            return "published"
+        except FileExistsError:
+            return "collision"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = tuple(executor.map(attempt, (first, second)))
+
+    assert sorted(results) == ["collision", "published"]
+    assert target.read_bytes() in {b"first", b"second"}
+    assert sum(path.exists() for path in (first, second)) == 1
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:

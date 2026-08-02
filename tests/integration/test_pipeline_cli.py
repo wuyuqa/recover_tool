@@ -239,6 +239,49 @@ def test_recover_one_never_overwrites_preexisting_output_or_audit(tmp_path: Path
     assert outcome.output_path.is_file() and outcome.audit_path.is_file()
 
 
+def test_recover_one_publishes_without_hard_link_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+
+    def unsupported_link(*args, **kwargs):
+        raise OSError("hard links are unavailable")
+
+    monkeypatch.setattr(os, "link", unsupported_link)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+
+    assert outcome.output_path is not None and outcome.output_path.is_file()
+    assert outcome.audit_path.is_file()
+    assert not any(warning.startswith("publish_error:") for warning in outcome.warnings)
+    assert not any(warning.startswith("audit_write_error:") for warning in outcome.warnings)
+
+
+def test_staging_unlink_failure_cannot_reclassify_committed_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / "source"
+    source.write_bytes(_damaged_jpeg())
+    original_unlink = Path.unlink
+
+    def fail_staging_unlink(path: Path, *args, **kwargs):
+        if path.suffix == ".stage":
+            raise PermissionError("staging handle is open")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_staging_unlink)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert outcome.output_path is not None and outcome.output_path.is_file()
+    assert audit["output_path"] == str(outcome.output_path)
+    assert audit["selected"] is not None
+    assert not any((tmp_path / "output").glob("*.stage"))
+    assert "staging_cleanup_error:PermissionError" not in outcome.warnings
+
+
 def test_long_numeric_stem_is_capped_for_output_and_audit_components(tmp_path: Path):
     extended_root = Path("\\\\?\\" + str(tmp_path.resolve()))
     source = extended_root / ("9" * 245)

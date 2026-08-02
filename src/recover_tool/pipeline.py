@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from recover_tool.core.audit import serialize_audit, write_audit_new
 from recover_tool.core.candidates import rank_candidates
-from recover_tool.core.io import atomic_publish_new, read_source
+from recover_tool.core.io import atomic_move_new, atomic_publish_new, read_source
 from recover_tool.core.model import (
     CandidateResult,
     DamageIssue,
@@ -858,9 +858,7 @@ def _cleanup_staging(destinations: _Destinations) -> tuple[str, ...]:
 
 
 def _publish_staging(staging_path: Path, output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    os.link(staging_path, output_path)
-    staging_path.unlink()
+    atomic_move_new(staging_path, output_path)
 
 
 def _write_final_audit(
