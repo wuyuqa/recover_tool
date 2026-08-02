@@ -41,6 +41,66 @@ def test_plain_text_and_json_literals_are_not_confident_eml():
     assert detect_eml(b'{"Content-Type": "application/json", "value": 1}').score < 0.35
 
 
+def test_empty_multipart_sections_do_not_earn_coherent_parts_weight():
+    data = (
+        b"From: sender@example.test\nContent-Type: multipart/mixed; boundary=x\n\n"
+        b"--x\nnot a part header\n--x\nstill not a header\n--x--\n"
+    )
+
+    evidence = detect_eml(data)
+
+    assert not any(item.code == "eml.multipart_parts" for item in evidence.evidence)
+
+
+def test_valid_multipart_body_lines_do_not_count_as_invalid_headers():
+    evidence = detect_eml(multipart_eml())
+
+    assert not any(item.code == "eml.invalid_header_names" for item in evidence.conflicts)
+
+
+def test_isolated_from_literal_receives_exact_conflict():
+    evidence = detect_eml(b"From: example\nplain text\n")
+
+    assert any(item.code == "eml.isolated_from_literal" and item.weight == -0.25 for item in evidence.conflicts)
+
+
+def test_nested_multipart_builds_children_and_malformed_order_is_conflict():
+    nested = (
+        b"From: sender@example.test\nContent-Type: multipart/mixed; boundary=outer\n\n"
+        b"--outer\nContent-Type: multipart/alternative; boundary=inner\n\n"
+        b"--inner\nContent-Type: text/plain\n\nfirst\n--inner\nContent-Type: text/html\n\nsecond\n--inner--\n"
+        b"--outer--\n"
+    )
+    structure = parse_eml(nested)
+
+    assert len(structure.parts[0].children) == 1
+    assert len(structure.parts[0].children[0].children) == 2
+
+    malformed = b"Content-Type: multipart/mixed; boundary=x\n\n--x--\n--x\nContent-Type: text/plain\n\nbody\n"
+    malformed_structure = parse_eml(malformed)
+    assert "eml.impossible_boundary_nesting" in {issue.category for issue in malformed_structure.issues}
+    assert any(item.code == "eml.impossible_boundary_nesting" for item in detect_eml(malformed).conflicts)
+
+
+def test_undeclared_boundary_and_invalid_base64_are_handled_conservatively():
+    undeclared = b"From: sender@example.test\nSubject: test\n\n--x\nContent-Type: text/plain\n\nbody\n--x--\n"
+    undeclared_structure = parse_eml(undeclared)
+    assert b"x" in undeclared_structure.closed_boundaries
+    assert len(undeclared_structure.parts[0].children) == 1
+    assert any(item.code == "eml.multipart_boundary" for item in detect_eml(undeclared).evidence)
+
+    invalid = b"From: sender@example.test\nContent-Transfer-Encoding: base64\n\nQU JD\n"
+    assert not any(item.code == "eml.transfer_encoding" for item in detect_eml(invalid).evidence)
+
+
+def test_declared_charset_failure_is_diagnosed_after_fallback():
+    data = b"Content-Type: text/plain; charset=does-not-exist\n\nhello\n"
+    part = parse_eml(data).parts[0]
+
+    assert part.decoded_text == "hello\n"
+    assert any(issue.category == "eml.display_decode" for issue in parse_eml(data).issues)
+
+
 @given(st.binary(max_size=4096))
 def test_arbitrary_bytes_terminate(data: bytes):
     structure = parse_eml(data)

@@ -4,6 +4,23 @@ from recover_tool.core.model import Evidence, FileType, FormatEvidence
 from recover_tool.formats.eml.parse import parse_eml
 
 
+def _top_header_name_ratio(data: bytes) -> tuple[int, int]:
+    total = 0
+    invalid = 0
+    for line in data.splitlines():
+        if not line:
+            break
+        if line[:1] in (b" ", b"\t"):
+            continue
+        colon = line.find(b":")
+        if colon > 0:
+            total += 1
+            name = line[:colon]
+            if not name or any(byte not in b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" for byte in name):
+                invalid += 1
+    return invalid, total
+
+
 def detect_eml(data: bytes) -> FormatEvidence:
     """Score independent EML signals without relying on names or filesystem metadata."""
     structure = parse_eml(data)
@@ -11,7 +28,6 @@ def detect_eml(data: bytes) -> FormatEvidence:
     conflicts: list[Evidence] = []
     headers = structure.headers
     valid_headers = len(headers)
-    header_lines = max(1, sum(1 for line in data.splitlines() if b":" in line[:128]))
     if valid_headers >= 2 and structure.body_offset > 0 and not any(issue.category == "eml.missing_header_body_separator" for issue in structure.issues):
         evidence.append(Evidence("eml.headers", 0.25, 0, "coherent RFC header block"))
     names = {header.name.lower() for header in headers}
@@ -26,15 +42,17 @@ def detect_eml(data: bytes) -> FormatEvidence:
     transfer_parts = (root,) + root.children
     if any(part.transfer_valid is True for part in transfer_parts):
         evidence.append(Evidence("eml.transfer_encoding", 0.15, root.body_offset, "valid transfer-encoding body"))
-    if len(root.children) >= 2:
+    coherent_children = [part for part in root.children if part.headers and (part.content_type is not None or part.transfer_encoding is not None)]
+    if len(coherent_children) >= 2:
         evidence.append(Evidence("eml.multipart_parts", 0.10, root.body_offset, "multiple coherent MIME parts"))
     if data and data.count(b"\x00") / len(data) > 0.01:
         conflicts.append(Evidence("eml.binary_nul_ratio", -0.25, 0, "NUL bytes exceed one percent"))
-    if data.startswith(b"From:") and valid_headers == 1 and structure.body_offset == 0:
+    if data.startswith(b"From:") and valid_headers == 1 and names == {b"from"} and any(issue.category == "eml.missing_header_body_separator" for issue in structure.issues):
         conflicts.append(Evidence("eml.isolated_from_literal", -0.25, 0, "isolated From literal lacks header grammar"))
-    if any(issue.category == "eml.unclosed_boundary" for issue in structure.issues):
+    if any(issue.category in {"eml.unclosed_boundary", "eml.impossible_boundary_nesting"} for issue in structure.issues):
         conflicts.append(Evidence("eml.impossible_boundary_nesting", -0.20, 0, "multipart boundary is not closed"))
-    if header_lines and (header_lines - valid_headers) / header_lines > 0.30:
+    invalid_headers, header_names = _top_header_name_ratio(data)
+    if header_names and invalid_headers / header_names > 0.30:
         conflicts.append(Evidence("eml.invalid_header_names", -0.20, 0, "too many invalid header names"))
     score = max(0.0, min(1.0, sum(item.weight for item in evidence) + sum(item.weight for item in conflicts)))
     coverage = min(1.0, (structure.body_offset + sum(part.end_offset - part.offset for part in root.children)) / max(1, len(data)))
