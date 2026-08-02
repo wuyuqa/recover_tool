@@ -9,7 +9,7 @@ from recover_tool.core.model import (
     PatchOpKind,
     PatchPlan,
 )
-from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReal, PdfValue
+from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReal, PdfToken, PdfValue
 from recover_tool.formats.pdf.serialize import (
     CanonicalObject,
     canonical_object_from_source,
@@ -17,9 +17,14 @@ from recover_tool.formats.pdf.serialize import (
     serialize_dictionary,
     valid_classic_object_key,
 )
+from recover_tool.formats.pdf.tokenize import tokenize_pdf
 
 _MAX_DIAGNOSTIC_ISSUES = 64
 _MAX_DEPENDENCIES = 4096
+_MAX_CONTENT_STREAM_BYTES = 1_048_576
+_MAX_CONTENT_TOKENS = 65_536
+_PATH_OPERANDS = {b"m": 2, b"l": 2, b"c": 6, b"v": 4, b"y": 4, b"re": 4}
+_PATH_PAINT_OPERATORS = {b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"}
 
 
 def _entry(obj: PdfObject, key: bytes) -> PdfValue | None:
@@ -147,6 +152,95 @@ def _dependency_closure(
     return tuple(selected.values())
 
 
+def _has_numeric_operands(tokens: tuple[PdfToken, ...], index: int, count: int) -> bool:
+    return index >= count and all(token.kind in {"INTEGER", "REAL"} for token in tokens[index - count : index])
+
+
+def _has_text(token: PdfToken) -> bool:
+    if token.kind not in {"STRING", "HEX_STRING"} or len(token.value) < 2:
+        return False
+    return bool(token.value[1:-1].strip(b"\x00\x09\x0a\x0c\x0d\x20"))
+
+
+def _text_array_has_content(tokens: tuple[PdfToken, ...], end_index: int) -> bool:
+    depth = 0
+    has_text = False
+    for index in range(end_index, -1, -1):
+        token = tokens[index]
+        if token.kind == "ARRAY_END":
+            depth += 1
+        elif token.kind == "ARRAY_START":
+            depth -= 1
+            if depth == 0:
+                return has_text
+        elif depth == 1 and _has_text(token):
+            has_text = True
+    return False
+
+
+def _inline_image_has_data(tokens: tuple[PdfToken, ...], start_index: int, payload: bytes) -> bool:
+    data_marker: PdfToken | None = None
+    for token in tokens[start_index + 1 : min(len(tokens), start_index + 257)]:
+        if token.kind != "KEYWORD":
+            continue
+        if data_marker is None:
+            if token.value == b"ID":
+                data_marker = token
+            elif token.value == b"BI":
+                return False
+            continue
+        if token.value == b"EI":
+            return bool(payload[data_marker.end_offset : token.offset].strip())
+    return False
+
+
+def _content_has_rendering_evidence(payload: bytes) -> bool:
+    if not payload or len(payload) > _MAX_CONTENT_STREAM_BYTES:
+        return False
+    tokens = tuple(token for token in tokenize_pdf(payload) if token.kind != "COMMENT")
+    if not tokens or len(tokens) >= _MAX_CONTENT_TOKENS or any(
+        token.kind in {"DELIMITER", "STREAM_DATA"} for token in tokens
+    ):
+        return False
+
+    in_text = False
+    has_path = False
+    for index, token in enumerate(tokens):
+        if token.kind != "KEYWORD":
+            continue
+        operator = token.value
+        if operator == b"BT":
+            in_text = True
+            continue
+        if operator == b"ET":
+            in_text = False
+            continue
+        if not in_text and operator == b"BI" and _inline_image_has_data(tokens, index, payload):
+            return True
+        if not in_text and operator in {b"Do", b"sh"} and index and tokens[index - 1].kind == "NAME":
+            return True
+        if in_text:
+            if operator in {b"Tj", b"'"} and index and _has_text(tokens[index - 1]):
+                return True
+            if operator == b"TJ" and index and tokens[index - 1].kind == "ARRAY_END":
+                if _text_array_has_content(tokens, index - 1):
+                    return True
+            if operator == b'"' and index >= 3 and _has_text(tokens[index - 1]):
+                if _has_numeric_operands(tokens, index - 1, 2):
+                    return True
+        if not in_text and operator in _PATH_OPERANDS and _has_numeric_operands(tokens, index, _PATH_OPERANDS[operator]):
+            has_path = True
+        elif operator == b"h" and has_path:
+            continue
+        elif operator in _PATH_PAINT_OPERATORS:
+            if has_path:
+                return True
+            has_path = False
+        elif operator == b"n":
+            has_path = False
+    return False
+
+
 def _page_candidate(
     graph: PdfGraph,
     page: PdfObject,
@@ -159,13 +253,15 @@ def _page_candidate(
     content_refs = _references(contents)
     if not content_refs:
         return None
+    has_rendering_content = False
     for reference in content_refs:
         content = physical.get(reference)
         if content is None or content.stream is None or not content.stream.valid:
             return None
-        payload = graph.source[content.stream.data_offset : content.stream.data_end_offset]
-        if not payload.strip() or (content.stream.decoded is not None and not content.stream.decoded.strip()):
-            return None
+        if content.stream.decoded is not None and _content_has_rendering_evidence(content.stream.decoded):
+            has_rendering_content = True
+    if not has_rendering_content:
+        return None
     resources = _inherited(page, b"Resources", physical)
     resource_refs = _references(resources)
     dependencies = _dependency_closure(content_refs + resource_refs, physical)

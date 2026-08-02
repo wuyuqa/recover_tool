@@ -96,7 +96,8 @@ def test_missing_page_object_salvages_only_surviving_page(tmp_path: Path):
 
 
 def test_flate_payload_containing_endstream_bytes_is_preserved_exactly():
-    payload = zlib.compress(b"prefix endstream suffix" * 20, level=0)
+    decoded = b"0 0 10 10 re f % prefix endstream suffix\n" * 20
+    payload = zlib.compress(decoded, level=0)
     assert b"endstream" in payload
     source = minimal_pdf(stream_payload=payload).replace(b"/Length ", b"/Filter /FlateDecode /Length ")
     damaged = source[: source.index(b"xref")]
@@ -168,6 +169,40 @@ def test_empty_content_stream_does_not_produce_a_reconstruction_plan():
     damaged = source[: source.index(b"xref")]
 
     assert generate_pdf_plans(damaged, parse_pdf(damaged)) == ()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"% Tj /Im0 Do 0 0 10 10 re f are only comment text",
+        b"q Q",
+        b"BT (Tj /Im0 Do 0 0 10 10 re f) ET <546a20446f207368> % sh",
+        b"0 0 10 10 re n",
+    ],
+    ids=["comment-only", "graphics-state-only", "operator-lookalikes", "unpainted-path"],
+)
+def test_non_rendering_content_streams_do_not_produce_a_plan(payload: bytes):
+    source = minimal_pdf(stream_payload=payload)
+    damaged = source[: source.index(b"xref")]
+
+    assert generate_pdf_plans(damaged, parse_pdf(damaged)) == ()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"BT (visible text) Tj ET",
+        b"q /Im0 Do Q",
+        b"/Shade0 sh",
+        b"0 0 10 10 re f",
+    ],
+    ids=["text-show", "xobject", "shading", "painted-path"],
+)
+def test_rendering_content_operators_retain_the_page(payload: bytes):
+    source = minimal_pdf(stream_payload=payload)
+    damaged = source[: source.index(b"xref")]
+
+    assert generate_pdf_plans(damaged, parse_pdf(damaged))
 
 
 def test_real_media_box_values_remain_numeric_in_canonical_output():
