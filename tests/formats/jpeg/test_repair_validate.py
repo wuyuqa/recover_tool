@@ -261,6 +261,69 @@ def test_in_bounds_dht_length_mismatch_is_diagnosed_and_repaired_from_source_off
     assert plan.source_preservation == (len(damaged) - 2) / len(damaged)
 
 
+def test_missing_segment_length_field_is_inserted_from_valid_payload_boundary(tmp_path):
+    clean = baseline_jpeg(progressive=True)
+    dht = parse_jpeg(clean).huffman_segments[0]
+    damaged = clean[: dht.offset + 2] + clean[dht.offset + 4 :]
+
+    plan = next(
+        plan
+        for plan in generate_jpeg_plans(damaged, parse_jpeg(damaged))
+        if plan.name == "jpeg.inferred_missing_segment_bytes_repair"
+    )
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "missing-length.jpg"
+    output.write_bytes(repaired)
+
+    assert repaired == clean
+    assert validate_jpeg(output).loadable is True
+
+
+def test_missing_dqt_length_low_byte_and_selector_are_inserted_together(tmp_path):
+    clean = baseline_jpeg()
+    dqt = next(segment for segment in parse_jpeg(clean).segments if segment.marker == 0xDB)
+    damaged = clean[: dqt.offset + 3] + clean[dqt.offset + 5 :]
+
+    plan = next(
+        plan
+        for plan in generate_jpeg_plans(damaged, parse_jpeg(damaged))
+        if plan.name == "jpeg.inferred_missing_segment_bytes_repair"
+    )
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "missing-dqt-low-selector.jpg"
+    output.write_bytes(repaired)
+
+    assert repaired == clean
+    assert validate_jpeg(output).loadable is True
+
+
+def test_multiple_missing_segment_length_fields_are_repaired_in_one_plan(tmp_path):
+    clean = baseline_jpeg(progressive=True)
+    structure = parse_jpeg(clean)
+    targets = [structure.huffman_segments[0], structure.huffman_segments[1], structure.scans[0]]
+    damaged = clean
+    for target in sorted(targets, key=lambda item: item.offset, reverse=True):
+        damaged = damaged[: target.offset + 2] + damaged[target.offset + 4 :]
+
+    plan = next(
+        plan
+        for plan in generate_jpeg_plans(damaged, parse_jpeg(damaged))
+        if plan.name == "jpeg.inferred_missing_segment_bytes_repair"
+    )
+    repaired = apply_patch_plan(damaged, plan)
+    output = tmp_path / "multiple-missing-lengths.jpg"
+    output.write_bytes(repaired)
+
+    assert repaired == clean
+    assert validate_jpeg(output).loadable is True
+
+
+def test_ac_huffman_symbols_with_zero_size_are_valid_table_symbols():
+    payload = _dht_payload(1, 0, b"\x01" + b"\x00" * 15, b"\x10")
+
+    assert jpeg_repair._valid_dht(payload) is True
+
+
 def test_progressive_dc_scans_do_not_require_ac_huffman_tables():
     damaged = _without_progressive_ac_tables(baseline_jpeg(progressive=True))
     structure = parse_jpeg(damaged)

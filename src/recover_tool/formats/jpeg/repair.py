@@ -335,10 +335,7 @@ def _valid_dht(payload: bytes) -> bool:
         if len(set(symbols)) != len(symbols):
             return False
         for symbol in symbols:
-            if table_class == 0:
-                if symbol > 15:
-                    return False
-            elif symbol not in (0x00, 0xF0) and not (1 <= (symbol & 0x0F) <= 14):
+            if table_class == 0 and symbol > 15:
                 return False
         offset = table_end
         tables += 1
@@ -580,6 +577,300 @@ def _length_mismatch_candidates(
             seen.add(candidate)
             candidates.append(candidate)
     return tuple(candidates)
+
+
+def _raw_legal_marker_offsets(
+    source: bytes,
+    start: int,
+    end: int,
+    budget: _DiscoveryBudget,
+) -> Iterator[int]:
+    bounded_end = budget.bounded_search_end(start, end)
+    offset = source.find(b"\xff", start, bounded_end)
+    while offset >= 0:
+        code_offset = offset
+        while code_offset < len(source) and source[code_offset] == 0xFF:
+            code_offset += 1
+        if code_offset >= len(source):
+            return
+        if not budget.claim_marker_hit():
+            return
+        if source[code_offset] in _LEGAL_MARKERS:
+            yield offset
+        offset = source.find(b"\xff", code_offset + 1, bounded_end)
+
+
+def _payload_prefix_candidates(marker: int) -> tuple[int, ...]:
+    if marker == 0xDB:
+        return (0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13)
+    if marker == 0xC4:
+        return (0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13)
+    if marker in _SOF_MARKERS:
+        return tuple(range(2, 17))
+    if marker == 0xDA:
+        return (1, 2, 3, 4)
+    return ()
+
+
+def _segment_payload_end_candidates(
+    source: bytes,
+    marker: int,
+    length_offset: int,
+    budget: _DiscoveryBudget,
+) -> tuple[int, ...]:
+    if marker == 0xDA:
+        return tuple(
+            length_offset + payload_length
+            for payload_length in (6, 8, 10, 12)
+            if length_offset + payload_length <= len(source)
+        )
+    if marker == 0xDD:
+        end_offset = length_offset + 2
+        return (end_offset,) if end_offset <= len(source) else ()
+    if marker in _SOF_MARKERS:
+        return tuple(
+            length_offset + payload_length
+            for payload_length in (9, 12, 15, 18)
+            if length_offset + payload_length <= len(source)
+        )
+    search_end = min(len(source), length_offset + 0xFFFF)
+    return tuple(_raw_legal_marker_offsets(source, length_offset + 1, search_end, budget))
+
+
+def _valid_inserted_segment_payload(
+    source: bytes,
+    marker: int,
+    length_offset: int,
+    payload_end: int,
+    insert_offset: int,
+    inserted: bytes,
+) -> bool:
+    if not inserted or insert_offset < length_offset or payload_end < insert_offset:
+        return False
+    prefix = source[length_offset:insert_offset] + inserted + source[insert_offset:payload_end]
+    if len(prefix) < 2:
+        return False
+    declared_length = int.from_bytes(prefix[:2], "big")
+    if declared_length != len(prefix) or not (2 <= declared_length <= 0xFFFF):
+        return False
+    return _valid_payload(marker, prefix[2:])
+
+
+def _missing_segment_insertion_candidates(
+    source: bytes,
+    marker_offset: int,
+    budget: _DiscoveryBudget,
+) -> tuple[PatchOp, ...]:
+    fields = _segment_fields(source, marker_offset)
+    if fields is None:
+        return ()
+    marker, length_offset, payload_start = fields
+    if marker not in _GRAMMAR_MARKERS or payload_start > len(source):
+        return ()
+
+    candidates: list[PatchOp] = []
+    seen: set[tuple[int, bytes]] = set()
+
+    def add(insert_offset: int, inserted: bytes, payload_end: int, reason: str) -> None:
+        key = (insert_offset, inserted)
+        if key in seen:
+            return
+        if _valid_inserted_segment_payload(
+            source,
+            marker,
+            length_offset,
+            payload_end,
+            insert_offset,
+            inserted,
+        ):
+            seen.add(key)
+            candidates.append(PatchOp(PatchOpKind.INSERT, insert_offset, 0, inserted, reason))
+
+    for payload_end in _segment_payload_end_candidates(source, marker, length_offset, budget):
+        if payload_end <= length_offset or payload_end > len(source):
+            continue
+
+        length_with_two_inserted = payload_end - length_offset + 2
+        if 2 <= length_with_two_inserted <= 0xFFFF:
+            add(
+                length_offset,
+                length_with_two_inserted.to_bytes(2, "big"),
+                payload_end,
+                "insert missing segment length bytes inferred from marker payload grammar",
+            )
+            if length_offset < len(source) and source[length_offset] == (length_with_two_inserted >> 8):
+                low_byte = length_with_two_inserted & 0xFF
+                for prefix in _payload_prefix_candidates(marker):
+                    add(
+                        length_offset + 1,
+                        bytes([low_byte, prefix]),
+                        payload_end,
+                        "insert missing segment length low byte and payload prefix inferred from marker grammar",
+                    )
+            if length_offset < len(source) and source[length_offset] == (length_with_two_inserted & 0xFF):
+                high_byte = length_with_two_inserted >> 8
+                for prefix in _payload_prefix_candidates(marker):
+                    add(
+                        length_offset,
+                        bytes([high_byte, prefix]),
+                        payload_end,
+                        "insert missing segment length high byte and payload prefix inferred from marker grammar",
+                    )
+
+        length_with_one_inserted = payload_end - length_offset + 1
+        if 2 <= length_with_one_inserted <= 0xFFFF and length_offset < len(source):
+            high_byte = length_with_one_inserted >> 8
+            low_byte = length_with_one_inserted & 0xFF
+            if source[length_offset] == low_byte:
+                add(
+                    length_offset,
+                    bytes([high_byte]),
+                    payload_end,
+                    "insert missing segment length high byte inferred from marker payload grammar",
+                )
+            if source[length_offset] == high_byte:
+                add(
+                    length_offset + 1,
+                    bytes([low_byte]),
+                    payload_end,
+                    "insert missing segment length low byte inferred from marker payload grammar",
+                )
+
+    return tuple(candidates[:8])
+
+
+def _missing_segment_insertion_groups(
+    source: bytes,
+    structure: JpegStructure,
+    limit: int,
+) -> tuple[tuple[PatchOp, ...], ...]:
+    if limit <= 0:
+        return ()
+    marker_offsets: list[int] = []
+    seen_offsets: set[int] = set()
+
+    def add_offset(offset: int) -> None:
+        if offset not in seen_offsets:
+            seen_offsets.add(offset)
+            marker_offsets.append(offset)
+
+    for parser_issue in structure.issues:
+        if parser_issue.category == "invalid_segment_length":
+            add_offset(parser_issue.offset)
+    for segment in structure.segments:
+        if segment.marker not in _GRAMMAR_MARKERS or segment.length is None:
+            continue
+        if not _valid_payload(segment.marker, segment.payload):
+            add_offset(segment.offset)
+
+    budget = _DiscoveryBudget()
+    groups: list[tuple[PatchOp, ...]] = []
+    for marker_offset in sorted(marker_offsets):
+        if len(groups) >= _MAX_SUSPECT_SEGMENTS or not budget.claim_suspect():
+            break
+        candidates = _missing_segment_insertion_candidates(source, marker_offset, budget)
+        if candidates:
+            groups.append(candidates)
+    return tuple(groups[:limit])
+
+
+def _missing_segment_insertion_plans(
+    source: bytes,
+    exact: tuple[PatchOp, ...],
+    structure: JpegStructure,
+    max_candidates: int,
+) -> tuple[PatchPlan, ...]:
+    if max_candidates <= 0:
+        return ()
+
+    from recover_tool.core.patches import apply_patch_plan
+    from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
+
+    def translate_insert_offset(patched_offset: int, operations: tuple[PatchOp, ...]) -> int:
+        inserted_before = 0
+        for operation in sorted(operations, key=lambda item: item.offset):
+            if operation.kind is not PatchOpKind.INSERT:
+                continue
+            operation_patched_offset = operation.offset + inserted_before
+            if operation_patched_offset <= patched_offset:
+                inserted_before += len(operation.data)
+        return patched_offset - inserted_before
+
+    try:
+        base_source = apply_patch_plan(
+            source,
+            _plan(exact, (), "jpeg.exact_marker_repair", len(source)),
+        )
+    except ValueError:
+        return ()
+
+    plans: list[PatchPlan] = []
+    states: list[tuple[bytes, tuple[PatchOp, ...], int]] = [(base_source, exact, 0)]
+    seen_states: set[bytes] = {base_source}
+    seen_outputs: set[bytes] = set()
+    for _ in range(_MAX_SUSPECT_SEGMENTS):
+        next_states: list[tuple[bytes, tuple[PatchOp, ...], int]] = []
+        for current, operations, missing_count in states:
+            if missing_count and current not in seen_outputs and validate_jpeg_bytes(current).loadable:
+                seen_outputs.add(current)
+                plans.append(
+                    _plan(
+                        operations,
+                        ("missing segment bytes inferred from JPEG marker payload grammar and strict validation",),
+                        "jpeg.inferred_missing_segment_bytes_repair",
+                        len(source),
+                    )
+                )
+                if len(plans) >= max_candidates:
+                    return tuple(plans)
+                continue
+
+            current_structure = structure if not exact and current == source else parse_jpeg(current)
+            groups = _missing_segment_insertion_groups(current, current_structure, 1)
+            if not groups:
+                continue
+            for candidate in groups[0]:
+                translated = PatchOp(
+                    candidate.kind,
+                    translate_insert_offset(candidate.offset, operations),
+                    candidate.delete_length,
+                    candidate.data,
+                    candidate.reason,
+                )
+                next_operations = operations + (translated,)
+                try:
+                    repaired = apply_patch_plan(
+                        source,
+                        _plan(next_operations, (), "jpeg.inferred_missing_segment_bytes_repair", len(source)),
+                    )
+                except ValueError:
+                    continue
+                if repaired in seen_states:
+                    continue
+                seen_states.add(repaired)
+                next_states.append((repaired, next_operations, missing_count + 1))
+                if len(next_states) >= 64:
+                    break
+            if len(next_states) >= 64:
+                break
+        if not next_states:
+            break
+        states = next_states[:64]
+    for current, operations, missing_count in states:
+        if not missing_count or current in seen_outputs or not validate_jpeg_bytes(current).loadable:
+            continue
+        seen_outputs.add(current)
+        plans.append(
+            _plan(
+                operations,
+                ("missing segment bytes inferred from JPEG marker payload grammar and strict validation",),
+                "jpeg.inferred_missing_segment_bytes_repair",
+                len(source),
+            )
+        )
+        if len(plans) >= max_candidates:
+            break
+    return tuple(plans)
 
 
 def _bounded_length_issues(
@@ -1032,6 +1323,16 @@ def generate_jpeg_plans(data: bytes, structure: JpegStructure, max_candidates: i
     exact = tuple(exact_operations)
     if exact:
         plans.append(_plan(exact, (), "jpeg.exact_marker_repair", len(source)))
+    remaining_candidates = max_candidates - len(plans)
+    if remaining_candidates <= 0:
+        return tuple(plans)
+    missing_byte_plans = _missing_segment_insertion_plans(
+        source,
+        exact,
+        structure,
+        remaining_candidates,
+    )
+    plans.extend(missing_byte_plans)
     remaining_candidates = max_candidates - len(plans)
     if remaining_candidates <= 0:
         return tuple(plans)
