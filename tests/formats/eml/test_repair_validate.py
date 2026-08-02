@@ -5,23 +5,31 @@ from email import policy
 from email.parser import BytesParser
 
 from recover_tool.core.patches import apply_patch_plan
+from recover_tool.formats.eml import repair as eml_repair
 from recover_tool.formats.eml.parse import parse_eml
 from recover_tool.formats.eml.repair import diagnose_eml, generate_eml_plans
 from recover_tool.formats.eml.validate import validate_eml
 from tests.builders.eml import multipart_eml
 
 
-def test_missing_separator_and_mime_version_are_repaired_without_body_change():
+def test_missing_separator_and_mime_version_are_repaired_without_body_change(tmp_path):
     clean = multipart_eml().replace(b"Hello=20world", b"body remains exact")
     damaged = clean.replace(b"MIME-Version: 1.0\r\n", b"").replace(b"\r\n\r\n", b"", 1)
 
     plan = generate_eml_plans(damaged, parse_eml(damaged))[0]
     repaired = apply_patch_plan(damaged, plan)
     message = BytesParser(policy=policy.default).parsebytes(repaired)
+    output = tmp_path / "repaired.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
 
     assert message["MIME-Version"] == "1.0"
+    assert message.get_boundary() == "outer"
+    assert len(tuple(message.walk())) == 3
     assert b"body remains exact" in repaired
     assert repaired.count(b"body remains exact") == 1
+    assert validation.loadable is True
+    assert validation.metrics["defect_count"] == 0
 
 
 def test_repeated_delimiters_reconstruct_missing_multipart_content_type():
@@ -70,16 +78,38 @@ def test_terminal_base64_padding_is_the_only_payload_syntax_that_may_be_added():
     assert repaired.endswith(b"\r\nTQ==\r\n")
 
 
-def test_base64_gap_is_audited_and_suffix_is_never_filled_with_guessed_characters():
-    payload = b"A" * 180
+def test_valid_short_base64_wrapping_is_not_diagnosed_as_missing_content():
+    encoded = base64.b64encode(bytes(range(80)))
+    source = (
+        b"MIME-Version: 1.0\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        + encoded[:40]
+        + b"\r\n"
+        + encoded[40:80]
+        + b"\r\n"
+        + encoded[80:]
+        + b"\r\n"
+    )
+
+    structure = parse_eml(source)
+
+    assert not any(issue.category == "eml.base64_content_gap" for issue in diagnose_eml(source, structure))
+    assert generate_eml_plans(source, structure) == ()
+
+
+def test_evidenced_base64_gap_marks_original_partial_and_separates_suffix_without_guessing():
+    payload = bytes(range(256)) * 2
     encoded = base64.b64encode(payload)
     lines = [encoded[index : index + 76] for index in range(0, len(encoded), 76)]
-    damaged_lines = (lines[0], lines[1][:-4], lines[2])
+    removed = lines[2][30:34]
+    damaged_lines = [*lines]
+    damaged_lines[2] = lines[2][:30] + lines[2][34:]
     source = (
-        b"From: sender@example.test\r\n"
+        b"MIME-Version: 1.0\r\nFrom: sender@example.test\r\n"
         b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n"
         b"--outer\r\nContent-Type: application/octet-stream\r\n"
-        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        b"Content-Transfer-Encoding: base64\r\nContent-Length: "
+        + str(len(payload)).encode()
+        + b"\r\n\r\n"
         + b"\r\n".join(damaged_lines)
         + b"\r\n--outer--\r\n"
     )
@@ -87,11 +117,17 @@ def test_base64_gap_is_audited_and_suffix_is_never_filled_with_guessed_character
     issues = diagnose_eml(source, parse_eml(source))
     plan = generate_eml_plans(source, parse_eml(source))[0]
     repaired = apply_patch_plan(source, plan)
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+    parts = list(message.iter_parts())
 
     assert any(issue.category == "eml.base64_content_gap" for issue in issues)
-    assert not any(operation.data == lines[1][-4:] for operation in plan.operations)
+    assert not any(removed in operation.data for operation in plan.operations)
+    assert parts[0].get_content_disposition() == "attachment"
+    assert parts[0].get_params(header="content-disposition")[1] == ("x-recovery-status", "partial")
     assert b"x-recovery-status=partial" in repaired
-    assert b"x-recovery-status=partial\r\n\r\n" + lines[2] in repaired
+    assert parts[1].get_content_disposition() == "attachment"
+    assert parts[1].get_params(header="content-disposition")[1] == ("x-recovery-status", "partial")
+    assert parts[1].get_payload(decode=False).encode("ascii") == b"\r\n".join(damaged_lines[3:])
 
 
 def test_validator_reports_strict_metrics_and_rejects_invalid_base64(tmp_path):
@@ -109,3 +145,47 @@ def test_validator_reports_strict_metrics_and_rejects_invalid_base64(tmp_path):
     assert valid.metrics["roundtrip_part_count"] == 3
     assert invalid.loadable is False
     assert any(warning == "strict_base64_decode" for warning in invalid.warnings)
+    assert invalid.metrics["defect_count"] >= 1
+    assert valid.metrics["roundtrip_integrity"] is True
+
+
+def test_validator_rejects_dangling_quoted_printable_and_header_object_defects(tmp_path):
+    quoted_printable = tmp_path / "dangling.eml"
+    quoted_printable.write_bytes(b"Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nabc=\r\n")
+    malformed_header = tmp_path / "malformed-header.eml"
+    malformed_header.write_bytes(b"Content-Type: text/plain; charset=\"unterminated\r\n\r\nreadable\r\n")
+
+    qp_result = validate_eml(quoted_printable)
+    header_result = validate_eml(malformed_header)
+
+    assert qp_result.loadable is False
+    assert "strict_quoted_printable_decode" in qp_result.warnings
+    assert qp_result.metrics["defect_count"] >= 1
+    assert header_result.loadable is False
+    assert header_result.metrics["defect_count"] >= 1
+
+
+def test_synthesized_tspecial_boundary_is_quoted_and_multiple_boundaries_are_ambiguous():
+    quoted_source = (
+        b"MIME-Version: 1.0\r\nFrom: sender@example.test\r\n\r\n"
+        b"--a:b\r\nContent-Type: text/plain\r\n\r\nbody\r\n--a:b--\r\n"
+    )
+    repaired = apply_patch_plan(quoted_source, generate_eml_plans(quoted_source, parse_eml(quoted_source))[0])
+    ambiguous = (
+        b"MIME-Version: 1.0\r\n\r\n"
+        b"--first\r\nContent-Type: text/plain\r\n\r\none\r\n--first--\r\n"
+        b"--second\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--second--\r\n"
+    )
+
+    assert b'boundary="a:b"' in repaired
+    assert generate_eml_plans(ambiguous, parse_eml(ambiguous)) == ()
+    assert any(issue.category == "eml.ambiguous_boundary_evidence" for issue in diagnose_eml(ambiguous, parse_eml(ambiguous)))
+
+
+def test_marker_counting_scans_newline_heavy_input_without_line_tuple_materialization(monkeypatch):
+    def fail_lines(*args, **kwargs):
+        raise AssertionError("marker counting must scan streaming bytes")
+
+    monkeypatch.setattr(eml_repair, "_lines", fail_lines)
+
+    assert eml_repair._marker_counts(b"\n" * 1_000_000) == {}

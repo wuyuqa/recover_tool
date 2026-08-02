@@ -10,6 +10,9 @@ _BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]
 _MAX_ISSUES = 64
 _MAX_PLANS = 3
 _MAX_SOURCE_BYTES = 16 << 20
+_MAX_TRACKED_LINES = 8_192
+_MAX_BOUNDARY_MARKERS = 8_192
+_MAX_BOUNDARY_TOKENS = 256
 
 
 def _issue(offset: int, end_offset: int, precision: DamagePrecision, category: str, detail: str, strategies: tuple[str, ...]) -> DamageIssue:
@@ -29,6 +32,8 @@ def _lines(data: bytes, start: int, end: int) -> tuple[tuple[int, int, int], ...
     result: list[tuple[int, int, int]] = []
     cursor = start
     while cursor < end:
+        if len(result) >= _MAX_TRACKED_LINES:
+            return ()
         line_start = cursor
         while cursor < end and data[cursor] not in (10, 13):
             cursor += 1
@@ -58,7 +63,15 @@ def _header(part: MimePart, name: bytes) -> bool:
 
 def _marker_counts(data: bytes) -> dict[bytes, tuple[int, int]]:
     counts: dict[bytes, list[int]] = {}
-    for start, content_end, _ in _lines(data, 0, len(data)):
+    cursor = 0
+    markers = 0
+    while cursor < len(data):
+        start = cursor
+        while cursor < len(data) and data[cursor] not in (10, 13):
+            cursor += 1
+        content_end = cursor
+        if cursor < len(data):
+            cursor += 2 if data[cursor] == 13 and cursor + 1 < len(data) and data[cursor + 1] == 10 else 1
         line = data[start:content_end].rstrip(b" \t")
         if not line.startswith(b"--"):
             continue
@@ -68,8 +81,13 @@ def _marker_counts(data: bytes) -> dict[bytes, tuple[int, int]]:
             token = token[:-2]
         if not token or len(token) > 200 or not re.fullmatch(rb"[A-Za-z0-9'()+_,./:=?-]+", token):
             continue
+        if token not in counts and len(counts) >= _MAX_BOUNDARY_TOKENS:
+            return {}
+        if markers >= _MAX_BOUNDARY_MARKERS:
+            return {}
         current = counts.setdefault(token, [0, 0])
         current[1 if closing else 0] += 1
+        markers += 1
     return {token: (open_count, close_count) for token, (open_count, close_count) in counts.items()}
 
 
@@ -79,6 +97,13 @@ def _boundary_evidence(data: bytes) -> tuple[bytes, ...]:
         for token, (open_count, close_count) in _marker_counts(data).items()
         if open_count >= 2 or (open_count >= 1 and close_count >= 1)
     )
+
+
+def _boundary_parameter(token: bytes) -> bytes:
+    """Return a MIME boundary parameter without exposing tspecials unquoted."""
+    if re.fullmatch(rb"[A-Za-z0-9._-]+", token):
+        return b"boundary=" + token
+    return b'boundary="' + token + b'"'
 
 
 def _coherent_base64(data: bytes) -> bool:
@@ -139,6 +164,28 @@ def _terminal_base64_padding(data: bytes, part: MimePart) -> tuple[int, bytes] |
     return final_end, b"==" if remainder == 2 else b"="
 
 
+def _header_value(part: MimePart, name: bytes) -> bytes | None:
+    wanted = name.lower()
+    return next((field.value for field in part.headers if field.name.lower() == wanted), None)
+
+
+def _decoded_base64_length(compact: bytes) -> int | None:
+    if not compact or len(compact) % 4 or _BASE64.fullmatch(compact) is None:
+        return None
+    return len(compact) // 4 * 3 - (2 if compact.endswith(b"==") else 1 if compact.endswith(b"=") else 0)
+
+
+def _declared_content_length(part: MimePart) -> int | None:
+    value = _header_value(part, b"content-length")
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not re.fullmatch(rb"[0-9]{1,9}", stripped):
+        return None
+    declared = int(stripped)
+    return declared if declared <= _MAX_SOURCE_BYTES else None
+
+
 def _base64_gaps(data: bytes, part: MimePart) -> tuple[tuple[int, int, int], ...]:
     if part.transfer_encoding is None or part.transfer_encoding.strip().lower() != b"base64":
         return ()
@@ -146,13 +193,21 @@ def _base64_gaps(data: bytes, part: MimePart) -> tuple[tuple[int, int, int], ...
     nonempty = [(start, end, line_end) for start, end, line_end in lines if end > start]
     if len(nonempty) < 3:
         return ()
-    gaps: list[tuple[int, int, int]] = []
-    for index, (start, end, line_end) in enumerate(nonempty[:-1]):
-        line = data[start:end]
-        following = nonempty[index + 1][1] - nonempty[index + 1][0]
-        if len(line) < 76 and len(line) % 4 == 0 and following >= len(line) and _BASE64.fullmatch(line) is not None:
-            gaps.append((end, line_end, nonempty[index + 1][0]))
-    return tuple(gaps)
+    declared_length = _declared_content_length(part)
+    compact = b"".join(data[start:end] for start, end, _ in nonempty)
+    actual_length = _decoded_base64_length(compact)
+    if declared_length is None or actual_length is None or declared_length - actual_length != 3:
+        return ()
+    if any(end - start > 76 for start, end, _ in nonempty):
+        return ()
+    short_indexes = [index for index, (start, end, _) in enumerate(nonempty[:-1]) if end - start != 76]
+    if len(short_indexes) != 1:
+        return ()
+    index = short_indexes[0]
+    start, end, line_end = nonempty[index]
+    if end - start != 72 or _BASE64.fullmatch(data[start:end]) is None:
+        return ()
+    return ((end, line_end, nonempty[index + 1][0]),)
 
 
 def diagnose_eml(data: bytes, structure: EmlStructure) -> tuple[DamageIssue, ...]:
@@ -166,6 +221,8 @@ def diagnose_eml(data: bytes, structure: EmlStructure) -> tuple[DamageIssue, ...
         issues.append(_issue(0, 0, DamagePrecision.BOUNDED, "eml.missing_mime_version", "MIME syntax is present without a MIME-Version header", ("insert_mime_version",)))
     if b"content-type" not in names and boundary_tokens:
         issues.append(_issue(structure.body_offset, structure.body_offset, DamagePrecision.BOUNDED, "eml.missing_multipart_content_type", "repeated MIME delimiter token has no top-level Content-Type", ("insert_inferred_multipart_content_type",)))
+    if len(boundary_tokens) > 1:
+        issues.append(_issue(structure.body_offset, structure.body_offset, DamagePrecision.BOUNDED, "eml.ambiguous_boundary_evidence", "multiple delimiter tokens independently qualify as a multipart boundary", ("leave_unmodified",)))
     for part in _leaf_parts(structure.parts[0]):
         terminal_padding = _terminal_base64_padding(data, part)
         if terminal_padding is not None:
@@ -188,6 +245,26 @@ def _plan(name: str, operations: list[PatchOp], assumptions: tuple[str, ...], so
 
 def _header_insert_offset(part: MimePart) -> int | None:
     return part.headers[-1].end_offset if part.headers else None
+
+
+def _merged_boundary_separator(data: bytes, root: MimePart, boundaries: tuple[bytes, ...]) -> int | None:
+    """Locate a boundary marker merged into a declared top-level parameter."""
+    if len(boundaries) != 1:
+        return None
+    token = boundaries[0]
+    marker = b"--" + token
+    for field in root.headers:
+        if field.name.lower() != b"content-type":
+            continue
+        value = data[field.value_offset : field.value_end_offset]
+        marker_index = value.find(marker)
+        if marker_index < 0 or value[marker_index + len(marker) :].strip():
+            continue
+        prefix = value[:marker_index]
+        declaration = rb"(?:^|;)\s*boundary\s*=\s*" + re.escape(token) + rb"$"
+        if re.search(declaration, prefix, re.I):
+            return field.value_offset + marker_index
+    return None
 
 
 def _partial_suffix_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
@@ -213,8 +290,15 @@ def _partial_suffix_plan(data: bytes, structure: EmlStructure) -> PatchPlan | No
                 b"Content-Disposition: attachment; x-recovery-status=partial\r\n\r\n"
                 + suffix
             )
-            operation = PatchOp(PatchOpKind.INSERT, close_offset, 0, recovered, "preserve a coherent Base64 suffix as a separately identified partial attachment")
-            return _plan("eml.partial_base64_suffix", [operation], ("a Base64 line-width discontinuity indicates missing content; no payload characters were inferred",), len(data))
+            original_header_offset = _header_insert_offset(part)
+            if original_header_offset is None:
+                continue
+            original_label = b"Content-Disposition: attachment; x-recovery-status=partial\r\n" if not _header(part, b"content-disposition") else b"X-Recovery-Status: partial\r\n"
+            operations = [
+                PatchOp(PatchOpKind.INSERT, original_header_offset, 0, original_label, "mark the damaged original attachment as partial"),
+                PatchOp(PatchOpKind.INSERT, close_offset, 0, recovered, "preserve a coherent Base64 suffix as a separately identified partial attachment"),
+            ]
+            return _plan("eml.partial_base64_suffix", operations, ("an independent Content-Length mismatch and one 72-byte interior record indicate a four-character Base64 loss; no payload characters were inferred",), len(data))
     return None
 
 
@@ -225,30 +309,36 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
     root = structure.parts[0]
     names = {field.name.lower() for field in structure.headers}
     boundaries = _boundary_evidence(data)
+    unique_boundary = boundaries[0] if len(boundaries) == 1 else None
     operations: list[PatchOp] = []
     assumptions: list[str] = []
     header_offset = _header_insert_offset(root)
 
     # A file beginning with repeated delimiters and coherent child parts has
     # enough evidence for a new top-level tree; all child bytes stay in place.
-    if not root.headers and boundaries and root.children and data.startswith(b"--" + boundaries[0]):
+    if not root.headers and unique_boundary is not None and root.children and data.startswith(b"--" + unique_boundary):
         operations.append(
             PatchOp(
                 PatchOpKind.INSERT,
                 0,
                 0,
-                b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=" + boundaries[0] + b"\r\n\r\n",
+                b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; " + _boundary_parameter(unique_boundary) + b"\r\n\r\n",
                 "wrap surviving delimiter-separated parts in a minimal multipart tree",
             )
         )
         assumptions.append("the source begins with repeated multipart delimiters and surviving child headers")
 
     separator_missing = any(issue.category == "eml.missing_header_body_separator" for issue in structure.issues)
+    merged_boundary_offset = _merged_boundary_separator(data, root, boundaries)
     body_line = data[structure.body_offset : data.find(b"\n", structure.body_offset) if data.find(b"\n", structure.body_offset) >= 0 else len(data)]
     valid_body_transition = bool(root.headers) and structure.body_offset > root.headers[-1].end_offset and b":" not in body_line.split(b" ", 1)[0]
-    if separator_missing and valid_body_transition:
-        operations.append(PatchOp(PatchOpKind.INSERT, structure.body_offset, 0, b"\r\n", "restore the empty line after a valid header block"))
-        assumptions.append("the first non-header line begins the body")
+    if separator_missing:
+        if merged_boundary_offset is not None:
+            operations.append(PatchOp(PatchOpKind.INSERT, merged_boundary_offset, 0, b"\r\n\r\n", "separate a boundary marker merged into Content-Type"))
+            assumptions.append("the declared boundary token is independently repeated and was joined directly to its first delimiter")
+        elif valid_body_transition:
+            operations.append(PatchOp(PatchOpKind.INSERT, structure.body_offset, 0, b"\r\n", "restore the empty line after a valid header block"))
+            assumptions.append("the first non-header line begins the body")
 
     mime_evidence = b"content-type" in names or b"content-transfer-encoding" in names or bool(boundaries)
     if b"mime-version" not in names and mime_evidence and header_offset is not None:
@@ -256,9 +346,8 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
         operations.append(PatchOp(PatchOpKind.INSERT, insertion, 0, b"MIME-Version: 1.0\r\n", "restore MIME-Version from independent MIME evidence"))
         assumptions.append("MIME syntax independently establishes MIME-Version 1.0")
 
-    if b"content-type" not in names and boundaries and header_offset is not None:
-        boundary = boundaries[0]
-        operations.append(PatchOp(PatchOpKind.INSERT, header_offset, 0, b"Content-Type: multipart/mixed; boundary=" + boundary + b"\r\n", "declare the repeated delimiter token as the multipart boundary"))
+    if b"content-type" not in names and unique_boundary is not None and header_offset is not None:
+        operations.append(PatchOp(PatchOpKind.INSERT, header_offset, 0, b"Content-Type: multipart/mixed; " + _boundary_parameter(unique_boundary) + b"\r\n", "declare the repeated delimiter token as the multipart boundary"))
         assumptions.append("repeated delimiter lines identify a multipart/mixed boundary")
 
     for part in _leaf_parts(root):

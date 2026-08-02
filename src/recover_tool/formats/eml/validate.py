@@ -28,13 +28,17 @@ def _strict_payload(part) -> tuple[bytes | None, str | None]:
         except ValueError:
             return None, "strict_base64_decode"
     if encoding in {"quoted-printable", "quopri"}:
-        for line in raw.splitlines():
+        physical_lines = raw.splitlines(keepends=True) or [raw]
+        for line_index, physical_line in enumerate(physical_lines):
+            line = physical_line[:-2] if physical_line.endswith(b"\r\n") else physical_line[:-1] if physical_line.endswith((b"\r", b"\n")) else physical_line
             index = 0
             while index < len(line):
                 if line[index] != 61:
                     index += 1
                     continue
                 if index == len(line) - 1:
+                    if line_index == len(physical_lines) - 1:
+                        return None, "strict_quoted_printable_decode"
                     break
                 if index + 2 >= len(line) or not re.fullmatch(rb"[0-9A-Fa-f]{2}", line[index + 1 : index + 3]):
                     return None, "strict_quoted_printable_decode"
@@ -52,6 +56,15 @@ def _is_attachment(part) -> bool:
     return disposition == "attachment" or bool(part.get_filename()) or part.get_content_maintype() != "text"
 
 
+def _defect_messages(parts, prefix: str) -> list[str]:
+    messages: list[str] = []
+    for part in parts:
+        messages.extend(f"{prefix}:{type(defect).__name__}" for defect in part.defects)
+        for header in part.values():
+            messages.extend(f"{prefix}:header:{type(defect).__name__}" for defect in getattr(header, "defects", ()))
+    return messages
+
+
 def validate_eml(path: Path) -> ValidationResult:
     """Parse an EML strictly enough to reject defects and invalid transfer payloads."""
     metrics: dict[str, float | int | str | bool] = {
@@ -62,6 +75,8 @@ def validate_eml(path: Path) -> ValidationResult:
         "decoded_attachment_bytes": 0,
         "defect_count": 0,
         "roundtrip_part_count": 0,
+        "roundtrip_header_count": 0,
+        "roundtrip_integrity": False,
     }
     try:
         source = Path(path).read_bytes()
@@ -74,8 +89,7 @@ def validate_eml(path: Path) -> ValidationResult:
         parts = tuple(message.walk())
         metrics["part_count"] = len(parts)
         metrics["header_count"] = sum(len(part.items()) for part in parts)
-        warnings = [f"defect:{type(defect).__name__}" for part in parts for defect in part.defects]
-        metrics["defect_count"] = len(warnings)
+        warnings = _defect_messages(parts, "defect")
         readable = False
         for part in parts:
             if part.is_multipart():
@@ -94,10 +108,17 @@ def validate_eml(path: Path) -> ValidationResult:
                 metrics["decoded_text_bytes"] = int(metrics["decoded_text_bytes"]) + len(decoded)
                 readable = readable or bool(decoded)
         roundtrip = BytesParser(policy=policy.default).parsebytes(message.as_bytes(policy=policy.SMTP))
-        metrics["roundtrip_part_count"] = len(tuple(roundtrip.walk()))
-        roundtrip_defects = [f"roundtrip_defect:{type(defect).__name__}" for part in roundtrip.walk() for defect in part.defects]
+        roundtrip_parts = tuple(roundtrip.walk())
+        metrics["roundtrip_part_count"] = len(roundtrip_parts)
+        metrics["roundtrip_header_count"] = sum(len(part.items()) for part in roundtrip_parts)
+        roundtrip_defects = _defect_messages(roundtrip_parts, "roundtrip_defect")
         warnings.extend(roundtrip_defects)
-        metrics["defect_count"] = int(metrics["defect_count"]) + len(roundtrip_defects)
+        metrics["roundtrip_integrity"] = (
+            not roundtrip_defects
+            and metrics["roundtrip_part_count"] == metrics["part_count"]
+            and metrics["roundtrip_header_count"] == metrics["header_count"]
+        )
+        metrics["defect_count"] = len(warnings)
     except (ValueError, TypeError, UnicodeError) as error:
         return ValidationResult(False, 0.0, 0.0, (f"validation_error:{type(error).__name__}",), metrics)
 
