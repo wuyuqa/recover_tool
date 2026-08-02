@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -18,6 +19,7 @@ from recover_tool.core.model import (
 
 _TYPE_ORDER = (FileType.JPEG, FileType.PDF, FileType.EML)
 _TYPE_INDEX = {file_type: index for index, file_type in enumerate(_TYPE_ORDER)}
+_SCORE_TOLERANCE = 1e-12
 
 
 class DiagnosticAdapter(Protocol):
@@ -35,6 +37,14 @@ class DiagnosticAdapter(Protocol):
 
 def _clamp_score(score: float) -> float:
     return min(1.0, max(0.0, score))
+
+
+def _meets_threshold(score: float, threshold: float) -> bool:
+    return score >= threshold - _SCORE_TOLERANCE
+
+
+def _within_margin(top_score: float, score: float, margin: float) -> bool:
+    return top_score - score <= margin + _SCORE_TOLERANCE
 
 
 def _merge_evidence(groups: tuple[tuple[Evidence, ...], ...]) -> tuple[Evidence, ...]:
@@ -76,11 +86,11 @@ def fuse_evidence(
     ranked_types = tuple(sorted(_TYPE_ORDER, key=lambda file_type: (-scores[file_type], _TYPE_INDEX[file_type])))
     top, second = ranked_types[:2]
     top_score = scores[top]
-    if top_score >= confident_threshold and top_score - scores[second] >= margin:
+    if _meets_threshold(top_score, confident_threshold) and _meets_threshold(top_score - scores[second], margin):
         state = DecisionState.CONFIDENT
         selected: FileType | None = top
         coverage = coverage_by_type.get(top, 0.0)
-    elif top_score >= unknown_threshold:
+    elif _meets_threshold(top_score, unknown_threshold):
         state = DecisionState.AMBIGUOUS
         selected = None
         coverage = min((result.coverage for result in known_results), default=0.0)
@@ -126,7 +136,7 @@ def _eligible_types(detection: DetectionResult) -> tuple[FileType, ...]:
     return tuple(
         file_type
         for file_type in ranked
-        if top_score - _clamp_score(detection.scores.get(file_type, 0.0)) <= 0.20
+        if _within_margin(top_score, _clamp_score(detection.scores.get(file_type, 0.0)), 0.20)
     )
 
 
@@ -147,8 +157,21 @@ def escalate_detection(
     conflicts = list(detection.conflicts)
     promotions: list[tuple[int, int, FileType]] = []
 
-    with TemporaryDirectory(prefix="recover-tool-diagnostic-") as directory:
-        root = Path(directory)
+    try:
+        directory = TemporaryDirectory(prefix="recover-tool-diagnostic-")
+    except OSError as error:
+        conflicts.append(_diagnostic_conflict(FileType.UNKNOWN, "temporary", f"temporary_directory_error:{type(error).__name__}"))
+        return DetectionResult(
+            FileType.UNKNOWN,
+            DecisionState.FINAL_UNKNOWN,
+            detection.scores,
+            detection.evidence,
+            tuple(conflicts),
+            detection.coverage,
+        )
+
+    try:
+        root = Path(directory.name)
         for adapter_index, file_type in enumerate(targets):
             adapter = adapters.get(file_type)
             adapter_deadline = min(deadline, monotonic() + per_adapter_budget)
@@ -182,7 +205,13 @@ def escalate_detection(
                 conflicts.append(_diagnostic_conflict(file_type, "build", "no_candidates"))
                 continue
 
-            source_yield = source_validation.content_yield if source_validation is not None else 0.0
+            source_yield: float | None = None
+            if source_validation is None:
+                conflicts.append(_diagnostic_conflict(file_type, "source", "source_validation_unavailable"))
+            elif not isfinite(source_validation.content_yield) or not 0.0 <= source_validation.content_yield <= 1.0:
+                conflicts.append(_diagnostic_conflict(file_type, "source", "source_validation_invalid"))
+            else:
+                source_yield = source_validation.content_yield
             for candidate_index, (_, candidate_data) in enumerate(built_candidates):
                 if monotonic() >= adapter_deadline:
                     conflicts.append(_diagnostic_conflict(file_type, "budget", "diagnostic_budget_exhausted"))
@@ -204,8 +233,17 @@ def escalate_detection(
                     conflicts.append(_diagnostic_conflict(file_type, "budget", "diagnostic_budget_exhausted"))
                     continue
                 conflicts.extend(_validation_conflicts(file_type, f"candidate.{candidate_index}", candidate_validation))
+                non_finite = []
+                if not isfinite(candidate_validation.structural_score):
+                    non_finite.append("non_finite_structural_score")
+                if not isfinite(candidate_validation.content_yield):
+                    non_finite.append("non_finite_content_yield")
+                for failure in non_finite:
+                    conflicts.append(_diagnostic_conflict(file_type, f"candidate.{candidate_index}", failure))
                 qualifies = (
-                    candidate_validation.loadable
+                    source_yield is not None
+                    and not non_finite
+                    and candidate_validation.loadable
                     and candidate_validation.structural_score >= 0.80
                     and candidate_validation.content_yield > source_yield
                     and not _has_fatal_warning(candidate_validation.warnings)
@@ -215,12 +253,17 @@ def escalate_detection(
                     continue
                 if not candidate_validation.loadable:
                     conflicts.append(_diagnostic_conflict(file_type, f"candidate.{candidate_index}", "candidate_not_loadable"))
-                if candidate_validation.structural_score < 0.80:
+                if isfinite(candidate_validation.structural_score) and candidate_validation.structural_score < 0.80:
                     conflicts.append(_diagnostic_conflict(file_type, f"candidate.{candidate_index}", "structural_score_below_0.80"))
-                if candidate_validation.content_yield <= source_yield:
+                if source_yield is not None and isfinite(candidate_validation.content_yield) and candidate_validation.content_yield <= source_yield:
                     conflicts.append(_diagnostic_conflict(file_type, f"candidate.{candidate_index}", "content_yield_not_improved"))
                 if _has_fatal_warning(candidate_validation.warnings):
                     conflicts.append(_diagnostic_conflict(file_type, f"candidate.{candidate_index}", "fatal_warning"))
+    finally:
+        try:
+            directory.cleanup()
+        except OSError as error:
+            conflicts.append(_diagnostic_conflict(FileType.UNKNOWN, "temporary", f"temporary_cleanup_error:{type(error).__name__}"))
 
     if promotions:
         _, _, selected = min(promotions)

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from math import inf, nan
 from pathlib import Path
+
+import pytest
 
 from recover_tool.core.model import (
     CandidateResult,
@@ -70,6 +73,24 @@ def test_fusion_clamps_scores_deduplicates_evidence_and_uses_deterministic_cover
     assert ambiguous.coverage == 0.4
 
 
+def test_exact_float_boundaries_preserve_confidence_and_ambiguous_eligibility():
+    confident = fuse_evidence((ev(FileType.JPEG, 0.70), ev(FileType.PDF, 0.55), ev(FileType.EML, 0.10)))
+    ambiguous = fuse_evidence((ev(FileType.JPEG, 0.90), ev(FileType.PDF, 0.70), ev(FileType.EML, 0.10)), margin=0.25)
+    rejected = validation()
+    adapters = {
+        kind: FakeAdapter(kind, validation(content_yield=0.2), (), rejected)
+        for kind in (FileType.JPEG, FileType.PDF, FileType.EML)
+    }
+
+    escalate_detection(b"source", ambiguous, adapters, budget_seconds=3.0)
+
+    assert confident.selected is FileType.JPEG
+    assert confident.state is DecisionState.CONFIDENT
+    assert adapters[FileType.JPEG].calls == ["source", "build"]
+    assert adapters[FileType.PDF].calls == ["source", "build"]
+    assert adapters[FileType.EML].calls == []
+
+
 class FakeAdapter:
     def __init__(
         self,
@@ -96,6 +117,26 @@ class FakeAdapter:
         self.calls.append("candidate")
         assert path.read_bytes() == b"repaired"
         return self._candidate_validation
+
+
+class SourceFailureAdapter(FakeAdapter):
+    def validate_source(self, data: bytes) -> ValidationResult:
+        self.calls.append("source")
+        raise RuntimeError("source unavailable")
+
+
+class CleanupFailureDirectory:
+    def __init__(self, root: Path) -> None:
+        self.name = str(root)
+
+    def __enter__(self) -> str:
+        return self.name
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.cleanup()
+
+    def cleanup(self) -> None:
+        raise PermissionError("candidate handle remains open")
 
 
 def test_unknown_reverse_promotes_a_low_score_pdf_after_strong_candidate_validation():
@@ -129,6 +170,61 @@ def test_unknown_with_three_failed_adapters_returns_final_unknown_and_retains_fa
     assert result.state is DecisionState.FINAL_UNKNOWN
     assert all(adapter.calls == ["source", "build", "candidate"] for adapter in adapters.values())
     assert sum(item.detail == "fatal: invalid structure" for item in result.conflicts) == 3
+
+
+def test_source_validation_failure_cannot_authorize_a_candidate_promotion():
+    detection = fuse_evidence((ev(FileType.JPEG, 0.25), ev(FileType.PDF, 0.18), ev(FileType.EML, 0.10)))
+    promoted = validation(loadable=True, structural_score=0.9, content_yield=0.75)
+    adapters = {
+        FileType.JPEG: SourceFailureAdapter(FileType.JPEG, validation(), ((plan("jpeg"), b"repaired"),), promoted),
+        FileType.PDF: FakeAdapter(FileType.PDF, validation(), (), validation()),
+        FileType.EML: FakeAdapter(FileType.EML, validation(), (), validation()),
+    }
+
+    result = escalate_detection(b"source", detection, adapters, budget_seconds=3.0)
+
+    assert result.selected is FileType.UNKNOWN
+    assert result.state is DecisionState.FINAL_UNKNOWN
+    assert any(item.detail == "source_validation_error:RuntimeError" for item in result.conflicts)
+    assert any(item.detail == "source_validation_unavailable" for item in result.conflicts)
+
+
+def test_cleanup_failure_returns_final_unknown_with_a_retained_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    detection = fuse_evidence((ev(FileType.JPEG, 0.25), ev(FileType.PDF, 0.18), ev(FileType.EML, 0.10)))
+    adapters = {
+        kind: FakeAdapter(kind, validation(content_yield=0.2), (), validation())
+        for kind in (FileType.JPEG, FileType.PDF, FileType.EML)
+    }
+    monkeypatch.setattr("recover_tool.detection.fusion.TemporaryDirectory", lambda prefix: CleanupFailureDirectory(tmp_path))
+
+    result = escalate_detection(b"source", detection, adapters, budget_seconds=3.0)
+
+    assert result.selected is FileType.UNKNOWN
+    assert result.state is DecisionState.FINAL_UNKNOWN
+    assert any(item.detail == "temporary_cleanup_error:PermissionError" for item in result.conflicts)
+
+
+@pytest.mark.parametrize(
+    ("candidate_validation", "failure"),
+    (
+        (validation(loadable=True, structural_score=inf, content_yield=0.75), "non_finite_structural_score"),
+        (validation(loadable=True, structural_score=0.9, content_yield=nan), "non_finite_content_yield"),
+        (validation(loadable=True, structural_score=0.9, content_yield=inf), "non_finite_content_yield"),
+    ),
+)
+def test_non_finite_candidate_validation_cannot_promote(candidate_validation: ValidationResult, failure: str):
+    detection = fuse_evidence((ev(FileType.JPEG, 0.25), ev(FileType.PDF, 0.18), ev(FileType.EML, 0.10)))
+    adapters = {
+        FileType.JPEG: FakeAdapter(FileType.JPEG, validation(content_yield=0.2), ((plan("jpeg"), b"repaired"),), candidate_validation),
+        FileType.PDF: FakeAdapter(FileType.PDF, validation(), (), validation()),
+        FileType.EML: FakeAdapter(FileType.EML, validation(), (), validation()),
+    }
+
+    result = escalate_detection(b"source", detection, adapters, budget_seconds=3.0)
+
+    assert result.selected is FileType.UNKNOWN
+    assert result.state is DecisionState.FINAL_UNKNOWN
+    assert any(item.detail == failure for item in result.conflicts)
 
 
 def test_rank_candidates_applies_hard_gates_scores_and_deterministic_ties():
