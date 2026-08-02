@@ -13,6 +13,11 @@ _MAX_SOURCE_BYTES = 16 << 20
 _BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
 
 
+def _physical_lines(raw: bytes) -> list[bytes]:
+    lines = raw.splitlines(keepends=True) or [raw]
+    return [line[:-2] if line.endswith(b"\r\n") else line[:-1] if line.endswith((b"\r", b"\n")) else line for line in lines]
+
+
 def _strict_payload(part) -> tuple[bytes | None, str | None]:
     payload = part.get_payload(decode=False)
     if isinstance(payload, list):
@@ -20,6 +25,9 @@ def _strict_payload(part) -> tuple[bytes | None, str | None]:
     raw = payload.encode("ascii", "surrogateescape") if isinstance(payload, str) else bytes(payload or b"")
     encoding = (part.get("Content-Transfer-Encoding") or "").strip().lower()
     if encoding == "base64":
+        physical_lines = _physical_lines(raw)
+        if any(len(line) > 76 for line in physical_lines):
+            return None, "strict_base64_line_length"
         compact = b"".join(raw.splitlines())
         if not compact or len(compact) % 4 or _BASE64.fullmatch(compact) is None:
             return None, "strict_base64_decode"
@@ -28,12 +36,18 @@ def _strict_payload(part) -> tuple[bytes | None, str | None]:
         except ValueError:
             return None, "strict_base64_decode"
     if encoding in {"quoted-printable", "quopri"}:
-        physical_lines = raw.splitlines(keepends=True) or [raw]
-        for line_index, physical_line in enumerate(physical_lines):
-            line = physical_line[:-2] if physical_line.endswith(b"\r\n") else physical_line[:-1] if physical_line.endswith((b"\r", b"\n")) else physical_line
+        physical_lines = _physical_lines(raw)
+        for line_index, line in enumerate(physical_lines):
+            if len(line) > 76:
+                return None, "strict_quoted_printable_line_length"
+            if line.endswith((b" ", b"\t")):
+                return None, "strict_quoted_printable_trailing_whitespace"
             index = 0
             while index < len(line):
-                if line[index] != 61:
+                byte = line[index]
+                if byte != 61:
+                    if byte < 32 and byte != 9 or byte == 127 or byte > 126:
+                        return None, "strict_quoted_printable_literal_byte"
                     index += 1
                     continue
                 if index == len(line) - 1:
@@ -118,6 +132,8 @@ def validate_eml(path: Path) -> ValidationResult:
             and metrics["roundtrip_part_count"] == metrics["part_count"]
             and metrics["roundtrip_header_count"] == metrics["header_count"]
         )
+        if not metrics["roundtrip_integrity"]:
+            warnings.append("roundtrip_integrity")
         metrics["defect_count"] = len(warnings)
     except (ValueError, TypeError, UnicodeError) as error:
         return ValidationResult(False, 0.0, 0.0, (f"validation_error:{type(error).__name__}",), metrics)

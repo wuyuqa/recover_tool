@@ -169,6 +169,14 @@ def _header_value(part: MimePart, name: bytes) -> bytes | None:
     return next((field.value for field in part.headers if field.name.lower() == wanted), None)
 
 
+def _declared_boundary(part: MimePart) -> bytes | None:
+    value = _header_value(part, b"content-type")
+    if value is None:
+        return None
+    match = re.search(rb"(?:^|;)\s*boundary\s*=\s*(?:\"([^\"]{1,200})\"|([^;\s]{1,200}))", value, re.I)
+    return (match.group(1) or match.group(2)) if match else None
+
+
 def _decoded_base64_length(compact: bytes) -> int | None:
     if not compact or len(compact) % 4 or _BASE64.fullmatch(compact) is None:
         return None
@@ -221,7 +229,7 @@ def diagnose_eml(data: bytes, structure: EmlStructure) -> tuple[DamageIssue, ...
         issues.append(_issue(0, 0, DamagePrecision.BOUNDED, "eml.missing_mime_version", "MIME syntax is present without a MIME-Version header", ("insert_mime_version",)))
     if b"content-type" not in names and boundary_tokens:
         issues.append(_issue(structure.body_offset, structure.body_offset, DamagePrecision.BOUNDED, "eml.missing_multipart_content_type", "repeated MIME delimiter token has no top-level Content-Type", ("insert_inferred_multipart_content_type",)))
-    if len(boundary_tokens) > 1:
+    if len(boundary_tokens) > 1 and _declared_boundary(structure.parts[0]) is None:
         issues.append(_issue(structure.body_offset, structure.body_offset, DamagePrecision.BOUNDED, "eml.ambiguous_boundary_evidence", "multiple delimiter tokens independently qualify as a multipart boundary", ("leave_unmodified",)))
     for part in _leaf_parts(structure.parts[0]):
         terminal_padding = _terminal_base64_padding(data, part)
@@ -261,7 +269,7 @@ def _merged_boundary_separator(data: bytes, root: MimePart, boundaries: tuple[by
         if marker_index < 0 or value[marker_index + len(marker) :].strip():
             continue
         prefix = value[:marker_index]
-        declaration = rb"(?:^|;)\s*boundary\s*=\s*" + re.escape(token) + rb"$"
+        declaration = rb"(?:^|;)\s*boundary\s*=\s*(?:" + re.escape(token) + rb"|\"" + re.escape(token) + rb"\")$"
         if re.search(declaration, prefix, re.I):
             return field.value_offset + marker_index
     return None

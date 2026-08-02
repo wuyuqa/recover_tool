@@ -165,6 +165,29 @@ def test_validator_rejects_dangling_quoted_printable_and_header_object_defects(t
     assert header_result.metrics["defect_count"] >= 1
 
 
+def test_validator_enforces_physical_transfer_line_and_literal_byte_rules(tmp_path):
+    invalid_sources = {
+        "base64-long": b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n" + b"QUJD" * 20 + b"\r\n",
+        "quoted-printable-long": b"Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + b"A" * 77 + b"\r\n",
+        "quoted-printable-trailing-space": b"Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nplain \r\n",
+        "quoted-printable-raw-nul": b"Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nplain\x00text\r\n",
+    }
+    for name, source in invalid_sources.items():
+        path = tmp_path / f"{name}.eml"
+        path.write_bytes(source)
+        result = validate_eml(path)
+        assert result.loadable is False
+        assert result.warnings
+        assert result.metrics["defect_count"] >= 1
+
+    valid_path = tmp_path / "quoted-printable-soft-break.eml"
+    valid_path.write_bytes(b"Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nhello=\r\nworld=20ok\r\n")
+    valid = validate_eml(valid_path)
+
+    assert valid.loadable is True
+    assert valid.metrics["decoded_text_bytes"] == len(b"helloworld ok\r\n")
+
+
 def test_synthesized_tspecial_boundary_is_quoted_and_multiple_boundaries_are_ambiguous():
     quoted_source = (
         b"MIME-Version: 1.0\r\nFrom: sender@example.test\r\n\r\n"
@@ -180,6 +203,33 @@ def test_synthesized_tspecial_boundary_is_quoted_and_multiple_boundaries_are_amb
     assert b'boundary="a:b"' in repaired
     assert generate_eml_plans(ambiguous, parse_eml(ambiguous)) == ()
     assert any(issue.category == "eml.ambiguous_boundary_evidence" for issue in diagnose_eml(ambiguous, parse_eml(ambiguous)))
+
+
+def test_quoted_boundary_with_a_deleted_separator_is_repaired_or_declined_conservatively(tmp_path):
+    clean = multipart_eml().replace(b"outer", b"a:b").replace(b"boundary=a:b", b'boundary="a:b"')
+    damaged = clean.replace(b"MIME-Version: 1.0\r\n", b"").replace(b"\r\n\r\n", b"", 1)
+    plans = generate_eml_plans(damaged, parse_eml(damaged))
+
+    if plans:
+        output = tmp_path / "quoted-boundary.eml"
+        output.write_bytes(apply_patch_plan(damaged, plans[0]))
+        result = validate_eml(output)
+        assert result.loadable is True
+        assert result.metrics["defect_count"] == 0
+
+
+def test_valid_nested_declared_multipart_is_not_ambiguous():
+    source = (
+        b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n"
+        b"--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n"
+        b"--inner\r\nContent-Type: text/plain\r\n\r\nplain\r\n"
+        b"--inner\r\nContent-Type: text/html\r\n\r\n<html>plain</html>\r\n"
+        b"--inner--\r\n--outer--\r\n"
+    )
+
+    issues = diagnose_eml(source, parse_eml(source))
+
+    assert not any(issue.category == "eml.ambiguous_boundary_evidence" for issue in issues)
 
 
 def test_marker_counting_scans_newline_heavy_input_without_line_tuple_materialization(monkeypatch):
