@@ -365,6 +365,26 @@ def test_usable_direct_and_indirect_resources_qualify(
     assert generate_pdf_plans(damaged, parse_pdf(damaged))
 
 
+def test_indirect_image_mask_true_resource_qualifies_and_validates(tmp_path: Path):
+    payload = b"q 0 g 100 0 0 100 10 10 cm /Mask0 Do Q"
+    resources = b"<< /XObject << /Mask0 5 0 R >> >>"
+    image_mask = (
+        b"5 0 obj << /Type /XObject /Subtype /Image /Width 8 /Height 8 /ImageMask true "
+        b"/BitsPerComponent 1 /Decode [1 0] /Length 8 >>\n"
+        b"stream\n\xff\xff\xff\xff\xff\xff\xff\xff\nendstream\nendobj\n"
+    )
+    damaged = _damaged_pdf_with_resources(payload, resources, image_mask)
+
+    plans = generate_pdf_plans(damaged, parse_pdf(damaged))
+
+    assert plans
+    output = tmp_path / "image-mask.pdf"
+    output.write_bytes(apply_patch_plan(damaged, plans[0]))
+    result = validate_pdf(output)
+    assert result.loadable is True
+    assert result.metrics["non_blank_pages"] == 1
+
+
 def test_text_font_state_persists_across_text_objects():
     payload = b"BT /F1 12 Tf ET BT (persistent font) Tj ET"
     resources = b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"

@@ -391,7 +391,7 @@ def _usable_xobject(entries: dict[bytes, PdfValue], resource: PdfObject | None) 
     ):
         return False
     bits = entries.get(b"BitsPerComponent")
-    if entries.get(b"ImageMask") is True:
+    if entries.get(b"ImageMask") == b"true":
         return bits is None or bits == 1
     return isinstance(bits, int) and not isinstance(bits, bool) and bits in {1, 2, 4, 8, 16} and entries.get(b"ColorSpace") is not None
 
