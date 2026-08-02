@@ -111,3 +111,51 @@ Full suite output: `210 passed in 12.13s`.
 ### Remaining Concern
 
 - Boundary token syntax ending in `--` is necessarily ambiguous with a close delimiter and is treated conservatively as a close delimiter.
+
+## Review Fix Round 2
+
+### Files Changed
+
+- `src/recover_tool/formats/eml/parse.py`
+- `src/recover_tool/formats/eml/detect.py`
+- `tests/formats/eml/test_parse_detect.py`
+
+Implementation commit: `412525c79e7345a2e401153f40da845270cf8b8c` - `fix: bound EML multipart indexing`.
+
+### Changes
+
+- Boundary discovery now scans source bytes once per parse and creates a bounded marker index (8192 markers and 256 tokens). The index is propagated into recursive MIME construction and range-selected with binary search, avoiding source rescans per part.
+- MIME part creation is bounded at 4096 parts and boundary discovery records bounds issues immediately rather than accumulating unbounded marker work.
+- Detector traversal now includes nested leaf parts. Transfer evidence considers all parsed parts; the multipart-parts weight requires at least two coherent typed leaves.
+
+### TDD and Verification
+
+Red command:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests\formats\eml\test_parse_detect.py -q --timeout=30
+```
+
+Red output: `2 failed, 11 passed`. The failures showed 130 source-wide boundary discovery calls for 128 parts and missing transfer/multiple-part evidence for coherent nested leaves.
+
+Focused green command:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests\formats\eml\test_parse_detect.py -v --timeout=30
+```
+
+Focused output: `13 passed in 1.39s`.
+
+Full-suite command:
+
+```powershell
+& 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest -q
+```
+
+Full-suite output: `212 passed in 20.11s`.
+
+### Self-Review
+
+- Recursive parsing no longer calls `_discover_boundaries`; its only invocation is the source-wide parse setup.
+- Marker/part bounds preserve offsets and return diagnostics without processing arbitrarily many markers or parts.
+- Nested evidence is limited to parsed, typed leaf parts so empty container nesting does not earn multipart evidence.
