@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import base64
+from hashlib import sha256
 import re
+from email import policy
+from email.parser import BytesParser
 
+from recover_tool.core.patches import apply_patch_plan
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType, PatchOp, PatchOpKind, PatchPlan
+from recover_tool.formats.eml.analysis import analyze_eml_bytes, strict_transfer_decode
 from recover_tool.formats.eml.model import EmlStructure, MimePart
+from recover_tool.formats.eml.parse import header_interpretations, parse_eml
 
 _BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
 _HEADER_NAME = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
@@ -657,10 +663,203 @@ def _partial_suffix_plan(data: bytes, structure: EmlStructure) -> PatchPlan | No
     return None
 
 
+def _structural_issue_count(data: bytes, structure: EmlStructure) -> int:
+    """Count only source-local structure failures relevant to reconstruction."""
+    count = len(structure.issues)
+    if len(header_interpretations(data)) == 2:
+        count += 1
+    if _merged_transfer_header_detail(data, structure.parts[0]) is not None:
+        count += 1
+    count += sum(part.transfer_valid is False for part in _leaf_parts(structure.parts[0]))
+    return count
+
+
+def _reparsed_valid_plan(
+    data: bytes,
+    structure: EmlStructure,
+    plan: PatchPlan,
+    *,
+    require_structural_improvement: bool = True,
+) -> PatchPlan | None:
+    """Accept a plan only when the reconstructed MIME tree strictly decodes."""
+    repaired = apply_patch_plan(data, plan)
+    reparsed = parse_eml(repaired)
+    if not reparsed.parts:
+        return None
+    if require_structural_improvement and _structural_issue_count(repaired, reparsed) >= _structural_issue_count(data, structure):
+        return None
+    leaves = _leaf_parts(reparsed.parts[0])
+    for leaf in leaves:
+        if leaf.transfer_encoding is None:
+            continue
+        _, warning = strict_transfer_decode(repaired[leaf.body_offset : leaf.body_end_offset], leaf.transfer_encoding)
+        if warning is not None:
+            return None
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+    parser_leaves = tuple(part for part in message.walk() if not part.is_multipart())
+    if not parser_leaves or not any(part.get_payload(decode=True) is not None for part in parser_leaves):
+        return None
+    analysis = analyze_eml_bytes(repaired)
+    if not analysis.readable or analysis.warnings:
+        return None
+    return plan
+
+
+def _premature_separator_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
+    interpretations = header_interpretations(data)
+    if len(interpretations) != 2 or not structure.headers:
+        return None
+    separator = structure.headers[-1].end_offset
+    if data[separator : separator + 2] == b"\r\n":
+        length = 2
+    elif data[separator : separator + 1] in {b"\r", b"\n"}:
+        length = 1
+    else:
+        return None
+    plan = _plan(
+        "eml.merge_premature_separator",
+        [PatchOp(PatchOpKind.DELETE, separator, length, b"", "remove the first empty separator proven premature by a later header block")],
+        ("header_interpretations proves a later bounded MIME-style header block",),
+        len(data),
+    )
+    return _reparsed_valid_plan(data, structure, plan)
+
+
+def _restore_mime_version_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
+    names = {field.name.lower() for field in structure.headers}
+    if b"mime-version" in names:
+        return None
+    mime_field = next(
+        (field for field in structure.headers if field.name.lower() in {b"content-type", b"content-transfer-encoding"}),
+        None,
+    )
+    if mime_field is None:
+        return None
+    plan = _plan(
+        "eml.restore_mime_version",
+        [PatchOp(PatchOpKind.INSERT, mime_field.offset, 0, b"MIME-Version: 1.0\r\n", "restore MIME-Version from independently present MIME syntax")],
+        ("a parsed MIME field independently establishes MIME-Version 1.0",),
+        len(data),
+    )
+    return _reparsed_valid_plan(data, structure, plan, require_structural_improvement=False)
+
+
+def _merged_transfer_body_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
+    detail = _merged_transfer_header_detail(data, structure.parts[0])
+    if detail is None:
+        return None
+    offset, _, _ = detail
+    plan = _plan(
+        "eml.separate_merged_transfer_body",
+        [PatchOp(PatchOpKind.INSERT, offset, 0, b"\r\n\r\n", "separate a recognized transfer token from strict-valid encoded bytes")],
+        ("the encoded suffix is strict-valid for the recognized transfer token",),
+        len(data),
+    )
+    return _reparsed_valid_plan(data, structure, plan)
+
+
+def _truncated_content_type_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
+    root = structure.parts[0]
+    if not root.headers or structure.body_offset >= len(data):
+        return None
+    lines = _lines(data, structure.body_offset, len(data))
+    if len(lines) < 3:
+        return None
+    fragment_start, fragment_end, _ = lines[0]
+    fragment = data[fragment_start:fragment_end].strip()
+    if not re.fullmatch(rb"content-ty(?:pe)?[A-Za-z-]{0,16}", fragment, re.I):
+        return None
+    separator_start, separator_end, _ = lines[1]
+    if data[separator_start:separator_end]:
+        return None
+    payload_start = lines[2][0]
+    payload = data[payload_start:]
+    if not _coherent_base64(payload):
+        return None
+    content_type = _attachment_type(payload)
+    replacement = b"Content-Type: " + content_type + b"\r\nContent-Transfer-Encoding: base64"
+    plan = _plan(
+        "eml.reconstruct_truncated_content_type",
+        [PatchOp(PatchOpKind.REPLACE, fragment_start, fragment_end - fragment_start, replacement, "replace only the truncated Content-Type fragment with minimal proven MIME headers")],
+        ("the Content-Type fragment, strict Base64 body, and decoded signature agree",),
+        len(data),
+    )
+    return _reparsed_valid_plan(data, structure, plan)
+
+
+def _unbounded_encoded_blocks(data: bytes) -> tuple[tuple[bytes, bytes], ...]:
+    """Return independently delimited strict transfer payloads without inferring bytes."""
+    lines = _lines(data, 0, len(data))
+    blocks: list[tuple[bytes, bytes]] = []
+    index = 0
+    while index + 2 < len(lines):
+        start, end, _ = lines[index]
+        match = re.fullmatch(rb"Content-Transfer-Encoding:\s*(base64|quoted-printable|quopri)", data[start:end], re.I)
+        if match is None or data[lines[index + 1][0] : lines[index + 1][1]]:
+            index += 1
+            continue
+        payload_start = lines[index + 2][0]
+        cursor = index + 2
+        while cursor < len(lines):
+            line_start, line_end, _ = lines[cursor]
+            if not data[line_start:line_end] and cursor + 1 < len(lines) and re.fullmatch(
+                rb"Content-Transfer-Encoding:\s*(?:base64|quoted-printable|quopri)", data[lines[cursor + 1][0] : lines[cursor + 1][1]], re.I
+            ):
+                break
+            cursor += 1
+        payload_end = lines[cursor][0] if cursor < len(lines) else len(data)
+        payload = data[payload_start:payload_end]
+        encoding = match.group(1).lower()
+        _, warning = strict_transfer_decode(payload, encoding)
+        if warning is None:
+            blocks.append((encoding, payload))
+        index = max(cursor + 1, index + 1)
+    return tuple(blocks)
+
+
+def _rewrap_unbounded_parts_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
+    blocks = _unbounded_encoded_blocks(data)
+    if len(blocks) < 2:
+        return None
+    boundary = b"recovery-" + sha256(data).hexdigest()[:24].encode("ascii")
+    preserved_headers = b"".join(
+        data[field.offset : field.end_offset]
+        for field in structure.headers
+        if field.name.lower() not in {b"mime-version", b"content-type", b"content-transfer-encoding"}
+    )
+    wrapped = preserved_headers + b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"" + boundary + b"\"\r\n\r\n"
+    for encoding, payload in blocks:
+        content_type = _attachment_type(payload) if encoding == b"base64" else b"application/octet-stream"
+        wrapped += b"--" + boundary + b"\r\nContent-Type: " + content_type + b"\r\nContent-Transfer-Encoding: " + encoding + b"\r\n\r\n" + payload
+        if not payload.endswith((b"\n", b"\r")):
+            wrapped += b"\r\n"
+    wrapped += b"--" + boundary + b"--\r\n"
+    plan = _plan(
+        "eml.rewrap_unbounded_parts",
+        [PatchOp(PatchOpKind.REPLACE, 0, len(data), wrapped, "rewrap independently delimited strict-valid encoded blocks with a source-derived boundary")],
+        ("every encoded payload block is strict-valid and copied byte-for-byte from source",),
+        len(data),
+    )
+    return _reparsed_valid_plan(data, structure, plan)
+
+
 def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan, ...]:
     """Create a small, deterministic set of evidence-backed EML patch plans."""
     if len(data) > _MAX_SOURCE_BYTES or not structure.parts:
         return ()
+    generic_plans = tuple(
+        candidate
+        for candidate in (
+            _premature_separator_plan(data, structure),
+            _restore_mime_version_plan(data, structure),
+            _merged_transfer_body_plan(data, structure),
+            _truncated_content_type_plan(data, structure),
+            _rewrap_unbounded_parts_plan(data, structure),
+        )
+        if candidate is not None
+    )
+    if generic_plans:
+        return generic_plans[:_MAX_PLANS]
     root = structure.parts[0]
     names = {field.name.lower() for field in structure.headers}
     boundaries = _boundary_evidence(data)

@@ -3,13 +3,53 @@ from __future__ import annotations
 import base64
 from email import policy
 from email.parser import BytesParser
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
 
 from recover_tool.core.patches import apply_patch_plan
+from recover_tool.formats.eml.analysis import analyze_eml_bytes
 from recover_tool.formats.eml import repair as eml_repair
 from recover_tool.formats.eml.parse import parse_eml
 from recover_tool.formats.eml.repair import diagnose_eml, generate_eml_plans
 from recover_tool.formats.eml.validate import validate_eml
 from tests.builders.eml import multipart_eml
+
+
+@pytest.mark.parametrize("source", [
+    b"From: a@test\r\n\r\nReceived: x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody\r\n",
+    b"From: a@test\r\nContent-Transfer-Encoding: base64QUJDRA==\r\n",
+    b"From: a@test\r\nContent-Ty\r\n\r\nQUJDRA==\r\n",
+])
+def test_generic_mime_repairs_are_reparsed_and_improve_semantic_payload(source: bytes, tmp_path: Path) -> None:
+    plans = generate_eml_plans(source, parse_eml(source))
+
+    assert plans
+    repaired = apply_patch_plan(source, plans[0])
+    path = tmp_path / "repaired.eml"
+    path.write_bytes(repaired)
+    assert validate_eml(path).loadable
+    assert analyze_eml_bytes(repaired).readable
+
+
+def test_multipart_rewrap_uses_source_derived_new_boundary_and_never_guesses_payload() -> None:
+    source = (
+        b"Content-Transfer-Encoding: base64\r\n\r\nQUJDRA==\r\n\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\nRUZHSA==\r\n"
+    )
+
+    repaired = apply_patch_plan(source, generate_eml_plans(source, parse_eml(source))[0])
+
+    assert b"X-Recovery-Boundary" not in repaired
+    assert b'boundary="recovery-' + sha256(source).hexdigest()[:24].encode("ascii") + b'"' in repaired
+    assert b"QUJDRA==" in repaired and b"RUZHSA==" in repaired
+
+
+def test_truncated_content_type_reconstruction_never_guesses_base64_alphabet_bytes() -> None:
+    source = b"From: a@test\r\nContent-Ty\r\n\r\nQUJD?A==\r\n"
+
+    assert generate_eml_plans(source, parse_eml(source)) == ()
 
 
 def test_missing_separator_and_mime_version_are_repaired_without_body_change(tmp_path):
