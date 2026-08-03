@@ -55,6 +55,7 @@ def _decode_text(data: bytes, charset: str) -> tuple[str, str | None]:
 def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredArtifacts:
     """Extract only independently verified leaf payloads from original EML bytes."""
     text_chunks: list[str] = []
+    text_source_ranges: list[tuple[int, int]] = []
     text_bytes = 0
     images: list[RecoveredArtifact] = []
     warnings: list[str] = []
@@ -75,6 +76,7 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
             selected = decoded[:remaining]
             text, charset_warning = _decode_text(selected, _charset(part))
             text_chunks.append(text)
+            text_source_ranges.append((part.body_offset, part.body_end_offset))
             if charset_warning is not None:
                 warnings.append(charset_warning)
             text_bytes += len(selected)
@@ -89,4 +91,9 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
             )
         elif len(images) >= _MAX_IMAGES and _is_jpeg(decoded):
             warnings.append("image_limit")
-    return RecoveredArtifacts("".join(text_chunks), tuple(images), tuple(warnings))
+    return RecoveredArtifacts(
+        "".join(text_chunks),
+        tuple(images),
+        tuple(warnings),
+        tuple(text_source_ranges),
+    )

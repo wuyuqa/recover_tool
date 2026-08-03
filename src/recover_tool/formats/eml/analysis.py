@@ -81,6 +81,8 @@ def _strict_payload(part) -> tuple[bytes | None, str | None]:
                     return None, "strict_quoted_printable_decode"
                 index += 3
         return quopri.decodestring(raw), None
+    if encoding not in {"", "7bit", "8bit", "binary"}:
+        return None, "unknown_transfer_encoding"
     try:
         decoded = part.get_payload(decode=True)
     except (TypeError, ValueError):
@@ -125,7 +127,9 @@ def strict_transfer_decode(raw: bytes, transfer_encoding: bytes | None) -> tuple
                     return None, "strict_quoted_printable_decode"
                 index += 3
         return quopri.decodestring(raw), None
-    return raw, None
+    if encoding in {b"", b"7bit", b"8bit", b"binary"}:
+        return raw, None
+    return None, "unknown_transfer_encoding"
 
 
 def _is_attachment(part) -> bool:

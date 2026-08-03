@@ -62,14 +62,60 @@ def test_multipart_rewrap_preserves_mixed_body_segments_and_decoded_payloads() -
     message = BytesParser(policy=policy.default).parsebytes(repaired)
     leaves = [part for part in message.walk() if not part.is_multipart()]
     decoded = [part.get_payload(decode=True) for part in message.walk() if part.get("Content-Transfer-Encoding") == "base64"]
-    preserved_body = b"".join(part.get_payload(decode=False).encode("ascii") for part in leaves)
+    text_payloads = [
+        part.get_payload(decode=True)
+        for part in leaves
+        if part.get("Content-Transfer-Encoding") is None
+    ]
 
-    assert b"preamble\r\nContent-Transfer-Encoding: base64\r\n\r\n" in repaired
-    assert b"inter-block\r\nContent-Transfer-Encoding: base64\r\n\r\n" in repaired
+    assert all(b"Content-Transfer-Encoding:" not in payload for payload in text_payloads)
+    assert b"preamble" in b"".join(text_payloads)
+    assert b"inter-block" in b"".join(text_payloads)
     assert b"tail!\r\n" in repaired
-    assert preserved_body == source[structure.body_offset :]
     assert decoded == [b"ABCD", b"EFGH"]
+    assert len(leaves) == len(text_payloads) + 2
     assert analyze_eml_bytes(repaired).readable
+
+
+def test_multipart_rewrap_rejects_an_unexpected_decoded_transfer_leaf() -> None:
+    source = (
+        b"Content-Transfer-Encoding: base64\r\n\r\nQUJDRA==\r\n\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\nRUZHSA==\r\n"
+    )
+    structure = parse_eml(source)
+    plan = generate_eml_plans(source, structure)[0]
+    repaired = apply_patch_plan(source, plan)
+    boundary = b"recovery-" + sha256(source).hexdigest()[:24].encode("ascii")
+    closing = b"--" + boundary + b"--\r\n"
+    repaired = repaired.replace(
+        closing,
+        b"--" + boundary
+        + b"\r\nContent-Type: application/octet-stream\r\n"
+        + b"Content-Transfer-Encoding: base64\r\n\r\nSVVOQQ==\r\n"
+        + closing,
+    )
+    unexpected = eml_repair._plan(
+        "eml.rewrap_unbounded_parts",
+        [
+            eml_repair.PatchOp(
+                eml_repair.PatchOpKind.REPLACE,
+                0,
+                len(source),
+                repaired,
+                "test unexpected decoded leaf",
+            )
+        ],
+        (),
+        len(source),
+    )
+
+    assert eml_repair._reparsed_valid_plan(
+        source,
+        structure,
+        unexpected,
+        ((b"base64", b"ABCD"), (b"base64", b"EFGH")),
+        reject_unexpected_transfer_leaves=True,
+    ) is None
 
 
 def test_standalone_mime_version_repair_is_suppressed_without_structural_improvement() -> None:

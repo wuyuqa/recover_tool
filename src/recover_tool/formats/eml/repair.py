@@ -732,13 +732,22 @@ def _reparsed_valid_plan(
     structure: EmlStructure,
     plan: PatchPlan,
     expected_leaf_payloads: tuple[tuple[bytes, bytes], ...] | None = None,
+    *,
+    reject_unexpected_transfer_leaves: bool = False,
 ) -> PatchPlan | None:
     """Accept a plan only when the reconstructed MIME tree strictly decodes."""
     repaired = apply_patch_plan(data, plan)
     reparsed = parse_eml(repaired)
     if not reparsed.parts:
         return None
-    if _structural_issue_count(repaired, reparsed) >= _structural_issue_count(data, structure):
+    source_issue_count = _structural_issue_count(data, structure)
+    repaired_issue_count = _structural_issue_count(repaired, reparsed)
+    exact_rewrap_tie = (
+        reject_unexpected_transfer_leaves
+        and plan.name == "eml.rewrap_unbounded_parts"
+        and repaired_issue_count == source_issue_count
+    )
+    if repaired_issue_count >= source_issue_count and not exact_rewrap_tie:
         return None
     leaves = _leaf_parts(reparsed.parts[0])
     for leaf in leaves:
@@ -758,8 +767,12 @@ def _reparsed_valid_plan(
     )
     if not _contains_payloads(parsed_payloads, _declared_leaf_payloads(data, structure)):
         return None
-    if expected_leaf_payloads is not None and not _contains_payloads(parsed_payloads, expected_leaf_payloads):
-        return None
+    if expected_leaf_payloads is not None:
+        if reject_unexpected_transfer_leaves:
+            if parsed_payloads != expected_leaf_payloads:
+                return None
+        elif not _contains_payloads(parsed_payloads, expected_leaf_payloads):
+            return None
     analysis = analyze_eml_bytes(repaired)
     if not analysis.readable or analysis.warnings:
         return None
@@ -854,10 +867,10 @@ def _truncated_content_type_plan(data: bytes, structure: EmlStructure) -> PatchP
     return _reparsed_valid_plan(data, structure, plan, expected_payloads)
 
 
-def _unbounded_encoded_blocks(data: bytes) -> tuple[tuple[bytes, int, int, bytes], ...]:
+def _unbounded_encoded_blocks(data: bytes) -> tuple[tuple[bytes, int, int, int, bytes], ...]:
     """Return independently delimited strict Base64 payload ranges and bytes."""
     lines = _lines(data, 0, len(data))
-    blocks: list[tuple[bytes, int, int, bytes]] = []
+    blocks: list[tuple[bytes, int, int, int, bytes]] = []
     index = 0
     while index + 2 < len(lines):
         start, end, _ = lines[index]
@@ -878,14 +891,17 @@ def _unbounded_encoded_blocks(data: bytes) -> tuple[tuple[bytes, int, int, bytes
         encoding = match.group(1).lower()
         decoded, warning = strict_transfer_decode(payload, encoding)
         if decoded is not None and warning is None:
-            blocks.append((encoding, payload_start, payload_end, decoded))
+            blocks.append((encoding, start, payload_start, payload_end, decoded))
         index += 1
     return tuple(blocks)
 
 
 def _rewrap_unbounded_parts_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
     blocks = _unbounded_encoded_blocks(data)
-    if _boundary_evidence(data) or len(blocks) < 2 or any(start < structure.body_offset for _, start, _, _ in blocks):
+    if _boundary_evidence(data) or len(blocks) < 2 or any(
+        payload_start < structure.body_offset
+        for _, _, payload_start, _, _ in blocks
+    ):
         return None
     boundary = b"recovery-" + sha256(data).hexdigest()[:24].encode("ascii")
     if any(data[start:end].rstrip(b" \t").startswith(b"--" + boundary) for start, end, _ in _lines(data, 0, len(data))):
@@ -897,9 +913,9 @@ def _rewrap_unbounded_parts_plan(data: bytes, structure: EmlStructure) -> PatchP
     )
     wrapped = preserved_headers + b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"" + boundary + b"\"\r\n\r\n"
     cursor = structure.body_offset
-    for encoding, payload_start, payload_end, decoded in blocks:
-        raw_segment = data[cursor:payload_start]
-        if raw_segment:
+    for encoding, header_start, payload_start, payload_end, decoded in blocks:
+        raw_segment = data[cursor:header_start]
+        if raw_segment.strip(b"\r\n"):
             wrapped += b"--" + boundary + b"\r\nContent-Type: text/plain\r\n\r\n" + raw_segment + b"\r\n"
         payload = data[payload_start:payload_end]
         wrapped += b"--" + boundary + b"\r\nContent-Type: " + _attachment_type(payload) + b"\r\nContent-Transfer-Encoding: " + encoding + b"\r\n\r\n" + payload
@@ -907,7 +923,7 @@ def _rewrap_unbounded_parts_plan(data: bytes, structure: EmlStructure) -> PatchP
             wrapped += b"\r\n"
         cursor = payload_end
     raw_segment = data[cursor:]
-    if raw_segment:
+    if raw_segment.strip(b"\r\n"):
         wrapped += b"--" + boundary + b"\r\nContent-Type: text/plain\r\n\r\n" + raw_segment + b"\r\n"
     wrapped += b"--" + boundary + b"--\r\n"
     plan = _plan(
@@ -916,7 +932,13 @@ def _rewrap_unbounded_parts_plan(data: bytes, structure: EmlStructure) -> PatchP
         ("every encoded payload block is strict-valid and copied byte-for-byte from source",),
         len(data),
     )
-    return _reparsed_valid_plan(data, structure, plan, tuple((encoding, decoded) for encoding, _, _, decoded in blocks))
+    return _reparsed_valid_plan(
+        data,
+        structure,
+        plan,
+        tuple((encoding, decoded) for encoding, _, _, _, decoded in blocks),
+        reject_unexpected_transfer_leaves=True,
+    )
 
 
 def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan, ...]:

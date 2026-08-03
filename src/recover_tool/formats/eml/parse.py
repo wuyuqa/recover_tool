@@ -165,7 +165,9 @@ def _transfer_valid(data: bytes, encoding: bytes | None) -> bool | None:
                 else:
                     position += 1
         return True
-    return None
+    if normalized in {b"7bit", b"8bit", b"binary"}:
+        return True
+    return False
 
 
 def _charset_from_content_type(value: bytes | None) -> str | None:

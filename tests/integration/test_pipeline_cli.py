@@ -195,6 +195,46 @@ def test_pipeline_publishes_eml_text_and_jpeg_artifacts(tmp_path: Path) -> None:
     assert audit["artifacts"][1]["source_ranges"]
 
 
+def test_pipeline_merges_text_unlocked_by_selected_eml_repair_with_source_provenance(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "mail"
+    source_bytes = (
+        multipart_eml()
+        .replace(b"MIME-Version: 1.0\r\n", b"", 1)
+        .replace(b"\r\n\r\n", b"", 1)
+    )
+    source.write_bytes(source_bytes)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert outcome.output_path is not None
+    text_path = next(path for path in outcome.artifact_paths if path.suffix == ".txt")
+    assert "Hello world" in text_path.read_text(encoding="utf-8")
+    text_record = next(record for record in audit["artifacts"] if record["kind"] == "text")
+    assert text_record["source_ranges"]
+    assert any(b"Hello=20world" in source_bytes[start:end] for start, end in text_record["source_ranges"])
+
+
+def test_pipeline_publishes_selected_repaired_jpeg_as_artifact_with_source_provenance(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "image"
+    source_bytes = _damaged_jpeg()
+    source.write_bytes(source_bytes)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert outcome.output_path is not None
+    image_path = next(path for path in outcome.artifact_paths if path.suffix == ".jpg")
+    assert image_path.read_bytes() == outcome.output_path.read_bytes()
+    image_record = next(record for record in audit["artifacts"] if record["kind"] == "image")
+    assert image_record["source_ranges"]
+    assert sum(end - start for start, end in image_record["source_ranges"]) == len(source_bytes)
+
+
 def test_pipeline_publishes_source_artifacts_without_accepted_eml_container(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -292,6 +332,48 @@ def test_post_stage_rank_exception_publishes_source_artifacts(
     assert outcome.output_path is None
     assert [path.name for path in outcome.artifact_paths] == ["mail.txt", "mail-1.jpg"]
     assert "pipeline_crash:RuntimeError" in outcome.warnings
+
+
+@pytest.mark.parametrize("warning", ["worker_crash", "per_file_deadline_exceeded"])
+def test_parent_failure_cleanup_clears_stale_staged_artifact_audit_records(
+    tmp_path: Path, warning: str
+) -> None:
+    source = tmp_path / "mail"
+    source.write_bytes(_multipart_eml_with_jpeg())
+    destinations = pipeline._reserve_destinations((source,), tmp_path / "output", tmp_path / "output")
+    staging_dir = destinations[source].artifact_staging_dir
+    staging_dir.mkdir(parents=True)
+    (staging_dir / "0.stage").write_bytes(b"staged")
+    progress = pipeline.serialize_audit(
+        pipeline._audit_payload(
+            source,
+            source.stat().st_size,
+            "digest",
+            pipeline._empty_detection(),
+            {},
+            (),
+            (),
+            None,
+            None,
+            None,
+            (),
+            artifacts=(
+                {
+                    "kind": "text",
+                    "media_type": "text/plain",
+                    "path": "mail.txt",
+                    "source_ranges": ((0, 1),),
+                    "warnings": (),
+                },
+            ),
+        )
+    )
+
+    outcome = pipeline._finalize_failure(source, destinations[source], warning, progress)
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert not staging_dir.exists()
+    assert audit["artifacts"] == []
 
 
 def test_unknown_and_oversized_sources_still_write_audits(tmp_path: Path):

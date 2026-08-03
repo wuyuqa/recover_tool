@@ -154,6 +154,22 @@ def test_gate_uses_official_scores_to_fail_unchanged_loadable_files(tmp_path: Pa
     assert report["files"][0]["official"]["content_score"] == pytest.approx(6.0)
 
 
+def test_gate_scores_standalone_jpeg_from_recovered_container_pixels(tmp_path: Path) -> None:
+    from recover_tool.evaluation.gate import run_gate
+
+    reference = baseline_jpeg(size=(16, 16), color=(10, 20, 30))
+    _write_pair(tmp_path, 1, ".jpg", reference)
+    (tmp_path / "damaged" / "01_6").write_bytes(reference[2:-2])
+
+    report = run_gate(tmp_path, tmp_path / ".artifacts" / "gate.json")
+
+    sample = report["files"][0]
+    assert sample["artifacts"]["jpeg_container_pixel_rate"] == pytest.approx(1.0)
+    assert sample["official"]["image_rate"] == pytest.approx(1.0)
+    assert sample["official"]["composite_rate"] == pytest.approx(1.0)
+    assert sample["official"]["content_score"] == pytest.approx(6.0)
+
+
 def test_gate_scores_published_artifacts_against_reference_materials(tmp_path: Path) -> None:
     from recover_tool.evaluation.gate import run_gate
 

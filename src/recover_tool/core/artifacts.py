@@ -153,7 +153,15 @@ def stage_artifacts_new(
             name = _artifact_filename(stem, ordinal, "text")
             path = stage_root / "0.stage"
             atomic_publish_new(text_data, path)
-            staged.append(StagedArtifact(path, name, "text", "text/plain", ()))
+            staged.append(
+                StagedArtifact(
+                    path,
+                    name,
+                    "text",
+                    "text/plain",
+                    artifacts.text_source_ranges,
+                )
+            )
         for image_index, artifact in enumerate(images, start=1):
             name = _artifact_filename(stem, ordinal, "image", image_index)
             path = stage_root / f"{len(staged)}.stage"

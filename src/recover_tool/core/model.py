@@ -117,6 +117,7 @@ class RecoveredArtifacts:
     text: str
     images: tuple[RecoveredArtifact, ...]
     warnings: tuple[str, ...] = ()
+    text_source_ranges: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -415,6 +415,10 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
                 candidate_images,
                 reference_text_bytes=reference_text_bytes,
             )
+            if pair.file_type is FileType.JPEG:
+                image_rate = container_pixel_rate or 0.0
+                text_weight = 0.0
+                composite_rate = image_rate
             type_score = 100.0 / max(1, len(pairs)) if correct else 0.0
             repair_success = validation.loadable and (
                 not damaged_validation.loadable or _content_improved(damaged_validation, validation)

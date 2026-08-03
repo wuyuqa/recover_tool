@@ -388,6 +388,106 @@ def _extract_artifacts(
     return RecoveredArtifacts("", ())
 
 
+def _merge_ranges(ranges: list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def _candidate_source_ranges(
+    source: bytes,
+    candidate: bytes,
+    plan: PatchPlan,
+    candidate_ranges: tuple[tuple[int, int], ...],
+) -> tuple[tuple[int, int], ...]:
+    segments: list[tuple[int, int, int]] = []
+    source_cursor = 0
+    candidate_cursor = 0
+    for operation in sorted(plan.operations, key=lambda item: (item.offset, item.delete_length)):
+        unchanged = operation.offset - source_cursor
+        if unchanged > 0:
+            segments.append((candidate_cursor, candidate_cursor + unchanged, source_cursor))
+            candidate_cursor += unchanged
+        candidate_cursor += len(operation.data)
+        source_cursor = operation.offset + operation.delete_length
+    if source_cursor < len(source):
+        segments.append((candidate_cursor, candidate_cursor + len(source) - source_cursor, source_cursor))
+
+    source_ranges: list[tuple[int, int]] = []
+    for start, end in candidate_ranges:
+        raw = candidate[start:end]
+        direct = source.find(raw) if raw else -1
+        if direct >= 0 and source.find(raw, direct + 1) < 0:
+            source_ranges.append((direct, direct + len(raw)))
+            continue
+        for candidate_start, candidate_end, original_start in segments:
+            overlap_start = max(start, candidate_start)
+            overlap_end = min(end, candidate_end)
+            if overlap_start < overlap_end:
+                mapped_start = original_start + overlap_start - candidate_start
+                source_ranges.append((mapped_start, mapped_start + overlap_end - overlap_start))
+    return _merge_ranges(source_ranges)
+
+
+def _selected_artifacts_with_source_provenance(
+    source: bytes,
+    candidate: bytes,
+    file_type: FileType,
+    plan: PatchPlan,
+) -> RecoveredArtifacts:
+    extracted = _extract_artifacts(candidate, file_type, _parse_structure(candidate, file_type))
+    text_ranges = _candidate_source_ranges(
+        source, candidate, plan, extracted.text_source_ranges
+    )
+    images = tuple(
+        replace(
+            image,
+            source_ranges=_candidate_source_ranges(
+                source, candidate, plan, image.source_ranges
+            ),
+        )
+        for image in extracted.images
+    )
+    images = tuple(image for image in images if image.source_ranges)
+    text = extracted.text if not extracted.text or text_ranges else ""
+    return RecoveredArtifacts(text, images, extracted.warnings, text_ranges)
+
+
+def _merge_artifacts(
+    source: RecoveredArtifacts,
+    selected: RecoveredArtifacts,
+) -> RecoveredArtifacts:
+    use_selected_text = bool(selected.text and selected.text_source_ranges)
+    text = selected.text if use_selected_text else source.text
+    text_ranges = selected.text_source_ranges if use_selected_text else source.text_source_ranges
+    images: list[RecoveredArtifact] = []
+    seen: set[tuple[bytes, str | None]] = set()
+    for image in (*selected.images, *source.images):
+        key = (image.data, image.media_type)
+        if key not in seen:
+            seen.add(key)
+            images.append(image)
+    warnings = _deduplicate([*source.warnings, *selected.warnings])
+    return RecoveredArtifacts(text, tuple(images), warnings, text_ranges)
+
+
+def _restage_selected_artifacts(
+    staged: StagedArtifacts,
+    output_dir: Path,
+    stem: str,
+    artifacts: RecoveredArtifacts,
+) -> StagedArtifacts:
+    selected_dir = staged.staging_dir / ".selected"
+    selected = stage_artifacts_new(selected_dir, output_dir, stem, artifacts)
+    return StagedArtifacts(staged.staging_dir, selected.entries, selected.warnings)
+
+
 def _artifact_audit_records(
     entries: tuple[StagedArtifact, ...] | tuple[PublishedArtifact, ...],
 ) -> tuple[dict[str, Any], ...]:
@@ -907,6 +1007,24 @@ def _recover_one_impl(
             output_path = destinations.output_path(final_type)
             selected_sha256 = sha256(candidate_data).hexdigest()
             selected = replace(best, output_path=output_path)
+            try:
+                selected_artifacts = _selected_artifacts_with_source_provenance(
+                    artifact.data,
+                    candidate_data,
+                    final_type,
+                    best.plan,
+                )
+                merged_artifacts = _merge_artifacts(source_artifacts, selected_artifacts)
+                if merged_artifacts != source_artifacts and staged_artifacts is not None:
+                    staged_artifacts = _restage_selected_artifacts(
+                        staged_artifacts,
+                        destinations.jpeg_path.parent,
+                        destinations.jpeg_path.stem,
+                        merged_artifacts,
+                    )
+                    warnings.extend(staged_artifacts.warnings)
+            except Exception as error:
+                warnings.append(f"selected_artifact_stage_error:{type(error).__name__}")
 
         warnings.extend(adapter.warnings)
         cleanup_attempted = True
@@ -1085,6 +1203,7 @@ def _finalize_failure(
 ) -> RecoveryOutcome:
     cleanup_warnings = _cleanup_staging(destinations)
     payload = _failure_payload_from_progress(source, warning, latest_audit_json)
+    payload["artifacts"] = []
     warnings = _deduplicate([*payload["warnings"], *cleanup_warnings])
     outcome = RecoveryOutcome(
         source,

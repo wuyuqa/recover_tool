@@ -53,6 +53,33 @@ def test_extract_eml_artifacts_skips_invalid_transfer_payload() -> None:
     assert "skipped_uncertain_transfer" in artifacts.warnings
 
 
+def test_extract_eml_artifacts_skips_unknown_transfer_encoding() -> None:
+    source = (
+        b"Content-Type: text/plain; charset=utf-8\r\n"
+        b"Content-Transfer-Encoding: x-unknown\r\n\r\n"
+        b"must not be exposed\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == ""
+    assert "skipped_uncertain_transfer" in artifacts.warnings
+
+
+def test_extract_eml_artifacts_accepts_explicit_identity_transfer_encodings() -> None:
+    for encoding in (b"7bit", b"8bit", b"binary"):
+        source = (
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"Content-Transfer-Encoding: " + encoding + b"\r\n\r\n"
+            b"source body\r\n"
+        )
+
+        artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+        assert artifacts.text == "source body\r\n"
+        assert "skipped_uncertain_transfer" not in artifacts.warnings
+
+
 def test_extract_eml_artifacts_falls_back_to_utf8_for_unknown_declared_charset() -> None:
     source = b"Content-Type: text/plain; charset=not-a-real-charset\r\n\r\nHello \xe2\x9c\x93\r\n"
 
