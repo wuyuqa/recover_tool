@@ -113,11 +113,19 @@ class RecoveredArtifact:
 
 
 @dataclass(frozen=True, slots=True)
+class RecoveredText:
+    text: str
+    source_ranges: tuple[tuple[int, int], ...]
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class RecoveredArtifacts:
     text: str
     images: tuple[RecoveredArtifact, ...]
     warnings: tuple[str, ...] = ()
     text_source_ranges: tuple[tuple[int, int], ...] = ()
+    text_chunks: tuple[RecoveredText, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

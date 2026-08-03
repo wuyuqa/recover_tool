@@ -35,6 +35,7 @@ from recover_tool.core.model import (
     PatchPlan,
     RecoveredArtifact,
     RecoveredArtifacts,
+    RecoveredText,
     ValidationResult,
 )
 from recover_tool.core.patches import apply_patch_plan
@@ -442,8 +443,20 @@ def _selected_artifacts_with_source_provenance(
     plan: PatchPlan,
 ) -> RecoveredArtifacts:
     extracted = _extract_artifacts(candidate, file_type, _parse_structure(candidate, file_type))
-    text_ranges = _candidate_source_ranges(
-        source, candidate, plan, extracted.text_source_ranges
+    extracted_chunks = extracted.text_chunks
+    if not extracted_chunks and extracted.text and extracted.text_source_ranges:
+        extracted_chunks = (RecoveredText(extracted.text, extracted.text_source_ranges),)
+    text_chunks = tuple(
+        RecoveredText(
+            chunk.text,
+            _candidate_source_ranges(source, candidate, plan, chunk.source_ranges),
+            chunk.warnings,
+        )
+        for chunk in extracted_chunks
+    )
+    text_chunks = tuple(chunk for chunk in text_chunks if chunk.source_ranges)
+    text_ranges = _merge_ranges(
+        [source_range for chunk in text_chunks for source_range in chunk.source_ranges]
     )
     images = tuple(
         replace(
@@ -455,17 +468,56 @@ def _selected_artifacts_with_source_provenance(
         for image in extracted.images
     )
     images = tuple(image for image in images if image.source_ranges)
-    text = extracted.text if not extracted.text or text_ranges else ""
-    return RecoveredArtifacts(text, images, extracted.warnings, text_ranges)
+    text = "".join(chunk.text for chunk in text_chunks)
+    return RecoveredArtifacts(text, images, extracted.warnings, text_ranges, text_chunks)
+
+
+def _text_chunks(artifacts: RecoveredArtifacts) -> tuple[RecoveredText, ...]:
+    if artifacts.text_chunks:
+        return artifacts.text_chunks
+    if artifacts.text and artifacts.text_source_ranges:
+        return (RecoveredText(artifacts.text, artifacts.text_source_ranges),)
+    return ()
+
+
+def _ranges_overlap(
+    first: tuple[tuple[int, int], ...],
+    second: tuple[tuple[int, int], ...],
+) -> bool:
+    return any(
+        first_start < second_end and second_start < first_end
+        for first_start, first_end in first
+        for second_start, second_end in second
+    )
 
 
 def _merge_artifacts(
     source: RecoveredArtifacts,
     selected: RecoveredArtifacts,
 ) -> RecoveredArtifacts:
-    use_selected_text = bool(selected.text and selected.text_source_ranges)
-    text = selected.text if use_selected_text else source.text
-    text_ranges = selected.text_source_ranges if use_selected_text else source.text_source_ranges
+    text_chunks = list(_text_chunks(source))
+    for selected_chunk in _text_chunks(selected):
+        overlapping = [
+            index
+            for index, source_chunk in enumerate(text_chunks)
+            if _ranges_overlap(source_chunk.source_ranges, selected_chunk.source_ranges)
+        ]
+        if any(text_chunks[index].text == selected_chunk.text for index in overlapping):
+            continue
+        for index in reversed(overlapping):
+            del text_chunks[index]
+        text_chunks.append(selected_chunk)
+    text_chunks.sort(
+        key=lambda chunk: (
+            min((start for start, _ in chunk.source_ranges), default=len(source.text)),
+            chunk.source_ranges,
+            chunk.text,
+        )
+    )
+    text = "".join(chunk.text for chunk in text_chunks)
+    text_ranges = _merge_ranges(
+        [source_range for chunk in text_chunks for source_range in chunk.source_ranges]
+    )
     images: list[RecoveredArtifact] = []
     seen: set[tuple[bytes, str | None]] = set()
     for image in (*selected.images, *source.images):
@@ -474,7 +526,7 @@ def _merge_artifacts(
             seen.add(key)
             images.append(image)
     warnings = _deduplicate([*source.warnings, *selected.warnings])
-    return RecoveredArtifacts(text, tuple(images), warnings, text_ranges)
+    return RecoveredArtifacts(text, tuple(images), warnings, text_ranges, tuple(text_chunks))
 
 
 def _restage_selected_artifacts(

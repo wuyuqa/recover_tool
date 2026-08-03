@@ -61,3 +61,21 @@ integration cases passed separately.
 `git diff --check` also completed successfully. The runtime isolation suite
 remained green, so recovery code does not import development-only evaluation
 modules or read reference materials.
+
+## Final Re-review: Text Union
+
+A final re-review found that selected text replaced the complete source text
+artifact. `RecoveredText` now binds each decoded chunk to its original source
+ranges. Selected chunks are remapped independently, identical overlapping
+chunks are deduplicated, differing overlapping chunks prefer the validated
+selected decoding, and disjoint source/selected chunks are concatenated in
+deterministic original-source order. The published text artifact retains the
+union of those source ranges in its audit record.
+
+The new regression covers distinct source and repair-unlocked selected text,
+overlapping duplicate suppression, deterministic ordering, and staged audit
+provenance. The complete relevant suite was rerun after the change:
+
+```text
+176 passed in 112.31s
+```

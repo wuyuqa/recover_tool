@@ -4,7 +4,7 @@ from io import BytesIO
 
 from PIL import Image, UnidentifiedImageError
 
-from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts
+from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, RecoveredText
 from recover_tool.formats.eml.analysis import strict_transfer_decode
 from recover_tool.formats.eml.model import EmlStructure, MimePart
 
@@ -55,6 +55,7 @@ def _decode_text(data: bytes, charset: str) -> tuple[str, str | None]:
 def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredArtifacts:
     """Extract only independently verified leaf payloads from original EML bytes."""
     text_chunks: list[str] = []
+    recovered_text_chunks: list[RecoveredText] = []
     text_source_ranges: list[tuple[int, int]] = []
     text_bytes = 0
     images: list[RecoveredArtifact] = []
@@ -76,7 +77,9 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
             selected = decoded[:remaining]
             text, charset_warning = _decode_text(selected, _charset(part))
             text_chunks.append(text)
-            text_source_ranges.append((part.body_offset, part.body_end_offset))
+            source_range = (part.body_offset, part.body_end_offset)
+            text_source_ranges.append(source_range)
+            recovered_text_chunks.append(RecoveredText(text, (source_range,)))
             if charset_warning is not None:
                 warnings.append(charset_warning)
             text_bytes += len(selected)
@@ -96,4 +99,5 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
         tuple(images),
         tuple(warnings),
         tuple(text_source_ranges),
+        tuple(recovered_text_chunks),
     )

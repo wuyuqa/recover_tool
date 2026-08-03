@@ -12,7 +12,12 @@ import pytest
 from recover_tool import __version__
 import recover_tool.pipeline as pipeline
 from recover_tool.cli import main
-from recover_tool.core.model import DecisionState, FileType
+from recover_tool.core.model import (
+    DecisionState,
+    FileType,
+    RecoveredArtifacts,
+    RecoveredText,
+)
 from recover_tool.pipeline import RecoveryConfig, _run_validator, recover_batch, recover_one
 from tests.builders.eml import multipart_eml
 from tests.builders.jpeg import baseline_jpeg
@@ -233,6 +238,39 @@ def test_pipeline_publishes_selected_repaired_jpeg_as_artifact_with_source_prove
     image_record = next(record for record in audit["artifacts"] if record["kind"] == "image")
     assert image_record["source_ranges"]
     assert sum(end - start for start, end in image_record["source_ranges"]) == len(source_bytes)
+
+
+def test_artifact_merge_unions_distinct_text_chunks_in_source_order_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    source_chunk = RecoveredText("source text\n", ((10, 20),))
+    selected_chunk = RecoveredText("selected text\n", ((30, 40),))
+    source = RecoveredArtifacts(
+        source_chunk.text,
+        (),
+        text_source_ranges=source_chunk.source_ranges,
+        text_chunks=(source_chunk,),
+    )
+    selected = RecoveredArtifacts(
+        source_chunk.text + selected_chunk.text,
+        (),
+        text_source_ranges=source_chunk.source_ranges + selected_chunk.source_ranges,
+        text_chunks=(source_chunk, selected_chunk),
+    )
+
+    merged = pipeline._merge_artifacts(source, selected)
+    staged = pipeline.stage_artifacts_new(
+        tmp_path / "staging",
+        tmp_path / "output",
+        "mail",
+        merged,
+    )
+    audit_records = pipeline._artifact_audit_records(staged.entries)
+
+    assert merged.text == "source text\nselected text\n"
+    assert merged.text_chunks == (source_chunk, selected_chunk)
+    assert merged.text_source_ranges == ((10, 20), (30, 40))
+    assert audit_records[0]["source_ranges"] == ((10, 20), (30, 40))
 
 
 def test_pipeline_publishes_source_artifacts_without_accepted_eml_container(
