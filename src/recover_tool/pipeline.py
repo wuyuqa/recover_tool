@@ -689,6 +689,7 @@ def _recover_one_impl(
 
     cleanup_attempted = False
     staging_path: Path | None = None
+    staged_artifacts: StagedArtifacts | None = None
     try:
         root = Path(temporary.name)
         source_copy = root / "source.bin"
@@ -723,6 +724,9 @@ def _recover_one_impl(
                     None,
                     None,
                     partial_warnings,
+                    artifacts=_artifact_audit_records(
+                        staged_artifacts.entries if staged_artifacts is not None else ()
+                    ),
                 ),
             )
 
@@ -795,7 +799,6 @@ def _recover_one_impl(
             )
 
         source_artifacts = RecoveredArtifacts("", ())
-        staged_artifacts: StagedArtifacts | None = None
         try:
             structure = _parse_structure(artifact.data, final_type)
             source_artifacts = _extract_artifacts(artifact.data, final_type, structure)
@@ -948,6 +951,7 @@ def _recover_one_impl(
             destinations,
             f"pipeline_crash:{type(error).__name__}",
             latest_audit_json,
+            staged_artifacts,
         )
     finally:
         if not cleanup_attempted:

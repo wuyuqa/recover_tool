@@ -231,6 +231,8 @@ def test_worker_progress_records_staged_artifact_basenames(tmp_path: Path) -> No
 
     records = next(payload["artifacts"] for payload in progress if payload["artifacts"])
     assert [record["path"] for record in records] == ["mail.txt", "mail-1.jpg"]
+    first_staged = next(index for index, payload in enumerate(progress) if payload["artifacts"])
+    assert all(payload["artifacts"] for payload in progress[first_staged:])
     assert destinations[source].artifact_staging_dir.is_dir()
 
 
@@ -272,6 +274,24 @@ def test_artifact_publish_exception_clears_staged_audit_records(
     assert outcome.artifact_paths == ()
     assert audit["artifacts"] == []
     assert "artifact_publish_error:OSError" in outcome.warnings
+
+
+def test_post_stage_rank_exception_publishes_source_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "mail"
+    source.write_bytes(_multipart_eml_with_jpeg())
+    destinations = pipeline._reserve_destinations((source,), tmp_path / "output", tmp_path / "output")
+    monkeypatch.setattr(pipeline, "rank_candidates", lambda *args: (_ for _ in ()).throw(RuntimeError()))
+
+    result = pipeline._recover_one_impl(
+        source, destinations[source], RecoveryConfig(per_file_seconds=20), time.monotonic() + 20
+    )
+    outcome = pipeline._finalize_worker_result(result, destinations[source])
+
+    assert outcome.output_path is None
+    assert [path.name for path in outcome.artifact_paths] == ["mail.txt", "mail-1.jpg"]
+    assert "pipeline_crash:RuntimeError" in outcome.warnings
 
 
 def test_unknown_and_oversized_sources_still_write_audits(tmp_path: Path):
