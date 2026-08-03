@@ -155,8 +155,9 @@ def analyze_eml_bytes(data: bytes) -> EmlAnalysis:
     warnings = _defect_messages(parts, "defect")
     interpretations = header_interpretations(data)
     if len(interpretations) == 2:
-        original = sum(field.name.lower() in {b"content-type", b"content-transfer-encoding", b"mime-version"} for field in interpretations[0].headers)
-        alternate = sum(field.name.lower() in {b"content-type", b"content-transfer-encoding", b"mime-version"} for field in interpretations[1].headers)
+        structural_fields = {b"received", b"content-type", b"content-transfer-encoding", b"mime-version"}
+        original = sum(field.name.lower() in structural_fields for field in interpretations[0].headers)
+        alternate = sum(field.name.lower() in structural_fields for field in interpretations[1].headers)
         if alternate > original:
             warnings.append("header_run_after_separator")
     readable = False

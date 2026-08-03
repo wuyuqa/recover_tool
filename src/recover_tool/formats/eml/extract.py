@@ -45,6 +45,13 @@ def _charset(part: MimePart) -> str:
     return "utf-8"
 
 
+def _decode_text(data: bytes, charset: str) -> tuple[str, str | None]:
+    try:
+        return data.decode(charset, errors="replace"), None
+    except LookupError:
+        return data.decode("utf-8", errors="replace"), "unknown_charset_utf8_fallback"
+
+
 def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredArtifacts:
     """Extract only independently verified leaf payloads from original EML bytes."""
     text_chunks: list[str] = []
@@ -66,7 +73,10 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
                 warnings.append("text_limit")
                 continue
             selected = decoded[:remaining]
-            text_chunks.append(selected.decode(_charset(part), errors="replace"))
+            text, charset_warning = _decode_text(selected, _charset(part))
+            text_chunks.append(text)
+            if charset_warning is not None:
+                warnings.append(charset_warning)
             text_bytes += len(selected)
             if len(selected) < len(decoded):
                 warnings.append("text_limit")

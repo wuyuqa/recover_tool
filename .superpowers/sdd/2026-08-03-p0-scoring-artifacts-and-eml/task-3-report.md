@@ -32,3 +32,17 @@ $env:PYTHONPATH='src;.'; & 'C:\Users\86159\AppData\Local\Programs\Python\Python3
 ## Environment Note
 
 `conda run -n py310` remains unavailable in this shell. The focused EML suite was verified using the installed Python 3.11 interpreter above.
+
+## Review Fixes
+
+- Unknown declared text charsets now fall back deterministically to UTF-8 replacement after strict transfer decoding and record `unknown_charset_utf8_fallback`.
+- The virtual-header structural comparison now includes `Received`, matching the parser admission rule.
+- Added regression coverage for both findings and for the existing 4 MiB text and 16-image extraction bounds.
+
+```powershell
+$env:PYTHONPATH='src;.'; & 'C:\Users\86159\AppData\Local\Programs\Python\Python311\python.exe' -m pytest tests/formats/eml/test_parse_detect.py tests/formats/eml/test_extract.py -q
+```
+
+```text
+30 passed in 1.93s
+```
