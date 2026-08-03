@@ -215,6 +215,25 @@ def test_pipeline_publishes_source_artifacts_without_accepted_eml_container(
     assert [path.name for path in outcome.artifact_paths] == ["mail.txt", "mail-1.jpg"]
 
 
+def test_worker_progress_records_staged_artifact_basenames(tmp_path: Path) -> None:
+    source = tmp_path / "mail"
+    source.write_bytes(_multipart_eml_with_jpeg())
+    destinations = pipeline._reserve_destinations((source,), tmp_path / "output", tmp_path / "output")
+    progress: list[dict[str, object]] = []
+
+    pipeline._recover_one_impl(
+        source,
+        destinations[source],
+        RecoveryConfig(per_file_seconds=20),
+        time.monotonic() + 20,
+        lambda audit_json: progress.append(json.loads(audit_json)),
+    )
+
+    records = next(payload["artifacts"] for payload in progress if payload["artifacts"])
+    assert [record["path"] for record in records] == ["mail.txt", "mail-1.jpg"]
+    assert destinations[source].artifact_staging_dir.is_dir()
+
+
 def test_unknown_and_oversized_sources_still_write_audits(tmp_path: Path):
     unknown = tmp_path / "mystery.jpg"
     unknown.write_bytes(b"not a supported file format")

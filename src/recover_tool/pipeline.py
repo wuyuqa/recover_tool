@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import re
+import shutil
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -14,7 +15,13 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from recover_tool.core.audit import serialize_audit, write_audit_new
-from recover_tool.core.artifacts import publish_artifacts_new
+from recover_tool.core.artifacts import (
+    PublishedArtifact,
+    StagedArtifact,
+    StagedArtifacts,
+    publish_staged_artifacts_new,
+    stage_artifacts_new,
+)
 from recover_tool.core.candidates import rank_candidates
 from recover_tool.core.io import atomic_move_new, atomic_publish_new, read_source
 from recover_tool.core.model import (
@@ -99,6 +106,7 @@ class _Destinations:
     pdf_path: Path
     eml_path: Path
     staging_path: Path
+    artifact_staging_dir: Path
 
     def output_path(self, file_type: FileType) -> Path:
         if file_type is FileType.JPEG:
@@ -119,7 +127,7 @@ class _WorkerResult:
     outcome: RecoveryOutcome
     audit_json: str
     staging_path: Path | None
-    artifacts: RecoveredArtifacts = RecoveredArtifacts("", ())
+    staged_artifacts: StagedArtifacts | None = None
 
 
 @dataclass(slots=True)
@@ -210,7 +218,8 @@ def _reserve_destinations(
             if _canonical(staging) not in reserved and not staging.exists():
                 break
         reserved.add(_canonical(staging))
-        result[source] = _Destinations(audit, jpeg, pdf, eml, staging)
+        artifact_staging_dir = output_root / f".{stem}.{uuid4().hex}.artifacts"
+        result[source] = _Destinations(audit, jpeg, pdf, eml, staging, artifact_staging_dir)
     return result
 
 
@@ -380,30 +389,17 @@ def _extract_artifacts(
 
 
 def _artifact_audit_records(
-    artifacts: RecoveredArtifacts,
-    artifact_paths: tuple[Path, ...] = (),
+    entries: tuple[StagedArtifact, ...] | tuple[PublishedArtifact, ...],
 ) -> tuple[dict[str, Any], ...]:
-    paths_by_suffix = {path.suffix.lower(): path for path in artifact_paths}
     records: list[dict[str, Any]] = []
-    text_path = paths_by_suffix.get(".txt")
-    if text_path is not None:
+    for entry in entries:
         records.append(
             {
-                "kind": "text",
-                "media_type": "text/plain",
-                "path": text_path.name,
-                "source_ranges": (),
-            }
-        )
-    image_paths = (path for path in artifact_paths if path.suffix.lower() == ".jpg")
-    for image, path in zip(artifacts.images, image_paths):
-        records.append(
-            {
-                "kind": image.kind,
-                "media_type": image.media_type,
-                "path": path.name,
-                "source_ranges": image.source_ranges,
-                "warnings": image.warnings,
+                "kind": entry.kind,
+                "media_type": entry.media_type,
+                "path": entry.filename if isinstance(entry, StagedArtifact) else entry.path.name,
+                "source_ranges": entry.source_ranges,
+                "warnings": entry.warnings,
             }
         )
     return tuple(records)
@@ -791,11 +787,39 @@ def _recover_one_impl(
             )
 
         source_artifacts = RecoveredArtifacts("", ())
+        staged_artifacts: StagedArtifacts | None = None
         try:
             structure = _parse_structure(artifact.data, final_type)
             source_artifacts = _extract_artifacts(artifact.data, final_type, structure)
+            staged_artifacts = stage_artifacts_new(
+                destinations.artifact_staging_dir,
+                destinations.jpeg_path.parent,
+                destinations.jpeg_path.stem,
+                source_artifacts,
+            )
+            warnings.extend(staged_artifacts.warnings)
         except Exception as error:
-            warnings.append(f"artifact_extract_error:{type(error).__name__}")
+            warnings.append(f"artifact_stage_error:{type(error).__name__}")
+
+        latest_audit_json = _emit_progress(
+            progress,
+            _audit_payload(
+                source_path,
+                artifact.size,
+                artifact.sha256,
+                detection,
+                source_validations,
+                issues,
+                diagnostic_candidates,
+                None,
+                None,
+                None,
+                _deduplicate(warnings),
+                artifacts=_artifact_audit_records(
+                    staged_artifacts.entries if staged_artifacts is not None else ()
+                ),
+            ),
+        )
 
         adapter = adapters[final_type]
         source_validation = adapter.validate_source(artifact.data)
@@ -889,6 +913,9 @@ def _recover_one_impl(
             output_path,
             selected_sha256,
             _deduplicate(warnings),
+            artifacts=_artifact_audit_records(
+                staged_artifacts.entries if staged_artifacts is not None else ()
+            ),
         )
         outcome = RecoveryOutcome(
             source_path,
@@ -899,7 +926,7 @@ def _recover_one_impl(
             selected_sha256,
             _deduplicate(warnings),
         )
-        return _WorkerResult(outcome, serialize_audit(payload), staging_path, source_artifacts)
+        return _WorkerResult(outcome, serialize_audit(payload), staging_path, staged_artifacts)
     except Exception as error:
         return _worker_failure(
             source_path,
@@ -941,10 +968,16 @@ _single_worker = _worker_entry
 _batch_worker = _worker_entry
 
 
-def _cleanup_staging(destinations: _Destinations) -> tuple[str, ...]:
+def _cleanup_staging(
+    destinations: _Destinations,
+    *,
+    cleanup_artifacts: bool = True,
+) -> tuple[str, ...]:
     try:
         if destinations.staging_path.exists():
             destinations.staging_path.unlink()
+        if cleanup_artifacts and destinations.artifact_staging_dir.exists():
+            shutil.rmtree(destinations.artifact_staging_dir)
     except OSError as error:
         return (f"staging_cleanup_error:{type(error).__name__}",)
     return ()
@@ -979,7 +1012,7 @@ def _finalize_worker_result(
         try:
             _publish_staging(result.staging_path, outcome.output_path)
         except Exception as error:
-            cleanup_warnings = _cleanup_staging(destinations)
+            cleanup_warnings = _cleanup_staging(destinations, cleanup_artifacts=False)
             warning = (
                 "publish_collision"
                 if isinstance(error, FileExistsError)
@@ -995,31 +1028,32 @@ def _finalize_worker_result(
             payload["output_path"] = None
             payload["selected_sha256"] = None
     else:
-        cleanup_warnings = _cleanup_staging(destinations)
+        cleanup_warnings = _cleanup_staging(destinations, cleanup_artifacts=False)
         if cleanup_warnings:
             outcome = replace(
                 outcome,
                 warnings=_deduplicate([*outcome.warnings, *cleanup_warnings]),
             )
-    try:
-        artifact_paths, artifact_warnings = publish_artifacts_new(
-            destinations.jpeg_path.parent,
-            destinations.jpeg_path.stem,
-            result.artifacts,
-        )
-        outcome = replace(
-            outcome,
-            artifact_paths=artifact_paths,
-            warnings=_deduplicate([*outcome.warnings, *artifact_warnings]),
-        )
-    except Exception as error:
-        outcome = replace(
-            outcome,
-            warnings=_deduplicate(
-                [*outcome.warnings, f"artifact_publish_error:{type(error).__name__}"]
-            ),
-        )
-    payload["artifacts"] = _artifact_audit_records(result.artifacts, outcome.artifact_paths)
+    if result.staged_artifacts is not None:
+        try:
+            published = publish_staged_artifacts_new(
+                destinations.jpeg_path.parent,
+                result.staged_artifacts,
+            )
+        except Exception as error:
+            outcome = replace(
+                outcome,
+                warnings=_deduplicate(
+                    [*outcome.warnings, f"artifact_publish_error:{type(error).__name__}"]
+                ),
+            )
+        else:
+            outcome = replace(
+                outcome,
+                artifact_paths=tuple(entry.path for entry in published.entries),
+                warnings=_deduplicate([*outcome.warnings, *published.warnings]),
+            )
+            payload["artifacts"] = _artifact_audit_records(published.entries)
     return _write_final_audit(outcome, payload)
 
 

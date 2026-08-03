@@ -1,15 +1,49 @@
 from __future__ import annotations
 
 import os
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from recover_tool.core.io import atomic_move_new
+from recover_tool.core.io import atomic_move_new, atomic_publish_new
 from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts
 from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 
 _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _MAX_IMAGE_BYTES = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class StagedArtifact:
+    staging_path: Path
+    filename: str
+    kind: str
+    media_type: str | None
+    source_ranges: tuple[tuple[int, int], ...]
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StagedArtifacts:
+    staging_dir: Path
+    entries: tuple[StagedArtifact, ...]
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedArtifact:
+    path: Path
+    kind: str
+    media_type: str | None
+    source_ranges: tuple[tuple[int, int], ...]
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedArtifacts:
+    entries: tuple[PublishedArtifact, ...]
+    warnings: tuple[str, ...] = ()
 
 
 def _artifact_filename(stem: str, ordinal: int, kind: str, image_index: int = 0) -> str:
@@ -87,6 +121,22 @@ def publish_artifacts_new(
     """Publish bounded source-derived artifacts without replacing user files."""
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = destination_dir / f".{stem}.{uuid4().hex}.artifacts"
+    staged = stage_artifacts_new(staging_dir, destination_dir, stem, artifacts)
+    published = publish_staged_artifacts_new(destination_dir, staged)
+    return tuple(entry.path for entry in published.entries), published.warnings
+
+
+def stage_artifacts_new(
+    staging_dir: Path,
+    output_dir: Path,
+    stem: str,
+    artifacts: RecoveredArtifacts,
+) -> StagedArtifacts:
+    """Filter and stage source-derived artifacts in a worker-owned directory."""
+    stage_root = Path(staging_dir)
+    destination_dir = Path(output_dir)
+    stage_root.mkdir(parents=True, exist_ok=False)
     warnings = list(artifacts.warnings)
     text_data = artifacts.text.encode("utf-8", errors="replace") if artifacts.text else b""
     if len(text_data) > _MAX_TEXT_BYTES:
@@ -94,22 +144,55 @@ def publish_artifacts_new(
         text_data = b""
     images = _validated_images(artifacts, warnings)
     if not text_data and not images:
-        return (), tuple(warnings)
+        return StagedArtifacts(stage_root, (), tuple(warnings))
 
     ordinal = _available_ordinal(destination_dir, stem, len(images), bool(text_data))
-    staged: list[tuple[Path, Path]] = []
+    staged: list[StagedArtifact] = []
     try:
         if text_data:
             name = _artifact_filename(stem, ordinal, "text")
-            staged.append((_stage(text_data, destination_dir, name), destination_dir / name))
+            path = stage_root / "0.stage"
+            atomic_publish_new(text_data, path)
+            staged.append(StagedArtifact(path, name, "text", "text/plain", ()))
         for image_index, artifact in enumerate(images, start=1):
             name = _artifact_filename(stem, ordinal, "image", image_index)
-            staged.append((_stage(artifact.data, destination_dir, name), destination_dir / name))
-        for staging_path, destination in staged:
-            atomic_move_new(staging_path, destination)
-    finally:
-        for staging_path, _ in staged:
-            if staging_path.exists():
-                staging_path.unlink()
+            path = stage_root / f"{len(staged)}.stage"
+            atomic_publish_new(artifact.data, path)
+            staged.append(
+                StagedArtifact(path, name, artifact.kind, artifact.media_type, artifact.source_ranges, artifact.warnings)
+            )
+    except Exception:
+        shutil.rmtree(stage_root, ignore_errors=True)
+        raise
+    return StagedArtifacts(stage_root, tuple(staged), tuple(warnings))
 
-    return tuple(destination for _, destination in staged), tuple(warnings)
+
+def publish_staged_artifacts_new(
+    output_dir: Path,
+    staged: StagedArtifacts,
+) -> PublishedArtifacts:
+    """Atomically publish staged artifacts while retaining each committed entry."""
+    destination_dir = Path(output_dir)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    warnings = list(staged.warnings)
+    published: list[PublishedArtifact] = []
+    try:
+        for entry in staged.entries:
+            destination = destination_dir / entry.filename
+            try:
+                atomic_move_new(entry.staging_path, destination)
+            except Exception as error:
+                warnings.append(f"artifact_publish_error:{type(error).__name__}")
+                break
+            published.append(
+                PublishedArtifact(
+                    destination,
+                    entry.kind,
+                    entry.media_type,
+                    entry.source_ranges,
+                    entry.warnings,
+                )
+            )
+    finally:
+        shutil.rmtree(staged.staging_dir, ignore_errors=True)
+    return PublishedArtifacts(tuple(published), tuple(warnings))

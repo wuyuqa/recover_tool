@@ -3,7 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from recover_tool.core.artifacts import publish_artifacts_new
+import recover_tool.core.artifacts as artifact_core
+from recover_tool.core.artifacts import (
+    publish_artifacts_new,
+    publish_staged_artifacts_new,
+    stage_artifacts_new,
+)
 from recover_tool.core.model import (
     DecisionState,
     Evidence,
@@ -98,3 +103,48 @@ def test_artifact_publication_omits_oversized_text(tmp_path: Path) -> None:
 
     assert paths == ()
     assert warnings == ("text artifact exceeds 4 MiB and was omitted",)
+
+
+def test_staged_artifact_manifest_tracks_only_published_images(tmp_path: Path) -> None:
+    valid = RecoveredArtifact("image", baseline_jpeg(), "image/jpeg", ((10, 20),))
+    ignored = RecoveredArtifact("image", b"not a jpeg", "image/jpeg", ((30, 40),))
+    staged = stage_artifacts_new(
+        tmp_path / "worker-stage",
+        tmp_path / "output",
+        "mail",
+        RecoveredArtifacts("body", (valid, valid, ignored)),
+    )
+
+    published = publish_staged_artifacts_new(tmp_path / "output", staged)
+
+    assert [entry.path.name for entry in published.entries] == ["mail.txt", "mail-1.jpg"]
+    assert [entry.source_ranges for entry in published.entries] == [(), ((10, 20),)]
+
+
+def test_staged_artifact_publish_retains_earlier_entries_after_a_later_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = RecoveredArtifact("image", baseline_jpeg(), "image/jpeg", ((10, 20),))
+    staged = stage_artifacts_new(
+        tmp_path / "worker-stage",
+        tmp_path / "output",
+        "mail",
+        RecoveredArtifacts("body", (image,)),
+    )
+    original_move = artifact_core.atomic_move_new
+    calls = 0
+
+    def fail_second_move(source: Path, target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("publish interrupted")
+        original_move(source, target)
+
+    monkeypatch.setattr(artifact_core, "atomic_move_new", fail_second_move)
+
+    published = publish_staged_artifacts_new(tmp_path / "output", staged)
+
+    assert [entry.path.name for entry in published.entries] == ["mail.txt"]
+    assert published.entries[0].path.is_file()
+    assert published.warnings == ("artifact_publish_error:OSError",)
