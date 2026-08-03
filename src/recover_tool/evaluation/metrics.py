@@ -1,8 +1,20 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
+import re
+import unicodedata
 
 from PIL import Image
+
+
+_WHITESPACE = re.compile(r"\s+")
+
+
+def normalized_text_payload(payload: str) -> str:
+    """Canonicalize text payloads before comparing their content."""
+    line_endings = payload.replace("\r\n", "\n").replace("\r", "\n")
+    return _WHITESPACE.sub(" ", unicodedata.normalize("NFC", line_endings))
 
 
 def normalized_lcs(reference: str, recovered: str) -> float:
@@ -38,3 +50,78 @@ def pixel_match(reference_path: Path, recovered_path: Path) -> float:
         )
         width, height = reference_rgb.size
         return matching_channels / (width * height * 3)
+
+
+def _image_match_rate(
+    reference_images: tuple[Path, ...], candidate_images: tuple[Path, ...]
+) -> float:
+    if not reference_images:
+        return 0.0
+
+    scores: tuple[tuple[float, ...], ...] = tuple(
+        tuple(
+            _safe_pixel_match(reference_path, candidate_path)
+            for candidate_path in candidate_images
+        )
+        for reference_path in reference_images
+    )
+    candidate_count = len(candidate_images)
+    unmatched = candidate_count + len(reference_images)
+
+    @lru_cache(maxsize=None)
+    def best_match(reference_index: int, used: frozenset[int]) -> tuple[float, tuple[int, ...]]:
+        if reference_index == len(reference_images):
+            return 0.0, ()
+
+        tail_score, tail_assignment = best_match(reference_index + 1, used)
+        best_score = tail_score
+        best_assignment = (unmatched + reference_index, *tail_assignment)
+        for candidate_index in range(candidate_count):
+            if candidate_index in used:
+                continue
+            tail_score, tail_assignment = best_match(
+                reference_index + 1, used | frozenset((candidate_index,))
+            )
+            score = scores[reference_index][candidate_index] + tail_score
+            assignment = (candidate_index, *tail_assignment)
+            if score > best_score + 1e-12 or (
+                abs(score - best_score) <= 1e-12 and assignment < best_assignment
+            ):
+                best_score = score
+                best_assignment = assignment
+        return best_score, best_assignment
+
+    score, _ = best_match(0, frozenset())
+    return score / len(reference_images)
+
+
+def _safe_pixel_match(reference_path: Path, candidate_path: Path) -> float:
+    try:
+        return pixel_match(reference_path, candidate_path)
+    except Exception:
+        return 0.0
+
+
+def weighted_content_score(
+    reference_text: str,
+    candidate_text: str,
+    reference_images: tuple[Path, ...],
+    candidate_images: tuple[Path, ...],
+) -> tuple[float, float, float, float]:
+    """Score text and image artifacts with reference-payload weighting."""
+    text_rate = normalized_lcs(
+        normalized_text_payload(reference_text), normalized_text_payload(candidate_text)
+    )
+    image_rate = _image_match_rate(reference_images, candidate_images)
+    text_bytes = len(reference_text.encode("utf-8"))
+    image_bytes = sum(path.stat().st_size for path in reference_images)
+    if reference_text and not reference_images:
+        text_weight = 1.0
+    elif reference_images and not reference_text:
+        text_weight = 0.0
+    elif not reference_text and not reference_images:
+        text_weight = 0.0
+    else:
+        text_weight = text_bytes / max(1, text_bytes + image_bytes)
+    combined = text_weight * text_rate + (1.0 - text_weight) * image_rate
+    return combined, text_rate, image_rate, text_weight

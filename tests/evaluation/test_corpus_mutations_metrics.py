@@ -7,7 +7,7 @@ from PIL import Image
 
 from recover_tool.core.model import FileType
 from recover_tool.evaluation.corpus import iter_training_pairs
-from recover_tool.evaluation.metrics import normalized_lcs, pixel_match
+from recover_tool.evaluation import metrics
 from recover_tool.evaluation.mutations import MutationSpec, apply_mutation
 
 
@@ -73,9 +73,9 @@ def test_combined_mutations_use_original_source_coordinates() -> None:
 
 
 def test_normalized_lcs_tolerates_reordered_or_missing_text_only_by_lcs() -> None:
-    assert normalized_lcs("abcdef", "abxef") == 4 / 6
-    assert normalized_lcs("", "anything") == 0.0
-    assert normalized_lcs("abc", "abc") == 1.0
+    assert metrics.normalized_lcs("abcdef", "abxef") == 4 / 6
+    assert metrics.normalized_lcs("", "anything") == 0.0
+    assert metrics.normalized_lcs("abc", "abc") == 1.0
 
 
 def test_iter_training_pairs_matches_id_difficulty_and_reference_type(tmp_path: Path) -> None:
@@ -105,6 +105,29 @@ def test_iter_training_pairs_ignores_materials_subtree(tmp_path: Path) -> None:
 
     pair = next(iter_training_pairs(tmp_path))
     assert pair.reference_path == main
+    assert pair.reference_text_paths == ()
+    assert pair.reference_image_paths == ()
+
+
+def test_iter_training_pairs_exposes_only_matching_reference_materials(tmp_path: Path) -> None:
+    (tmp_path / "damaged").mkdir()
+    (tmp_path / "damaged" / "01_easy").write_bytes(b"broken")
+    materials = tmp_path / "reference" / "01" / "materials"
+    (materials / "texts").mkdir(parents=True)
+    (materials / "images").mkdir()
+    main = tmp_path / "reference" / "01" / "mail.eml"
+    main.write_bytes(b"clean")
+    text = materials / "texts" / "mail-1.txt"
+    image = materials / "images" / "mail-2.jpg"
+    text.write_text("body", encoding="utf-8")
+    image.write_bytes(b"image")
+    (materials / "texts" / "other-1.txt").write_text("other", encoding="utf-8")
+    (materials / "images" / "mail.png").write_bytes(b"wrong extension")
+
+    pair = next(iter_training_pairs(tmp_path))
+
+    assert pair.reference_text_paths == (text,)
+    assert pair.reference_image_paths == (image,)
 
 
 @pytest.mark.parametrize("reference_name", ["unexpected.txt", "original.JPG"])
@@ -142,8 +165,44 @@ def test_pixel_match_uses_exact_rgb_channels_without_resizing(tmp_path: Path) ->
     Image.new("RGB", (2, 1), ((1, 2, 3))).save(recovered)
     Image.new("RGB", (1, 1), ((1, 2, 3))).save(different_size)
 
-    assert pixel_match(reference, recovered) == 1.0
-    assert pixel_match(reference, different_size) == 0.0
+    assert metrics.pixel_match(reference, recovered) == 1.0
+    assert metrics.pixel_match(reference, different_size) == 0.0
 
     Image.new("RGB", (2, 1), ((1, 2, 4))).save(recovered)
-    assert pixel_match(reference, recovered) == 2 / 3
+    assert metrics.pixel_match(reference, recovered) == 2 / 3
+
+
+def test_normalized_text_payload_normalizes_line_endings_unicode_and_whitespace() -> None:
+    assert metrics.normalized_text_payload("cafe\u0301\r\n\t  next\rline") == "caf\u00e9 next line"
+    assert metrics.normalized_text_payload("  cafe\u0301\t") == " caf\u00e9 "
+
+
+def test_weighted_content_score_uses_reference_payload_weight(tmp_path: Path) -> None:
+    reference_image = tmp_path / "reference-1.jpg"
+    candidate_image = tmp_path / "candidate-1.jpg"
+    Image.new("RGB", (2, 1), (10, 20, 30)).save(reference_image)
+    Image.new("RGB", (2, 1), (10, 20, 30)).save(candidate_image)
+
+    combined, text, image, weight = metrics.weighted_content_score(
+        "abcd", "ab", (reference_image,), (candidate_image,)
+    )
+
+    assert text == pytest.approx(0.5)
+    assert image == pytest.approx(1.0)
+    assert 0.0 < weight < 1.0
+    assert combined == pytest.approx(weight * text + (1.0 - weight) * image)
+
+
+def test_weighted_content_score_uses_best_distinct_image_pairs(tmp_path: Path) -> None:
+    references = (tmp_path / "reference-1.jpg", tmp_path / "reference-2.jpg")
+    candidates = (tmp_path / "candidate-1.jpg", tmp_path / "candidate-2.jpg")
+    Image.new("RGB", (1, 1), (10, 20, 30)).save(references[0])
+    Image.new("RGB", (1, 1), (40, 50, 60)).save(references[1])
+    Image.new("RGB", (1, 1), (40, 50, 60)).save(candidates[0])
+    Image.new("RGB", (1, 1), (10, 20, 30)).save(candidates[1])
+
+    _, text, image, weight = metrics.weighted_content_score("", "", references, candidates)
+
+    assert text == 0.0
+    assert image == pytest.approx(1.0)
+    assert weight == 0.0

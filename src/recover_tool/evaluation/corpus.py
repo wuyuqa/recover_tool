@@ -23,6 +23,20 @@ class CorpusPair:
     file_type: FileType
     damaged_path: Path
     reference_path: Path
+    reference_text_paths: tuple[Path, ...]
+    reference_image_paths: tuple[Path, ...]
+
+
+def _material_paths(materials_root: Path, source_stem: str, suffix: str) -> tuple[Path, ...]:
+    if not materials_root.is_dir():
+        return ()
+    return tuple(
+        path
+        for path in sorted(materials_root.iterdir(), key=lambda item: item.name)
+        if path.is_file()
+        and path.suffix.lower() == suffix
+        and (path.stem == source_stem or path.stem.startswith(f"{source_stem}-"))
+    )
 
 
 def iter_training_pairs(root: Path) -> Iterator[CorpusPair]:
@@ -58,10 +72,17 @@ def iter_training_pairs(root: Path) -> Iterator[CorpusPair]:
             )
 
         reference_path = entries[0]
+        materials_root = reference_dir / "materials"
         yield CorpusPair(
             file_id=file_id,
             difficulty=difficulty,
             file_type=_FILE_TYPES[reference_path.suffix],
             damaged_path=damaged_path,
             reference_path=reference_path,
+            reference_text_paths=_material_paths(
+                materials_root / "texts", reference_path.stem, ".txt"
+            ),
+            reference_image_paths=_material_paths(
+                materials_root / "images", reference_path.stem, ".jpg"
+            ),
         )

@@ -131,3 +131,45 @@ def test_gate_lists_failed_sample_ids_and_cli_returns_one(tmp_path: Path) -> Non
         "passed": False,
         "failed_sample_ids": ["01"],
     }
+
+
+def test_gate_uses_official_scores_to_fail_unchanged_loadable_files(tmp_path: Path) -> None:
+    from recover_tool.evaluation.gate import run_gate
+
+    _write_pair(tmp_path, 1, ".jpg", baseline_jpeg())
+    report = run_gate(tmp_path, tmp_path / ".artifacts" / "gate.json")
+
+    assert report["passed"] is False
+    assert report["official_scores"]["type_score"] == pytest.approx(100.0)
+    assert report["official_scores"]["repair_score"] == pytest.approx(0.0)
+    assert report["official_scores"]["content_score"] == pytest.approx(6.0)
+    assert report["official_scores"]["content_max_score"] == pytest.approx(6.0)
+    assert report["official_scores"]["technical_score"] == pytest.approx(106.0)
+    assert report["official_scores"]["technical_max_score"] == pytest.approx(206.0)
+    assert report["gates"]["official_technical_score"] == {
+        "passed": False,
+        "failed_sample_ids": ["01"],
+    }
+    assert report["files"][0]["official"]["repair_success"] is False
+    assert report["files"][0]["official"]["content_score"] == pytest.approx(6.0)
+
+
+def test_gate_scores_published_artifacts_against_reference_materials(tmp_path: Path) -> None:
+    from recover_tool.evaluation.gate import run_gate
+
+    (tmp_path / "damaged").mkdir()
+    (tmp_path / "damaged" / "01_12").write_bytes(multipart_eml())
+    reference = tmp_path / "reference" / "01"
+    (reference / "materials" / "texts").mkdir(parents=True)
+    (reference / "01.eml").write_bytes(multipart_eml().replace(b"Hello=20world", b"Other=20body"))
+    (reference / "materials" / "texts" / "01.txt").write_text("Hello world\n", encoding="utf-8")
+
+    report = run_gate(tmp_path, tmp_path / ".artifacts" / "gate.json")
+
+    assert "text_score" in report["official_scores"]
+    assert "image_score" in report["official_scores"]
+    official = report["files"][0]["official"]
+    assert official["text_rate"] == pytest.approx(1.0)
+    assert official["image_rate"] == 0.0
+    assert official["text_weight"] == 1.0
+    assert official["composite_rate"] == pytest.approx(1.0)

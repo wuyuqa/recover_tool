@@ -3,8 +3,6 @@ from __future__ import annotations
 import argparse
 import ast
 from dataclasses import asdict, dataclass
-from email import policy
-from email.parser import BytesParser
 import json
 from pathlib import Path
 from random import Random
@@ -12,12 +10,10 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any, Callable, Iterable
 
-from pypdf import PdfReader
-
 from recover_tool.core.model import DetectionResult, FileType, FormatEvidence, ValidationResult
 from recover_tool.detection.fusion import ThresholdConfig, fuse_evidence
 from recover_tool.evaluation.corpus import CorpusPair, iter_training_pairs
-from recover_tool.evaluation.metrics import normalized_lcs, pixel_match
+from recover_tool.evaluation.metrics import pixel_match, weighted_content_score
 from recover_tool.evaluation.mutations import MutationSpec, apply_mutation
 from recover_tool.formats.eml.validate import validate_eml
 from recover_tool.formats.jpeg.validate import validate_jpeg
@@ -249,32 +245,56 @@ def _runtime_isolation_violations() -> list[str]:
     return violations
 
 
-def _extract_text(path: Path, file_type: FileType) -> str:
+def _jpeg_container_pixel_match(reference: Path, candidate: Path) -> float:
     try:
-        if file_type is FileType.PDF:
-            return "\n".join(page.extract_text() or "" for page in PdfReader(path).pages)[:4096]
-        if file_type is FileType.EML:
-            message = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
-            parts: list[str] = []
-            for part in message.walk():
-                if part.is_multipart():
-                    continue
-                payload = part.get_payload(decode=True)
-                if payload:
-                    parts.append(payload.decode(part.get_content_charset() or "utf-8", "replace"))
-            return "\n".join(parts)[:4096]
-    except Exception:
-        return ""
-    return ""
-
-
-def _official_like_score(reference: Path, candidate: Path, file_type: FileType) -> float:
-    try:
-        if file_type is FileType.JPEG:
-            return pixel_match(reference, candidate)
-        return normalized_lcs(_extract_text(reference, file_type), _extract_text(candidate, file_type))
+        return pixel_match(reference, candidate)
     except Exception:
         return 0.0
+
+
+def _artifact_text(paths: tuple[Path, ...]) -> str:
+    chunks: list[str] = []
+    for path in paths:
+        if path.suffix.lower() != ".txt":
+            continue
+        try:
+            chunks.append(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+    return "\n".join(chunks)
+
+
+def _artifact_images(paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    return tuple(path for path in paths if path.suffix.lower() == ".jpg")
+
+
+def _content_improved(source: ValidationResult, recovered: ValidationResult) -> bool:
+    metric_names = (
+        "semantic_payload_bytes",
+        "decoded_text_bytes",
+        "image_payload_bytes",
+        "decoded_pixels",
+        "non_blank_pages",
+    )
+    for name in metric_names:
+        source_value = source.metrics.get(name)
+        recovered_value = recovered.metrics.get(name)
+        if isinstance(source_value, (int, float)) and isinstance(recovered_value, (int, float)):
+            if recovered_value > source_value:
+                return True
+    return recovered.content_yield > source.content_yield + 1e-12
+
+
+def _content_non_regressed(source: ValidationResult, recovered: ValidationResult) -> bool:
+    return (
+        recovered.loadable
+        and recovered.structural_score + 1e-12 >= source.structural_score
+        and recovered.content_yield + 1e-12 >= source.content_yield
+    )
+
+
+def _difficulty_score(difficulty: str) -> int:
+    return int(difficulty) if difficulty.isdigit() else 20
 
 
 def _validation_record(validation: ValidationResult) -> dict[str, Any]:
@@ -314,11 +334,20 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
 
     files: list[dict[str, Any]] = []
     training_failures: list[str] = []
+    official_type_failures: list[str] = []
+    official_repair_failures: list[str] = []
+    official_content_failures: list[str] = []
     name_failures: list[str] = []
     easy_failures: list[str] = []
     medium_failures: list[str] = []
     hard_failures: list[str] = []
     easy_total = medium_total = hard_total = 0
+    official_type_score = 0.0
+    official_repair_score = 0.0
+    official_text_score = 0.0
+    official_image_score = 0.0
+    official_content_score = 0.0
+    official_content_max_score = 0.0
 
     with TemporaryDirectory(prefix="recover-gate-", dir=artifact_root) as temporary_name:
         temporary = Path(temporary_name)
@@ -329,26 +358,67 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
             if not correct:
                 training_failures.append(pair.file_id)
 
+            difficulty_score = _difficulty_score(pair.difficulty)
+            official_content_max_score += difficulty_score
+
             renamed = temporary / f"renamed-{len(files):04d}.bin"
             renamed.write_bytes(data)
             renamed_detection = _detect_bytes(renamed.read_bytes(), thresholds)
             if (detection.selected, detection.state) != (renamed_detection.selected, renamed_detection.state):
                 name_failures.append(pair.file_id)
 
-            validation = _VALIDATORS[pair.file_type](pair.damaged_path)
+            damaged_validation = _VALIDATORS[pair.file_type](pair.damaged_path)
+            validation = damaged_validation
             candidate_path = pair.damaged_path
-            recovery = None
-            difficulty = int(pair.difficulty) if pair.difficulty.isdigit() else 20
-            if not validation.loadable or difficulty > 6:
-                output_dir = temporary / f"output-{pair.file_id}"
-                recovery = recover_one(
-                    pair.damaged_path,
-                    output_dir,
-                    RecoveryConfig(per_file_seconds=90.0, threshold_config=thresholds),
+            difficulty = difficulty_score
+            output_dir = temporary / f"output-{pair.file_id}"
+            recovery = recover_one(
+                pair.damaged_path,
+                output_dir,
+                RecoveryConfig(per_file_seconds=90.0, threshold_config=thresholds),
+            )
+            if recovery.output_path is not None:
+                candidate_path = recovery.output_path
+                validation = _VALIDATORS[pair.file_type](candidate_path)
+
+            artifact_paths = recovery.artifact_paths
+            candidate_text = _artifact_text(artifact_paths)
+            candidate_images = _artifact_images(artifact_paths)
+            if pair.file_type is FileType.JPEG:
+                reference_text = ""
+                reference_images = (pair.reference_path,)
+                container_pixel_rate: float | None = _jpeg_container_pixel_match(
+                    pair.reference_path, candidate_path
                 )
-                if recovery.output_path is not None:
-                    candidate_path = recovery.output_path
-                    validation = _VALIDATORS[pair.file_type](candidate_path)
+            else:
+                reference_text = _artifact_text(pair.reference_text_paths)
+                reference_images = pair.reference_image_paths
+                container_pixel_rate = None
+            composite_rate, text_rate, image_rate, text_weight = weighted_content_score(
+                reference_text,
+                candidate_text,
+                reference_images,
+                candidate_images,
+            )
+            type_score = 100.0 / max(1, len(pairs)) if correct else 0.0
+            repair_success = validation.loadable and (
+                not damaged_validation.loadable or _content_improved(damaged_validation, validation)
+            )
+            repair_score = 100.0 / max(1, len(pairs)) if repair_success else 0.0
+            text_score = difficulty * text_weight * text_rate
+            image_score = difficulty * (1.0 - text_weight) * image_rate
+            content_score = difficulty * composite_rate
+            official_type_score += type_score
+            official_repair_score += repair_score
+            official_text_score += text_score
+            official_image_score += image_score
+            official_content_score += content_score
+            if not correct:
+                official_type_failures.append(pair.file_id)
+            if not repair_success:
+                official_repair_failures.append(pair.file_id)
+            if composite_rate + 1e-12 < 1.0:
+                official_content_failures.append(pair.file_id)
 
             if difficulty <= 6:
                 easy_total += 1
@@ -360,9 +430,7 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
                     medium_failures.append(pair.file_id)
             else:
                 hard_total += 1
-                baseline = _official_like_score(pair.reference_path, pair.damaged_path, pair.file_type)
-                recovered = _official_like_score(pair.reference_path, candidate_path, pair.file_type)
-                if recovered + 1e-12 < baseline:
+                if not _content_non_regressed(damaged_validation, validation):
                     hard_failures.append(pair.file_id)
 
             files.append(
@@ -376,6 +444,27 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
                     "difficulty": pair.difficulty,
                     "validation": _validation_record(validation),
                     "recovered": recovery is not None and recovery.output_path is not None,
+                    "artifacts": {
+                        "paths": [str(path) for path in artifact_paths],
+                        "text_count": sum(path.suffix.lower() == ".txt" for path in artifact_paths),
+                        "image_count": len(candidate_images),
+                        "jpeg_container_pixel_rate": container_pixel_rate,
+                    },
+                    "official": {
+                        "type_correct": correct,
+                        "type_score": type_score,
+                        "repair_success": repair_success,
+                        "repair_score": repair_score,
+                        "text_rate": text_rate,
+                        "image_rate": image_rate,
+                        "text_weight": text_weight,
+                        "composite_rate": composite_rate,
+                        "content_rate": composite_rate,
+                        "text_score": text_score,
+                        "image_score": image_score,
+                        "content_score": content_score,
+                        "content_max_score": difficulty,
+                    },
                 }
             )
 
@@ -426,6 +515,16 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
         "reference_isolation_violation_count": len(isolation_failures),
         "elapsed_seconds": elapsed,
     }
+    official_scores = {
+        "type_score": official_type_score,
+        "repair_score": official_repair_score,
+        "text_score": official_text_score,
+        "image_score": official_image_score,
+        "content_score": official_content_score,
+        "content_max_score": official_content_max_score,
+        "technical_score": official_type_score + official_repair_score + official_content_score,
+        "technical_max_score": 200.0 + official_content_max_score,
+    }
     gate_definitions = (
         ("training_known_recall", metrics["known_recall"] == 1.0, training_failures),
         ("synthetic_holdout_known_recall", metrics["synthetic_holdout_known_recall"] >= 0.98, holdout_failures),
@@ -433,6 +532,11 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
         ("easy_compatibility_load_rate", metrics["easy_load_rate"] == 1.0, easy_failures),
         ("medium_structural_repair_rate", metrics["medium_structure_rate"] == 1.0, medium_failures),
         ("hard_official_like_non_regression_rate", metrics["hard_non_regression_rate"] == 1.0, hard_failures),
+        (
+            "official_technical_score",
+            abs(official_scores["technical_score"] - official_scores["technical_max_score"]) <= 1e-12,
+            sorted({*official_type_failures, *official_repair_failures, *official_content_failures}),
+        ),
         ("randomized_name_decision_mismatch_count", not name_failures, name_failures),
         ("reference_isolation_violation_count", not isolation_failures, isolation_failures),
         ("batch_elapsed_seconds", elapsed < 6600.0, [] if elapsed < 6600.0 else ["batch"]),
@@ -460,6 +564,7 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
             "hard": hard_total,
         },
         "metrics": metrics,
+        "official_scores": official_scores,
         "gates": gates,
         "files": files,
     }
