@@ -8,7 +8,7 @@ from email.parser import BytesParser
 import quopri
 import re
 
-from recover_tool.formats.eml.parse import parse_eml
+from recover_tool.formats.eml.parse import header_interpretations, parse_eml
 
 _BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
 
@@ -88,6 +88,46 @@ def _strict_payload(part) -> tuple[bytes | None, str | None]:
     return (raw if decoded is None else decoded), None
 
 
+def strict_transfer_decode(raw: bytes, transfer_encoding: bytes | None) -> tuple[bytes | None, str | None]:
+    """Decode parser-retained part bytes only after strict transfer checks."""
+    encoding = (transfer_encoding or b"").strip().lower()
+    if encoding == b"base64":
+        physical_lines = _physical_lines(raw)
+        if any(len(line) > 76 for line in physical_lines):
+            return None, "strict_base64_line_length"
+        compact = b"".join(raw.splitlines())
+        if not compact or len(compact) % 4 or _BASE64.fullmatch(compact) is None:
+            return None, "strict_base64_decode"
+        try:
+            return base64.b64decode(compact, validate=True), None
+        except (ValueError, binascii.Error):
+            return None, "strict_base64_decode"
+    if encoding in {b"quoted-printable", b"quopri"}:
+        physical_lines = _physical_lines(raw)
+        for line_index, line in enumerate(physical_lines):
+            if len(line) > 76:
+                return None, "strict_quoted_printable_line_length"
+            if line.endswith((b" ", b"\t")):
+                return None, "strict_quoted_printable_trailing_whitespace"
+            index = 0
+            while index < len(line):
+                byte = line[index]
+                if byte != 61:
+                    if byte < 32 and byte != 9 or byte == 127 or byte > 126:
+                        return None, "strict_quoted_printable_literal_byte"
+                    index += 1
+                    continue
+                if index == len(line) - 1:
+                    if line_index == len(physical_lines) - 1:
+                        return None, "strict_quoted_printable_decode"
+                    break
+                if index + 2 >= len(line) or not re.fullmatch(rb"[0-9A-Fa-f]{2}", line[index + 1 : index + 3]):
+                    return None, "strict_quoted_printable_decode"
+                index += 3
+        return quopri.decodestring(raw), None
+    return raw, None
+
+
 def _is_attachment(part) -> bool:
     disposition = (part.get_content_disposition() or "").lower()
     return disposition == "attachment" or bool(part.get_filename()) or part.get_content_maintype() != "text"
@@ -113,6 +153,12 @@ def analyze_eml_bytes(data: bytes) -> EmlAnalysis:
     message = BytesParser(policy=policy.default).parsebytes(data)
     parts = tuple(message.walk())
     warnings = _defect_messages(parts, "defect")
+    interpretations = header_interpretations(data)
+    if len(interpretations) == 2:
+        original = sum(field.name.lower() in {b"content-type", b"content-transfer-encoding", b"mime-version"} for field in interpretations[0].headers)
+        alternate = sum(field.name.lower() in {b"content-type", b"content-transfer-encoding", b"mime-version"} for field in interpretations[1].headers)
+        if alternate > original:
+            warnings.append("header_run_after_separator")
     readable = False
     for part in parts:
         if part.is_multipart():
@@ -155,5 +201,5 @@ def analyze_eml_bytes(data: bytes) -> EmlAnalysis:
         metrics["image_payload_bytes"],
         len(roundtrip_parts),
         sum(len(part.items()) for part in roundtrip_parts),
-        readable,
+        readable and not structure.issues,
     )

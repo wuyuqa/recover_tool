@@ -5,7 +5,8 @@ from hypothesis import given, strategies as st
 from recover_tool.core.model import FileType
 from recover_tool.formats.eml import parse as eml_parse
 from recover_tool.formats.eml.detect import detect_eml
-from recover_tool.formats.eml.parse import parse_eml
+from recover_tool.formats.eml.analysis import analyze_eml_bytes
+from recover_tool.formats.eml.parse import header_interpretations, parse_eml
 from tests.builders.eml import multipart_eml
 
 
@@ -40,6 +41,23 @@ def test_missing_header_body_separator_is_diagnosed():
     structure = parse_eml(data)
 
     assert "eml.missing_header_body_separator" in {issue.category for issue in structure.issues}
+
+def test_virtual_header_interpretation_detects_premature_separator() -> None:
+    source = b"From: a@test\r\n\r\nReceived: by relay\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\n"
+
+    interpretations = header_interpretations(source)
+
+    assert len(interpretations) == 2
+    assert interpretations[1].body_offset > interpretations[0].body_offset
+    assert b"content-type" in {field.name.lower() for field in interpretations[1].headers}
+    assert "header_run_after_separator" in analyze_eml_bytes(source).warnings
+
+
+def test_virtual_header_interpretation_rejects_colon_in_normal_body() -> None:
+    source = b"From: a@test\r\n\r\nNote: a heading in ordinary prose\r\nstill ordinary prose\r\n"
+
+    assert len(header_interpretations(source)) == 1
+
 
 
 def test_header_offsets_and_source_bytes_are_preserved():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from dataclasses import dataclass
 import re
 
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType
@@ -13,6 +14,21 @@ _MAX_MIME_DEPTH = 32
 _MAX_BOUNDARY_MARKERS = 8_192
 _MAX_BOUNDARY_TOKENS = 256
 _MAX_PARTS = 4_096
+_VIRTUAL_HEADER_SCAN_BYTES = 64 * 1024
+_MIME_STRUCTURAL_FIELDS = frozenset(
+    {b"received", b"content-type", b"content-transfer-encoding", b"mime-version"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class EmlHeaderInterpretation:
+    """A source-preserving view of the top-level EML header block."""
+
+    headers: tuple[HeaderField, ...]
+    body_offset: int
+    separator_offset: int | None
+    virtual: bool
+    warnings: tuple[str, ...]
 
 
 def _issue(category: str, offset: int, end_offset: int, detail: str) -> DamageIssue:
@@ -83,6 +99,40 @@ def _header_block(data: bytes, start: int, end: int, issues: list[DamageIssue]) 
 def _header_value(headers: tuple[HeaderField, ...], name: bytes) -> bytes | None:
     wanted = name.lower()
     return next((header.value for header in headers if header.name.lower() == wanted), None)
+
+
+def header_interpretations(data: bytes, *, limit: int = 2) -> tuple[EmlHeaderInterpretation, ...]:
+    """Return the physical header view and, when justified, one virtual view.
+
+    A virtual view treats one premature empty line as damaged only when it is
+    immediately followed by a bounded run of MIME-style fields and another
+    empty line.  This keeps normal prose with a colon out of the diagnosis.
+    """
+    original_headers, original_body, separated = _header_block(data, 0, len(data), [])
+    results = [EmlHeaderInterpretation(original_headers, original_body, None, False, ())]
+    if limit <= 1 or not separated or original_body >= min(len(data), _VIRTUAL_HEADER_SCAN_BYTES):
+        return tuple(results[: max(0, min(limit, 2))])
+
+    alternate_headers, alternate_body, alternate_separated = _header_block(
+        data, original_body, min(len(data), _VIRTUAL_HEADER_SCAN_BYTES), []
+    )
+    if (
+        alternate_separated
+        and 2 <= len(alternate_headers) <= 32
+        and alternate_body > original_body
+        and not any(field.name.startswith(b"--") for field in alternate_headers)
+        and any(field.name.lower() in _MIME_STRUCTURAL_FIELDS for field in alternate_headers)
+    ):
+        results.append(
+            EmlHeaderInterpretation(
+                original_headers + alternate_headers,
+                alternate_body,
+                original_body - 1,
+                True,
+                ("header_run_after_separator",),
+            )
+        )
+    return tuple(results[: min(limit, 2)])
 
 
 def _boundary_from_content_type(value: bytes | None) -> bytes | None:
