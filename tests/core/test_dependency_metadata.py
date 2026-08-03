@@ -1,5 +1,9 @@
 from pathlib import Path
 
+from recover_tool.core.candidates import rank_candidates
+from recover_tool.core.model import CandidateResult, ValidationResult
+from recover_tool.core.patches import PatchPlan
+
 
 LICENSES_PATH = Path(__file__).parents[2] / "THIRD_PARTY_LICENSES.md"
 
@@ -36,3 +40,47 @@ def test_license_inventory_covers_pinned_dependencies_with_validation_only_runti
         purpose = rows[package][4].lower()
         assert "repair" not in purpose
         assert "recovery" not in purpose
+
+
+def test_semantic_gain_beats_lower_container_byte_density(tmp_path: Path) -> None:
+    source = ValidationResult(
+        True,
+        0.65,
+        0.90,
+        ("header_run_after_separator",),
+        {"semantic_payload_bytes": 4},
+    )
+    repaired = CandidateResult(
+        PatchPlan("mime", (), (), 0.1, 0.95),
+        tmp_path / "candidate.eml",
+        ValidationResult(
+            True,
+            1.0,
+            0.50,
+            (),
+            {"semantic_payload_bytes": 1024, "issue_count": 0},
+        ),
+        0.0,
+    )
+
+    assert rank_candidates(source, (repaired,)) == (
+        CandidateResult(repaired.plan, repaired.output_path, repaired.validation, 357.7474),
+    )
+
+
+def test_fatal_validator_warning_still_rejects_candidate(tmp_path: Path) -> None:
+    source = ValidationResult(False, 0.0, 0.0, (), {})
+    bad = CandidateResult(
+        PatchPlan("bad", (), (), 0.0, 1.0),
+        tmp_path / "bad",
+        ValidationResult(
+            True,
+            1.0,
+            1.0,
+            ("fatal:bad",),
+            {"semantic_payload_bytes": 99},
+        ),
+        0.0,
+    )
+
+    assert rank_candidates(source, (bad,)) == ()

@@ -146,7 +146,86 @@ def test_validator_reports_strict_metrics_and_rejects_invalid_base64(tmp_path):
     assert invalid.loadable is False
     assert any(warning == "strict_base64_decode" for warning in invalid.warnings)
     assert invalid.metrics["defect_count"] >= 1
+    assert invalid.metrics["roundtrip_integrity"] is True
+    assert "roundtrip_integrity" not in invalid.warnings
     assert valid.metrics["roundtrip_integrity"] is True
+
+
+def test_validator_uses_shared_body_analysis_metrics(tmp_path):
+    source = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"\r\n"
+        b"shared decoded body\r\n"
+    )
+    path = tmp_path / "shared-analysis.eml"
+    path.write_bytes(source)
+
+    result = validate_eml(path)
+
+    assert result.metrics["decoded_text_bytes"] == len(b"shared decoded body\r\n")
+    assert result.metrics["part_count"] == 1
+    assert result.metrics["header_count"] == 2
+    assert result.metrics["roundtrip_integrity"] is True
+
+
+def test_validator_reports_exact_semantic_leaf_payload_metrics(tmp_path):
+    path = tmp_path / "semantic-metrics.eml"
+    path.write_bytes(multipart_eml())
+
+    result = validate_eml(path)
+
+    for name in (
+        "semantic_payload_bytes",
+        "text_payload_bytes",
+        "image_payload_bytes",
+        "attachment_count",
+        "issue_count",
+    ):
+        assert type(result.metrics[name]) is int
+    assert result.metrics["text_payload_bytes"] == result.metrics["decoded_text_bytes"]
+    assert result.metrics["image_payload_bytes"] == 0
+    assert result.metrics["semantic_payload_bytes"] == (
+        result.metrics["text_payload_bytes"] + result.metrics["image_payload_bytes"]
+    )
+    assert result.metrics["issue_count"] == result.metrics["defect_count"]
+
+
+def test_validator_counts_only_image_attachments_as_image_payload(tmp_path):
+    image = b"\x89PNG\r\n"
+    document = b"document bytes"
+    source = (
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=outer\r\n"
+        b"\r\n"
+        b"--outer\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"\r\n"
+        b"message body\r\n"
+        b"--outer\r\n"
+        b"Content-Type: image/png\r\n"
+        b"Content-Disposition: attachment; filename=image.png\r\n"
+        b"Content-Transfer-Encoding: base64\r\n"
+        b"\r\n"
+        b"iVBORw0K\r\n"
+        b"--outer\r\n"
+        b"Content-Type: application/pdf\r\n"
+        b"Content-Disposition: attachment; filename=document.pdf\r\n"
+        b"Content-Transfer-Encoding: base64\r\n"
+        b"\r\n"
+        b"ZG9jdW1lbnQgYnl0ZXM=\r\n"
+        b"--outer--\r\n"
+    )
+    path = tmp_path / "mixed-attachments.eml"
+    path.write_bytes(source)
+
+    result = validate_eml(path)
+
+    assert result.loadable is True
+    assert result.metrics["attachment_count"] == 2
+    assert result.metrics["decoded_attachment_bytes"] == len(image) + len(document)
+    assert result.metrics["image_payload_bytes"] == len(image)
+    assert result.metrics["semantic_payload_bytes"] == result.metrics["text_payload_bytes"] + len(image)
 
 
 def test_validator_rejects_dangling_quoted_printable_and_header_object_defects(tmp_path):

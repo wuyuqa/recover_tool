@@ -11,25 +11,48 @@ def _has_fatal_warning(warnings: tuple[str, ...]) -> bool:
     return any(warning.strip().lower().startswith("fatal:") for warning in warnings)
 
 
-def _normalized_content_gain(source_yield: float, candidate_yield: float) -> float:
-    source = min(1.0, max(0.0, source_yield))
-    candidate = min(1.0, max(0.0, candidate_yield))
-    return max(0.0, candidate - source)
+def _metric(validation: ValidationResult, name: str) -> float:
+    value = validation.metrics.get(name, 0)
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) else 0.0
+
+
+def _semantic_gain(source: ValidationResult, candidate: ValidationResult) -> float:
+    return max(0.0, _metric(candidate, "semantic_payload_bytes") - _metric(source, "semantic_payload_bytes"))
+
+
+def _issue_count(validation: ValidationResult) -> float:
+    return _metric(validation, "issue_count") if "issue_count" in validation.metrics else float(len(validation.warnings))
+
+
+def _has_finite_metrics(validation: ValidationResult) -> bool:
+    return all(
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or isfinite(value)
+        for value in validation.metrics.values()
+    )
+
+
+def _has_semantic_payload(validation: ValidationResult) -> bool:
+    if "semantic_payload_bytes" in validation.metrics:
+        return _metric(validation, "semantic_payload_bytes") > 0.0
+    # Non-EML validators have not yet adopted the byte metric. Their positive
+    # yield remains evidence of content, but is never compared to the source.
+    return validation.content_yield > 0.0
 
 
 def _is_accepted(source_validation: ValidationResult, candidate: CandidateResult) -> bool:
     validation = candidate.validation
-    if not validation.loadable or validation.content_yield <= 0.0:
+    if not validation.loadable or not (_has_semantic_payload(validation) or not source_validation.loadable):
         return False
     if _has_fatal_warning(validation.warnings):
         return False
-    if source_validation.loadable and validation.content_yield < source_validation.content_yield:
-        return False
     if not 0.0 <= candidate.plan.source_preservation <= 1.0:
         return False
-    return all(
+    return _has_finite_metrics(source_validation) and _has_finite_metrics(validation) and all(
         isfinite(value)
         for value in (
+            source_validation.structural_score,
             source_validation.content_yield,
             validation.structural_score,
             validation.content_yield,
@@ -39,30 +62,51 @@ def _is_accepted(source_validation: ValidationResult, candidate: CandidateResult
     )
 
 
+def _total_score(source: ValidationResult, candidate: CandidateResult) -> float:
+    validation = candidate.validation
+    if "semantic_payload_bytes" not in source.metrics and "semantic_payload_bytes" not in validation.metrics:
+        return (
+            0.40 * validation.structural_score
+            + 0.35 * max(0.0, validation.content_yield - source.content_yield)
+            + 0.20 * candidate.plan.source_preservation
+            - 0.03 * len(validation.warnings)
+            - 0.02 * len(candidate.plan.assumptions)
+        )
+    clean = 1.0 if not validation.warnings else 0.0
+    semantic_gain = _semantic_gain(source, validation)
+    issue_reduction = max(0.0, _issue_count(source) - _issue_count(validation))
+    return (
+        0.40 * clean
+        + 0.35 * semantic_gain
+        + 0.20 * issue_reduction
+        + 0.10 * validation.structural_score
+        + 0.05 * candidate.plan.source_preservation
+        - 0.02 * len(candidate.plan.assumptions)
+        - 0.01 * len(candidate.plan.operations)
+        - 0.001 * candidate.plan.estimated_cost
+    )
+
+
 def rank_candidates(
     source_validation: ValidationResult,
     candidates: tuple[CandidateResult, ...],
 ) -> tuple[CandidateResult, ...]:
     """Apply common hard gates and rank candidates without mutating inputs."""
-    ranked: list[CandidateResult] = []
-    for candidate in candidates:
-        if not _is_accepted(source_validation, candidate):
-            continue
-        validation = candidate.validation
-        total = (
-            0.40 * validation.structural_score
-            + 0.35 * _normalized_content_gain(source_validation.content_yield, validation.content_yield)
-            + 0.20 * candidate.plan.source_preservation
-            - 0.03 * len(validation.warnings)
-            - 0.02 * len(candidate.plan.assumptions)
-        )
-        ranked.append(replace(candidate, total_score=total))
+    ranked = [
+        replace(candidate, total_score=_total_score(source_validation, candidate))
+        for candidate in candidates
+        if _is_accepted(source_validation, candidate)
+    ]
     return tuple(
         sorted(
             ranked,
             key=lambda candidate: (
-                -candidate.total_score,
+                -(not candidate.validation.warnings),
+                -_semantic_gain(source_validation, candidate.validation),
+                -max(0.0, _issue_count(source_validation) - _issue_count(candidate.validation)),
+                -candidate.validation.structural_score,
                 -candidate.plan.source_preservation,
+                len(candidate.plan.assumptions),
                 len(candidate.plan.operations),
                 candidate.plan.estimated_cost,
                 candidate.plan.name,
