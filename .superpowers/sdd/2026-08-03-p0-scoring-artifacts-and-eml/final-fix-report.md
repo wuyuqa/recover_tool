@@ -79,3 +79,19 @@ provenance. The complete relevant suite was rerun after the change:
 ```text
 176 passed in 112.31s
 ```
+
+## Final Re-review: Text Union Byte Bound
+
+The chunk union could exceed the publisher's 4 MiB UTF-8 limit, causing the
+publisher to omit the entire text artifact. The union now applies the byte
+budget after deterministic range ordering: complete earlier chunks remain
+unchanged, only the final retained chunk is shortened at a valid UTF-8
+boundary, and later chunks are omitted. Retained chunk source ranges remain in
+the artifact audit, and `text_union_truncated` is recorded both on the shortened
+chunk and in artifact warnings.
+
+The boundary regression combines a source chunk two bytes below the limit with
+a distinct selected chunk beginning with a two-byte character. It verifies a
+published artifact of exactly 4 MiB, valid terminal UTF-8, both retained source
+ranges, and the explicit warning. Focused artifact/model/extractor verification
+completed with `36 passed in 3.00s`.

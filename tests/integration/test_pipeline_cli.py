@@ -273,6 +273,46 @@ def test_artifact_merge_unions_distinct_text_chunks_in_source_order_without_dupl
     assert audit_records[0]["source_ranges"] == ((10, 20), (30, 40))
 
 
+def test_artifact_text_union_truncates_only_final_chunk_at_utf8_boundary_and_publishes(
+    tmp_path: Path,
+) -> None:
+    byte_limit = 4 * 1024 * 1024
+    source_chunk = RecoveredText("a" * (byte_limit - 2), ((10, 20),))
+    selected_chunk = RecoveredText("\u00e9Z", ((30, 40),))
+    source = RecoveredArtifacts(
+        source_chunk.text,
+        (),
+        text_source_ranges=source_chunk.source_ranges,
+        text_chunks=(source_chunk,),
+    )
+    selected = RecoveredArtifacts(
+        selected_chunk.text,
+        (),
+        text_source_ranges=selected_chunk.source_ranges,
+        text_chunks=(selected_chunk,),
+    )
+
+    merged = pipeline._merge_artifacts(source, selected)
+    staged = pipeline.stage_artifacts_new(
+        tmp_path / "staging",
+        tmp_path / "output",
+        "mail",
+        merged,
+    )
+    published = pipeline.publish_staged_artifacts_new(tmp_path / "output", staged)
+    audit_records = pipeline._artifact_audit_records(published.entries)
+
+    assert len(merged.text.encode("utf-8")) == byte_limit
+    assert merged.text.endswith("\u00e9")
+    assert merged.text_chunks[0] == source_chunk
+    assert merged.text_chunks[1].text == "\u00e9"
+    assert merged.text_source_ranges == ((10, 20), (30, 40))
+    assert "text_union_truncated" in published.warnings
+    assert len(published.entries) == 1
+    assert published.entries[0].path.stat().st_size == byte_limit
+    assert audit_records[0]["source_ranges"] == ((10, 20), (30, 40))
+
+
 def test_pipeline_publishes_source_artifacts_without_accepted_eml_container(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

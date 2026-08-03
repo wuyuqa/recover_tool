@@ -59,6 +59,7 @@ from recover_tool.formats.pdf.repair import diagnose_pdf, generate_pdf_plans
 
 
 _TYPE_ORDER = (FileType.JPEG, FileType.PDF, FileType.EML)
+_TEXT_ARTIFACT_BYTE_LIMIT = 4 * 1024 * 1024
 _EXTENSIONS = {FileType.JPEG: ".jpg", FileType.PDF: ".pdf", FileType.EML: ".eml"}
 _VALIDATORS = {
     "jpeg": "recover_tool.formats.jpeg.validate:validate_jpeg",
@@ -491,6 +492,32 @@ def _ranges_overlap(
     )
 
 
+def _bounded_text_chunks(
+    chunks: list[RecoveredText],
+) -> tuple[tuple[RecoveredText, ...], bool]:
+    retained: list[RecoveredText] = []
+    remaining = _TEXT_ARTIFACT_BYTE_LIMIT
+    for index, chunk in enumerate(chunks):
+        encoded = chunk.text.encode("utf-8")
+        if len(encoded) <= remaining:
+            retained.append(chunk)
+            remaining -= len(encoded)
+            if remaining == 0 and index + 1 < len(chunks):
+                return tuple(retained), True
+            continue
+        truncated_text = encoded[:remaining].decode("utf-8", errors="ignore")
+        if truncated_text:
+            retained.append(
+                replace(
+                    chunk,
+                    text=truncated_text,
+                    warnings=_deduplicate([*chunk.warnings, "text_union_truncated"]),
+                )
+            )
+        return tuple(retained), True
+    return tuple(retained), False
+
+
 def _merge_artifacts(
     source: RecoveredArtifacts,
     selected: RecoveredArtifacts,
@@ -514,6 +541,8 @@ def _merge_artifacts(
             chunk.text,
         )
     )
+    bounded_text_chunks, text_was_truncated = _bounded_text_chunks(text_chunks)
+    text_chunks = list(bounded_text_chunks)
     text = "".join(chunk.text for chunk in text_chunks)
     text_ranges = _merge_ranges(
         [source_range for chunk in text_chunks for source_range in chunk.source_ranges]
@@ -526,6 +555,8 @@ def _merge_artifacts(
             seen.add(key)
             images.append(image)
     warnings = _deduplicate([*source.warnings, *selected.warnings])
+    if text_was_truncated:
+        warnings = _deduplicate([*warnings, "text_union_truncated"])
     return RecoveredArtifacts(text, tuple(images), warnings, text_ranges, tuple(text_chunks))
 
 
