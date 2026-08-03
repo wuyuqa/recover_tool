@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -20,6 +21,18 @@ from tests.builders.pdf import minimal_pdf
 
 def _damaged_jpeg() -> bytes:
     return baseline_jpeg(size=(16, 16), color=(10, 20, 30))[2:-2]
+
+
+def _multipart_eml_with_jpeg() -> bytes:
+    encoded = base64.b64encode(baseline_jpeg(size=(2, 2)))
+    wrapped = b"\r\n".join(encoded[index : index + 76] for index in range(0, len(encoded), 76))
+    return multipart_eml().replace(
+        b"Content-Type: application/octet-stream\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        b"QUJDRA==",
+        b"Content-Type: image/jpeg\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n" + wrapped,
+    )
 
 
 def _slow_single_worker(*args, **kwargs) -> None:
@@ -167,6 +180,39 @@ def test_pipeline_integrates_pdf_and_eml_repair_modules(
     assert outcome.output_path is not None
     assert outcome.output_path.suffix == extension
     assert outcome.selected_sha256 is not None
+
+
+def test_pipeline_publishes_eml_text_and_jpeg_artifacts(tmp_path: Path) -> None:
+    source = tmp_path / "mail"
+    source.write_bytes(_multipart_eml_with_jpeg())
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+
+    assert outcome.output_path is not None
+    assert [path.name for path in outcome.artifact_paths] == ["mail.txt", "mail-1.jpg"]
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+    assert audit["artifacts"][0]["kind"] == "text"
+    assert audit["artifacts"][1]["source_ranges"]
+
+
+def test_pipeline_publishes_source_artifacts_without_accepted_eml_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "mail"
+    source.write_bytes(_multipart_eml_with_jpeg())
+    destinations = pipeline._reserve_destinations((source,), tmp_path / "output", tmp_path / "output")
+    monkeypatch.setattr(pipeline, "rank_candidates", lambda source_validation, candidates: ())
+
+    result = pipeline._recover_one_impl(
+        source,
+        destinations[source],
+        RecoveryConfig(per_file_seconds=20),
+        time.monotonic() + 20,
+    )
+    outcome = pipeline._finalize_worker_result(result, destinations[source])
+
+    assert outcome.output_path is None
+    assert [path.name for path in outcome.artifact_paths] == ["mail.txt", "mail-1.jpg"]
 
 
 def test_unknown_and_oversized_sources_still_write_audits(tmp_path: Path):
@@ -423,6 +469,8 @@ def test_zero_budget_audit_retains_source_metadata_and_detection(tmp_path: Path)
     assert audit["detection"]["scores"]["JPEG"] > 0.7
     assert audit["detection"]["evidence"]
     assert "per_file_deadline_exceeded" in audit["warnings"]
+
+
 
 
 def test_escalated_final_unknown_audit_retains_diagnostics_and_candidates(tmp_path: Path):

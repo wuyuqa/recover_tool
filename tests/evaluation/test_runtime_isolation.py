@@ -5,6 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from recover_tool.formats.eml.extract import extract_eml_artifacts
+from recover_tool.formats.eml.parse import parse_eml
+from tests.builders.eml import multipart_eml
+
 
 def find_evaluation_imports(path: Path, source_root: Path) -> bool:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -78,3 +82,23 @@ def test_isolation_guard_rejects_all_evaluation_import_routes(
     path.write_text(source, encoding="utf-8")
 
     assert find_evaluation_imports(path, source_root)
+
+
+def test_runtime_artifact_generation_cannot_read_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    original_read_bytes = Path.read_bytes
+
+    def deny_reference_reads(path: Path) -> bytes:
+        if path.is_relative_to(reference):
+            raise AssertionError("runtime artifact generation read reference data")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", deny_reference_reads)
+    source = multipart_eml()
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text

@@ -14,6 +14,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from recover_tool.core.audit import serialize_audit, write_audit_new
+from recover_tool.core.artifacts import publish_artifacts_new
 from recover_tool.core.candidates import rank_candidates
 from recover_tool.core.io import atomic_move_new, atomic_publish_new, read_source
 from recover_tool.core.model import (
@@ -25,6 +26,8 @@ from recover_tool.core.model import (
     FileType,
     FormatEvidence,
     PatchPlan,
+    RecoveredArtifact,
+    RecoveredArtifacts,
     ValidationResult,
 )
 from recover_tool.core.patches import apply_patch_plan
@@ -35,11 +38,13 @@ from recover_tool.detection.fusion import (
     fuse_evidence,
 )
 from recover_tool.formats.eml.detect import detect_eml
+from recover_tool.formats.eml.extract import extract_eml_artifacts
 from recover_tool.formats.eml.parse import parse_eml
 from recover_tool.formats.eml.repair import diagnose_eml, generate_eml_plans
 from recover_tool.formats.jpeg.detect import detect_jpeg
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.repair import diagnose_jpeg, generate_hard_jpeg_plans
+from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 from recover_tool.formats.pdf.detect import detect_pdf
 from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.repair import diagnose_pdf, generate_pdf_plans
@@ -84,6 +89,7 @@ class RecoveryOutcome:
     audit_path: Path
     selected_sha256: str | None
     warnings: tuple[str, ...]
+    artifact_paths: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +119,7 @@ class _WorkerResult:
     outcome: RecoveryOutcome
     audit_json: str
     staging_path: Path | None
+    artifacts: RecoveredArtifacts = RecoveredArtifacts("", ())
 
 
 @dataclass(slots=True)
@@ -339,6 +346,69 @@ def _diagnose_and_plan(
     return (), ()
 
 
+def _parse_structure(data: bytes, file_type: FileType) -> Any:
+    if file_type is FileType.JPEG:
+        return parse_jpeg(data)
+    if file_type is FileType.PDF:
+        return parse_pdf(data)
+    if file_type is FileType.EML:
+        return parse_eml(data)
+    return None
+
+
+def _extract_artifacts(
+    data: bytes,
+    file_type: FileType,
+    structure: Any,
+) -> RecoveredArtifacts:
+    if file_type is FileType.EML:
+        return extract_eml_artifacts(data, structure)
+    if file_type is FileType.PDF:
+        try:
+            from recover_tool.formats.pdf.extract import extract_pdf_artifacts
+        except ModuleNotFoundError as error:
+            if error.name == "recover_tool.formats.pdf.extract":
+                return RecoveredArtifacts("", ())
+            raise
+        return extract_pdf_artifacts(data, structure)
+    if file_type is FileType.JPEG and validate_jpeg_bytes(data).loadable:
+        return RecoveredArtifacts(
+            "",
+            (RecoveredArtifact("image", data, "image/jpeg", ((0, len(data)),)),),
+        )
+    return RecoveredArtifacts("", ())
+
+
+def _artifact_audit_records(
+    artifacts: RecoveredArtifacts,
+    artifact_paths: tuple[Path, ...] = (),
+) -> tuple[dict[str, Any], ...]:
+    paths_by_suffix = {path.suffix.lower(): path for path in artifact_paths}
+    records: list[dict[str, Any]] = []
+    text_path = paths_by_suffix.get(".txt")
+    if text_path is not None:
+        records.append(
+            {
+                "kind": "text",
+                "media_type": "text/plain",
+                "path": text_path.name,
+                "source_ranges": (),
+            }
+        )
+    image_paths = (path for path in artifact_paths if path.suffix.lower() == ".jpg")
+    for image, path in zip(artifacts.images, image_paths):
+        records.append(
+            {
+                "kind": image.kind,
+                "media_type": image.media_type,
+                "path": path.name,
+                "source_ranges": image.source_ranges,
+                "warnings": image.warnings,
+            }
+        )
+    return tuple(records)
+
+
 class _PipelineAdapter(DiagnosticAdapter):
     def __init__(
         self,
@@ -420,6 +490,7 @@ def _audit_payload(
     output_path: Path | None,
     selected_sha256: str | None,
     warnings: tuple[str, ...],
+    artifacts: tuple[dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
     return {
         "schema_version": 1,
@@ -433,6 +504,7 @@ def _audit_payload(
         "selected": selected,
         "output_path": output_path,
         "selected_sha256": selected_sha256,
+        "artifacts": artifacts,
         "warnings": warnings,
     }
 
@@ -718,6 +790,13 @@ def _recover_one_impl(
                 None,
             )
 
+        source_artifacts = RecoveredArtifacts("", ())
+        try:
+            structure = _parse_structure(artifact.data, final_type)
+            source_artifacts = _extract_artifacts(artifact.data, final_type, structure)
+        except Exception as error:
+            warnings.append(f"artifact_extract_error:{type(error).__name__}")
+
         adapter = adapters[final_type]
         source_validation = adapter.validate_source(artifact.data)
         source_validations[final_type] = source_validation
@@ -820,7 +899,7 @@ def _recover_one_impl(
             selected_sha256,
             _deduplicate(warnings),
         )
-        return _WorkerResult(outcome, serialize_audit(payload), staging_path)
+        return _WorkerResult(outcome, serialize_audit(payload), staging_path, source_artifacts)
     except Exception as error:
         return _worker_failure(
             source_path,
@@ -922,6 +1001,25 @@ def _finalize_worker_result(
                 outcome,
                 warnings=_deduplicate([*outcome.warnings, *cleanup_warnings]),
             )
+    try:
+        artifact_paths, artifact_warnings = publish_artifacts_new(
+            destinations.jpeg_path.parent,
+            destinations.jpeg_path.stem,
+            result.artifacts,
+        )
+        outcome = replace(
+            outcome,
+            artifact_paths=artifact_paths,
+            warnings=_deduplicate([*outcome.warnings, *artifact_warnings]),
+        )
+    except Exception as error:
+        outcome = replace(
+            outcome,
+            warnings=_deduplicate(
+                [*outcome.warnings, f"artifact_publish_error:{type(error).__name__}"]
+            ),
+        )
+    payload["artifacts"] = _artifact_audit_records(result.artifacts, outcome.artifact_paths)
     return _write_final_audit(outcome, payload)
 
 
