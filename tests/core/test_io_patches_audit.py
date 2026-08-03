@@ -9,7 +9,7 @@ from threading import Barrier
 
 import pytest
 
-from recover_tool.core.audit import evidence_bytes, write_audit
+from recover_tool.core.audit import evidence_bytes, serialize_audit, write_audit
 from recover_tool.core.io import atomic_move_new, atomic_publish, atomic_publish_new, read_source
 from recover_tool.core.model import (
     CandidateResult,
@@ -234,7 +234,7 @@ def test_audit_serialization_is_deterministic_and_contains_core_records(tmp_path
     assert decoded["detection"]["selected"] == "JPEG"
     assert decoded["detection"]["scores"] == {"JPEG": 0.9}
     assert decoded["issues"][0]["precision"] == "exact"
-    assert decoded["candidates"][0]["output_path"] == str(candidate.output_path)
+    assert decoded["candidates"][0]["output_path"] == candidate.output_path.name
     assert decoded["evidence"]["bytes"] == "ff"
     assert set(decoded) == {
         "source_sha256",
@@ -287,3 +287,12 @@ def test_audit_rejects_mapping_keys_that_collide_after_normalization(tmp_path: P
             tmp_path / "audit.json",
             {"scores": CollidingScores()},
         )
+
+
+def test_audit_serializes_only_stable_artifact_names() -> None:
+    payload = serialize_audit(
+        {"artifacts": [{"path": Path("candidate-0-1.jpg"), "kind": "image"}]}
+    )
+
+    assert "candidate-0-1.jpg" in payload
+    assert "recover-tool-" not in payload

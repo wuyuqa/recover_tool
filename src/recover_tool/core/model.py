@@ -104,6 +104,22 @@ class ValidationResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RecoveredArtifact:
+    kind: str
+    data: bytes
+    media_type: str | None
+    source_ranges: tuple[tuple[int, int], ...]
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveredArtifacts:
+    text: str
+    images: tuple[RecoveredArtifact, ...]
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateResult:
     plan: PatchPlan
     output_path: Path

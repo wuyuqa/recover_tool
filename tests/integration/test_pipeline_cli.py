@@ -286,7 +286,7 @@ def test_staging_unlink_failure_cannot_reclassify_committed_output(
     audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
 
     assert outcome.output_path is not None and outcome.output_path.is_file()
-    assert audit["output_path"] == str(outcome.output_path)
+    assert audit["output_path"] == outcome.output_path.name
     assert audit["selected"] is not None
     assert not any((tmp_path / "output").glob("*.stage"))
     assert "staging_cleanup_error:PermissionError" not in outcome.warnings

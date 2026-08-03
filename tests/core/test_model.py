@@ -1,7 +1,9 @@
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
 
+from recover_tool.core.artifacts import publish_artifacts_new
 from recover_tool.core.model import (
     DecisionState,
     Evidence,
@@ -10,6 +12,8 @@ from recover_tool.core.model import (
     PatchOp,
     PatchOpKind,
     PatchPlan,
+    RecoveredArtifact,
+    RecoveredArtifacts,
 )
 
 
@@ -25,3 +29,52 @@ def test_contracts_are_immutable_and_type_names_are_stable():
 def test_patch_plan_rejects_negative_offsets():
     with pytest.raises(ValueError, match="offset"):
         PatchPlan("bad", (PatchOp(PatchOpKind.INSERT, -1, 0, b"x", "bad"),), (), 1.0)
+
+
+def test_artifact_publication_writes_text_and_numbered_jpegs_without_overwrite(
+    tmp_path: Path,
+) -> None:
+    artifacts = RecoveredArtifacts(
+        text="body text\n",
+        images=(RecoveredArtifact("image", b"\xff\xd8x\xff\xd9", "image/jpeg", ((4, 9),)),),
+    )
+    (tmp_path / "mail.txt").write_text("existing", encoding="ascii")
+
+    paths, warnings = publish_artifacts_new(tmp_path, "mail", artifacts)
+
+    assert [path.name for path in paths] == ["mail-1.txt", "mail-1-1.jpg"]
+    assert paths[0].read_text(encoding="utf-8") == "body text\n"
+    assert paths[1].read_bytes() == b"\xff\xd8x\xff\xd9"
+    assert warnings == ()
+
+
+def test_artifact_publication_omits_invalid_deduplicated_and_oversized_images(
+    tmp_path: Path,
+) -> None:
+    good = RecoveredArtifact("image", b"\xff\xd8x\xff\xd9", "image/jpeg", ((0, 5),))
+    artifacts = RecoveredArtifacts(
+        text="",
+        images=(
+            good,
+            good,
+            RecoveredArtifact("text", b"ignored", "image/jpeg", ((0, 7),)),
+            RecoveredArtifact("image", b"ignored", "image/png", ((0, 7),)),
+            RecoveredArtifact("image", b"ignored", "image/jpeg", ((3, 2),)),
+            RecoveredArtifact("image", b"x" * (64 * 1024 * 1024 + 1), "image/jpeg", ((0, 1),)),
+        ),
+    )
+
+    paths, warnings = publish_artifacts_new(tmp_path, "mail", artifacts)
+
+    assert [path.name for path in paths] == ["mail-1.jpg"]
+    assert paths[0].read_bytes() == good.data
+    assert warnings == ("image artifact exceeds 64 MiB and was omitted",)
+
+
+def test_artifact_publication_omits_oversized_text(tmp_path: Path) -> None:
+    artifacts = RecoveredArtifacts(text="x" * (4 * 1024 * 1024 + 1), images=())
+
+    paths, warnings = publish_artifacts_new(tmp_path, "mail", artifacts)
+
+    assert paths == ()
+    assert warnings == ("text artifact exceeds 4 MiB and was omitted",)

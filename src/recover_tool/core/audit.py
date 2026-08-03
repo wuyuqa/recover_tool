@@ -26,7 +26,7 @@ def _serialize(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, Path):
-        return str(value)
+        return value.name
     if isinstance(value, AuditEvidenceBytes):
         return value.data.hex()
     if isinstance(value, bytes):
