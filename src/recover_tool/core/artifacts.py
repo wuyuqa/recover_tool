@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from recover_tool.core.io import atomic_move_new
 from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts
+from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 
 _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _MAX_IMAGE_BYTES = 64 * 1024 * 1024
@@ -23,7 +24,9 @@ def _has_valid_source_ranges(artifact: RecoveredArtifact) -> bool:
         isinstance(source_range, tuple)
         and len(source_range) == 2
         and isinstance(source_range[0], int)
+        and not isinstance(source_range[0], bool)
         and isinstance(source_range[1], int)
+        and not isinstance(source_range[1], bool)
         and source_range[0] >= 0
         and source_range[0] < source_range[1]
         for source_range in artifact.source_ranges
@@ -45,6 +48,8 @@ def _validated_images(
             continue
         if len(artifact.data) > _MAX_IMAGE_BYTES:
             warnings.append("image artifact exceeds 64 MiB and was omitted")
+            continue
+        if not validate_jpeg_bytes(artifact.data).loadable:
             continue
         key = (artifact.data, artifact.media_type)
         if key not in seen:
