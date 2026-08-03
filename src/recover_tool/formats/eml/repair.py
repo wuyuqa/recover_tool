@@ -703,6 +703,30 @@ def _declared_leaf_payloads(data: bytes, structure: EmlStructure) -> tuple[tuple
     return tuple(payloads)
 
 
+def _strict_payload_contract(raw: bytes, encoding: bytes) -> tuple[tuple[bytes, bytes], ...]:
+    decoded, warning = strict_transfer_decode(raw, encoding)
+    return () if decoded is None or warning is not None else ((encoding, decoded),)
+
+
+def _strict_merged_transfer_contract(raw: bytes, encoding: bytes) -> tuple[tuple[bytes, bytes], ...]:
+    if encoding == b"base64":
+        return _strict_payload_contract(raw, encoding)
+    wraps = _quoted_printable_soft_wrap_operations(raw, ((0, len(raw)),))
+    wrapped = apply_patch_plan(raw, _plan("eml.strict_qp_contract", list(wraps), (), len(raw)))
+    return _strict_payload_contract(wrapped, encoding)
+
+
+def _contains_payloads(parsed_payloads: tuple[tuple[bytes, bytes | None], ...], expected_payloads: tuple[tuple[bytes, bytes], ...]) -> bool:
+    cursor = 0
+    for expected in expected_payloads:
+        while cursor < len(parsed_payloads) and parsed_payloads[cursor] != expected:
+            cursor += 1
+        if cursor == len(parsed_payloads):
+            return False
+        cursor += 1
+    return True
+
+
 def _reparsed_valid_plan(
     data: bytes,
     structure: EmlStructure,
@@ -732,18 +756,10 @@ def _reparsed_valid_plan(
         for part in parser_leaves
         if part.get("Content-Transfer-Encoding") is not None
     )
-    if expected_leaf_payloads is not None:
-        if parsed_payloads != expected_leaf_payloads:
-            return None
-    else:
-        expected_payloads = _declared_leaf_payloads(data, structure)
-        cursor = 0
-        for expected in expected_payloads:
-            while cursor < len(parsed_payloads) and parsed_payloads[cursor] != expected:
-                cursor += 1
-            if cursor == len(parsed_payloads):
-                return None
-            cursor += 1
+    if not _contains_payloads(parsed_payloads, _declared_leaf_payloads(data, structure)):
+        return None
+    if expected_leaf_payloads is not None and not _contains_payloads(parsed_payloads, expected_leaf_payloads):
+        return None
     analysis = analyze_eml_bytes(repaired)
     if not analysis.readable or analysis.warnings:
         return None
@@ -793,14 +809,17 @@ def _merged_transfer_body_plan(data: bytes, structure: EmlStructure) -> PatchPla
     detail = _merged_transfer_header_detail(data, structure.parts[0])
     if detail is None:
         return None
-    offset, _, _ = detail
+    offset, end, transfer_token = detail
+    expected_payloads = _strict_merged_transfer_contract(data[offset:end], transfer_token)
+    if not expected_payloads:
+        return None
     plan = _plan(
         "eml.separate_merged_transfer_body",
         [PatchOp(PatchOpKind.INSERT, offset, 0, b"\r\n\r\n", "separate a recognized transfer token from strict-valid encoded bytes")],
         ("the encoded suffix is strict-valid for the recognized transfer token",),
         len(data),
     )
-    return _reparsed_valid_plan(data, structure, plan)
+    return _reparsed_valid_plan(data, structure, plan, expected_payloads)
 
 
 def _truncated_content_type_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
@@ -822,6 +841,9 @@ def _truncated_content_type_plan(data: bytes, structure: EmlStructure) -> PatchP
     if not _coherent_base64(payload):
         return None
     content_type = _attachment_type(payload)
+    expected_payloads = _strict_payload_contract(payload, b"base64")
+    if not expected_payloads:
+        return None
     replacement = b"Content-Type: " + content_type + b"\r\nContent-Transfer-Encoding: base64"
     plan = _plan(
         "eml.reconstruct_truncated_content_type",
@@ -829,7 +851,7 @@ def _truncated_content_type_plan(data: bytes, structure: EmlStructure) -> PatchP
         ("the Content-Type fragment, strict Base64 body, and decoded signature agree",),
         len(data),
     )
-    return _reparsed_valid_plan(data, structure, plan)
+    return _reparsed_valid_plan(data, structure, plan, expected_payloads)
 
 
 def _unbounded_encoded_blocks(data: bytes) -> tuple[tuple[bytes, int, int, bytes], ...]:
@@ -938,6 +960,7 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
         return () if validated is None else (validated,)
     operations: list[PatchOp] = []
     assumptions: list[str] = []
+    intended_payloads: list[tuple[bytes, bytes]] = []
     header_offset = _header_insert_offset(root)
 
     # A file beginning with repeated delimiters and coherent child parts has
@@ -1041,9 +1064,11 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
         if coherent_base64:
             operations.append(PatchOp(PatchOpKind.INSERT, insertion, 0, b"Content-Transfer-Encoding: base64\r\n", "declare coherent Base64 transfer syntax"))
             assumptions.append("Base64 alphabet, padding, and encoded line widths are coherent")
+            intended_payloads.extend(_strict_payload_contract(body, b"base64"))
         elif _coherent_quoted_printable(body):
             operations.append(PatchOp(PatchOpKind.INSERT, insertion, 0, b"Content-Transfer-Encoding: quoted-printable\r\n", "declare coherent quoted-printable transfer syntax"))
             assumptions.append("quoted-printable escapes and soft line breaks are coherent")
+            intended_payloads.extend(_strict_payload_contract(body, b"quoted-printable"))
 
     plans: list[PatchPlan] = []
     suffix_plan = _partial_suffix_plan(data, structure)
@@ -1054,5 +1079,5 @@ def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan,
     return tuple(
         validated
         for plan in plans
-        if (validated := _reparsed_valid_plan(data, structure, plan)) is not None
+        if (validated := _reparsed_valid_plan(data, structure, plan, tuple(intended_payloads) if intended_payloads else None)) is not None
     )[:_MAX_PLANS]

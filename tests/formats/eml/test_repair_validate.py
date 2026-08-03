@@ -84,6 +84,38 @@ def test_truncated_content_type_reconstruction_never_guesses_base64_alphabet_byt
     assert generate_eml_plans(source, parse_eml(source)) == ()
 
 
+@pytest.mark.parametrize(("source", "plan_name", "decoded_payload"), [
+    (b"From: a@test\r\nContent-Transfer-Encoding: base64QUJDRA==\r\n", "eml.separate_merged_transfer_body", b"ABCD"),
+    (b"From: a@test\r\nContent-Ty\r\n\r\nQUJDRA==\r\n", "eml.reconstruct_truncated_content_type", b"ABCD"),
+    (b"From: a@test\r\nSubject: sample\r\n\r\nQUJDRA==\r\n", "eml.header_and_transfer_repair", b"ABCD"),
+])
+def test_transfer_leaf_repairs_pass_explicit_source_decoded_payload_contracts(monkeypatch, source: bytes, plan_name: str, decoded_payload: bytes) -> None:
+    seen: list[tuple[str, tuple[tuple[bytes, bytes], ...] | None]] = []
+    original = eml_repair._reparsed_valid_plan
+
+    def validate(data, structure, plan, expected_leaf_payloads=None):
+        seen.append((plan.name, expected_leaf_payloads))
+        return original(data, structure, plan, expected_leaf_payloads)
+
+    monkeypatch.setattr(eml_repair, "_reparsed_valid_plan", validate)
+    plan = generate_eml_plans(source, parse_eml(source))[0]
+    repaired = apply_patch_plan(source, plan)
+    payloads = [part.get_payload(decode=True) for part in BytesParser(policy=policy.default).parsebytes(repaired).walk() if part.get("Content-Transfer-Encoding") == "base64"]
+
+    assert plan.name == plan_name
+    assert (plan_name, ((b"base64", decoded_payload),)) in seen
+    assert payloads == [decoded_payload]
+
+
+def test_explicit_transfer_leaf_payload_mismatch_rejects_an_otherwise_valid_plan() -> None:
+    source = b"From: a@test\r\nContent-Transfer-Encoding: base64QUJDRA==\r\n"
+    structure = parse_eml(source)
+    plan = eml_repair._merged_transfer_body_plan(source, structure)
+
+    assert plan is not None
+    assert eml_repair._reparsed_valid_plan(source, structure, plan, ((b"base64", b"mismatch"),)) is None
+
+
 def test_missing_separator_and_mime_version_are_repaired_without_body_change(tmp_path):
     clean = multipart_eml().replace(b"Hello=20world", b"body remains exact")
     damaged = clean.replace(b"MIME-Version: 1.0\r\n", b"").replace(b"\r\n\r\n", b"", 1)
