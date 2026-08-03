@@ -46,6 +46,38 @@ def test_multipart_rewrap_uses_source_derived_new_boundary_and_never_guesses_pay
     assert b"QUJDRA==" in repaired and b"RUZHSA==" in repaired
 
 
+def test_multipart_rewrap_preserves_mixed_body_segments_and_decoded_payloads() -> None:
+    source = (
+        b"From: a@test\r\n\r\n"
+        b"preamble\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        b"QUJDRA==\r\n"
+        b"inter-block\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        b"RUZHSA==\r\n"
+        b"tail!\r\n"
+    )
+    structure = parse_eml(source)
+    repaired = apply_patch_plan(source, generate_eml_plans(source, structure)[0])
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+    leaves = [part for part in message.walk() if not part.is_multipart()]
+    decoded = [part.get_payload(decode=True) for part in message.walk() if part.get("Content-Transfer-Encoding") == "base64"]
+    preserved_body = b"".join(part.get_payload(decode=False).encode("ascii") for part in leaves)
+
+    assert b"preamble\r\nContent-Transfer-Encoding: base64\r\n\r\n" in repaired
+    assert b"inter-block\r\nContent-Transfer-Encoding: base64\r\n\r\n" in repaired
+    assert b"tail!\r\n" in repaired
+    assert preserved_body == source[structure.body_offset :]
+    assert decoded == [b"ABCD", b"EFGH"]
+    assert analyze_eml_bytes(repaired).readable
+
+
+def test_standalone_mime_version_repair_is_suppressed_without_structural_improvement() -> None:
+    source = b"Content-Type: text/plain\r\n\r\nbody\r\n"
+
+    assert generate_eml_plans(source, parse_eml(source)) == ()
+
+
 def test_truncated_content_type_reconstruction_never_guesses_base64_alphabet_bytes() -> None:
     source = b"From: a@test\r\nContent-Ty\r\n\r\nQUJD?A==\r\n"
 
@@ -136,7 +168,7 @@ def test_valid_short_base64_wrapping_is_not_diagnosed_as_missing_content():
     assert generate_eml_plans(source, structure) == ()
 
 
-def test_evidenced_base64_gap_marks_original_partial_and_separates_suffix_without_guessing():
+def test_evidenced_base64_gap_is_not_repaired_when_the_original_leaf_remains_structurally_damaged():
     payload = bytes(range(256)) * 2
     encoded = base64.b64encode(payload)
     lines = [encoded[index : index + 76] for index in range(0, len(encoded), 76)]
@@ -155,19 +187,10 @@ def test_evidenced_base64_gap_marks_original_partial_and_separates_suffix_withou
     )
 
     issues = diagnose_eml(source, parse_eml(source))
-    plan = generate_eml_plans(source, parse_eml(source))[0]
-    repaired = apply_patch_plan(source, plan)
-    message = BytesParser(policy=policy.default).parsebytes(repaired)
-    parts = list(message.iter_parts())
 
     assert any(issue.category == "eml.base64_content_gap" for issue in issues)
-    assert not any(removed in operation.data for operation in plan.operations)
-    assert parts[0].get_content_disposition() == "attachment"
-    assert parts[0].get_params(header="content-disposition")[1] == ("x-recovery-status", "partial")
-    assert b"x-recovery-status=partial" in repaired
-    assert parts[1].get_content_disposition() == "attachment"
-    assert parts[1].get_params(header="content-disposition")[1] == ("x-recovery-status", "partial")
-    assert parts[1].get_payload(decode=False).encode("ascii") == b"\r\n".join(damaged_lines[3:])
+    assert removed not in source
+    assert generate_eml_plans(source, parse_eml(source)) == ()
 
 
 def test_validator_reports_strict_metrics_and_rejects_invalid_base64(tmp_path):
