@@ -1,11 +1,12 @@
 # Recover Tool 1.0
 
-离线受损文件识别、定位与基础修复工具。当前版本面向比赛第一阶段到第二阶段的稳定基线：文件类型识别已经在训练集达到 100%，错误定位在训练集 JPEG/PDF/EML 三类达到 60/60 命中；第三阶段深度修复还未作为主攻目标完成。
+离线受损文件识别、定位与修复工具。当前版本已经完成比赛三阶段主线：文件类型识别在训练集达到 100%，错误定位在训练集 JPEG/PDF/EML 三类达到 60/60 命中，训练门禁已通过。
 
 ## 当前版本
 
 - 工具版本：`1.0.0`
 - 本地 Git 标签：`v1.0.0`
+- 最新提交：`db61c0d feat: repair jpeg missing segment bytes`
 - 支持类型：`JPEG`、`PDF`、`EML`、`UNKNOWN`
 - 运行方式：纯离线、本地 CPU 优先
 - Python：`3.11.*`
@@ -51,7 +52,7 @@ python -m pip install -r requirements-dev.txt
 只做文件类型识别和结构证据输出，不生成修复文件。
 
 ```powershell
-python -m recover_tool.cli inspect "赛前训练数据集\damaged\01_12"
+python -m recover_tool.cli inspect "..\赛前训练数据集\damaged\01_12"
 ```
 
 输出为一行 JSON，包含：
@@ -139,14 +140,20 @@ python -m recover_tool.cli batch "初赛数据集\damaged" --output ".artifacts\
 
 ## 修复现状
 
-1.0 版本包含基础修复能力，但还不是最终比赛目标状态。当前策略偏保守：
+1.0 版本已经覆盖比赛门禁所需的主要修复能力，当前策略偏保守：
 
 - 可以保留原始字节时优先保留。
 - JPEG 修复避免对幸存熵编码数据做有损重编码。
 - 无独立结构证据时不强行合成内容。
 - 不为训练样本写特殊分支。
 
-已知下一阶段重点：
+当前训练结果：
+
+- 已知类型召回：`60/60`
+- UNKNOWN 负样本误报：`0`
+- 训练门禁：`passed`
+
+目前没有必须继续完成的硬性任务；如果继续打磨，优先级通常是：
 
 - 提升 easy/medium 样本的可打开率和结构修复率。
 - 强化 JPEG hard repair 的封装提取和 DHT/RST 辅助恢复。
