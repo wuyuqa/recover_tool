@@ -52,11 +52,19 @@ def pixel_match(reference_path: Path, recovered_path: Path) -> float:
         return matching_channels / (width * height * 3)
 
 
-def _image_match_rate(
+def _canonical_path_key(path: Path) -> str:
+    return str(path.resolve()).replace("\\", "/").casefold()
+
+
+def _maximum_weight_image_matching(
     reference_images: tuple[Path, ...], candidate_images: tuple[Path, ...]
-) -> float:
+) -> tuple[float, tuple[tuple[Path, Path | None], ...]]:
+    """Return the maximum pixel-match score with lexical artifact tie-breaking."""
     if not reference_images:
-        return 0.0
+        return 0.0, ()
+
+    reference_images = tuple(sorted(reference_images, key=_canonical_path_key))
+    candidate_images = tuple(sorted(candidate_images, key=_canonical_path_key))
 
     scores: tuple[tuple[float, ...], ...] = tuple(
         tuple(
@@ -91,7 +99,20 @@ def _image_match_rate(
                 best_assignment = assignment
         return best_score, best_assignment
 
-    score, _ = best_match(0, frozenset())
+    score, assignment = best_match(0, frozenset())
+    pairs = tuple(
+        (reference_path, candidate_images[candidate_index] if candidate_index < candidate_count else None)
+        for reference_path, candidate_index in zip(reference_images, assignment)
+    )
+    return score, pairs
+
+
+def _image_match_rate(
+    reference_images: tuple[Path, ...], candidate_images: tuple[Path, ...]
+) -> float:
+    if not reference_images:
+        return 0.0
+    score, _ = _maximum_weight_image_matching(reference_images, candidate_images)
     return score / len(reference_images)
 
 
@@ -107,13 +128,19 @@ def weighted_content_score(
     candidate_text: str,
     reference_images: tuple[Path, ...],
     candidate_images: tuple[Path, ...],
+    *,
+    reference_text_bytes: int | None = None,
 ) -> tuple[float, float, float, float]:
     """Score text and image artifacts with reference-payload weighting."""
     text_rate = normalized_lcs(
         normalized_text_payload(reference_text), normalized_text_payload(candidate_text)
     )
     image_rate = _image_match_rate(reference_images, candidate_images)
-    text_bytes = len(reference_text.encode("utf-8"))
+    text_bytes = (
+        len(reference_text.encode("utf-8"))
+        if reference_text_bytes is None
+        else reference_text_bytes
+    )
     image_bytes = sum(path.stat().st_size for path in reference_images)
     if reference_text and not reference_images:
         text_weight = 1.0

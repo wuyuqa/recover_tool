@@ -261,7 +261,19 @@ def _artifact_text(paths: tuple[Path, ...]) -> str:
             chunks.append(path.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             continue
-    return "\n".join(chunks)
+    return "".join(chunks)
+
+
+def _artifact_text_bytes(paths: tuple[Path, ...]) -> int:
+    total = 0
+    for path in paths:
+        if path.suffix.lower() != ".txt":
+            continue
+        try:
+            total += path.stat().st_size
+        except OSError:
+            continue
+    return total
 
 
 def _artifact_images(paths: tuple[Path, ...]) -> tuple[Path, ...]:
@@ -386,12 +398,14 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
             candidate_images = _artifact_images(artifact_paths)
             if pair.file_type is FileType.JPEG:
                 reference_text = ""
+                reference_text_bytes = 0
                 reference_images = (pair.reference_path,)
                 container_pixel_rate: float | None = _jpeg_container_pixel_match(
                     pair.reference_path, candidate_path
                 )
             else:
                 reference_text = _artifact_text(pair.reference_text_paths)
+                reference_text_bytes = _artifact_text_bytes(pair.reference_text_paths)
                 reference_images = pair.reference_image_paths
                 container_pixel_rate = None
             composite_rate, text_rate, image_rate, text_weight = weighted_content_score(
@@ -399,6 +413,7 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
                 candidate_text,
                 reference_images,
                 candidate_images,
+                reference_text_bytes=reference_text_bytes,
             )
             type_score = 100.0 / max(1, len(pairs)) if correct else 0.0
             repair_success = validation.loadable and (

@@ -206,3 +206,42 @@ def test_weighted_content_score_uses_best_distinct_image_pairs(tmp_path: Path) -
     assert text == 0.0
     assert image == pytest.approx(1.0)
     assert weight == 0.0
+
+
+def test_reference_text_weight_uses_exact_multi_file_payload_bytes(tmp_path: Path) -> None:
+    from recover_tool.evaluation.gate import _artifact_text, _artifact_text_bytes
+
+    text_paths = (tmp_path / "reference-1.txt", tmp_path / "reference-2.txt")
+    text_paths[0].write_bytes(b"a")
+    text_paths[1].write_bytes(b"b")
+    image = tmp_path / "reference-1.jpg"
+    Image.new("RGB", (1, 1), (10, 20, 30)).save(image)
+
+    reference_text = _artifact_text(text_paths)
+    reference_bytes = _artifact_text_bytes(text_paths)
+    _, _, _, weight = metrics.weighted_content_score(
+        reference_text,
+        "",
+        (image,),
+        (),
+        reference_text_bytes=reference_bytes,
+    )
+
+    assert reference_text == "ab"
+    assert reference_bytes == 2
+    assert weight == pytest.approx(2 / (2 + image.stat().st_size))
+
+
+def test_image_matching_uses_lexical_artifact_path_tie_break(tmp_path: Path) -> None:
+    references = (tmp_path / "reference-2.jpg", tmp_path / "reference-1.jpg")
+    candidates = (tmp_path / "candidate-2.jpg", tmp_path / "candidate-10.jpg")
+    for path in (*references, *candidates):
+        Image.new("RGB", (1, 1), (10, 20, 30)).save(path)
+
+    score, pairs = metrics._maximum_weight_image_matching(references, candidates)
+
+    assert score == pytest.approx(2.0)
+    assert [(reference.name, candidate.name if candidate else None) for reference, candidate in pairs] == [
+        ("reference-1.jpg", "candidate-10.jpg"),
+        ("reference-2.jpg", "candidate-2.jpg"),
+    ]
