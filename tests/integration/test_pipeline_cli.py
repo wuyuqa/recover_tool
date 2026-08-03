@@ -234,6 +234,46 @@ def test_worker_progress_records_staged_artifact_basenames(tmp_path: Path) -> No
     assert destinations[source].artifact_staging_dir.is_dir()
 
 
+def test_worker_failure_publishes_already_staged_source_artifacts(tmp_path: Path) -> None:
+    source = tmp_path / "mail"
+    source.write_bytes(_multipart_eml_with_jpeg())
+    destinations = pipeline._reserve_destinations((source,), tmp_path / "output", tmp_path / "output")
+    result = pipeline._recover_one_impl(
+        source, destinations[source], RecoveryConfig(per_file_seconds=20), time.monotonic() + 20
+    )
+
+    failed = pipeline._worker_failure(
+        source,
+        destinations[source],
+        "per_file_deadline_exceeded",
+        result.audit_json,
+        result.staged_artifacts,
+    )
+    outcome = pipeline._finalize_worker_result(failed, destinations[source])
+
+    assert outcome.output_path is None
+    assert [path.name for path in outcome.artifact_paths] == ["mail.txt", "mail-1.jpg"]
+
+
+def test_artifact_publish_exception_clears_staged_audit_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "mail"
+    source.write_bytes(_multipart_eml_with_jpeg())
+    destinations = pipeline._reserve_destinations((source,), tmp_path / "output", tmp_path / "output")
+    result = pipeline._recover_one_impl(
+        source, destinations[source], RecoveryConfig(per_file_seconds=20), time.monotonic() + 20
+    )
+    monkeypatch.setattr(pipeline, "publish_staged_artifacts_new", lambda *args: (_ for _ in ()).throw(OSError()))
+
+    outcome = pipeline._finalize_worker_result(result, destinations[source])
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert outcome.artifact_paths == ()
+    assert audit["artifacts"] == []
+    assert "artifact_publish_error:OSError" in outcome.warnings
+
+
 def test_unknown_and_oversized_sources_still_write_audits(tmp_path: Path):
     unknown = tmp_path / "mystery.jpg"
     unknown.write_bytes(b"not a supported file format")

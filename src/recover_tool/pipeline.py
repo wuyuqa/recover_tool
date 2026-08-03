@@ -578,8 +578,11 @@ def _worker_failure(
     destinations: _Destinations,
     warning: str,
     audit_json: str | None = None,
+    staged_artifacts: StagedArtifacts | None = None,
 ) -> _WorkerResult:
     payload = _failure_payload_from_progress(source, warning, audit_json)
+    if staged_artifacts is not None:
+        payload["artifacts"] = _artifact_audit_records(staged_artifacts.entries)
     warnings = tuple(payload["warnings"])
     outcome = RecoveryOutcome(
         source,
@@ -590,7 +593,12 @@ def _worker_failure(
         None,
         warnings,
     )
-    return _WorkerResult(outcome, json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")), None)
+    return _WorkerResult(
+        outcome,
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        None,
+        staged_artifacts,
+    )
 
 
 def _recover_one_impl(
@@ -844,12 +852,16 @@ def _recover_one_impl(
                     None,
                     None,
                     _deduplicate(warnings),
+                    artifacts=_artifact_audit_records(
+                        staged_artifacts.entries if staged_artifacts is not None else ()
+                    ),
                 )
                 return _worker_failure(
                     source_path,
                     destinations,
                     "per_file_deadline_exceeded",
                     serialize_audit(partial_payload),
+                    staged_artifacts,
                 )
             candidate_path = root / f"candidate-{index}{_EXTENSIONS[final_type]}"
             candidate_path.write_bytes(candidate_data)
@@ -873,6 +885,9 @@ def _recover_one_impl(
                     None,
                     None,
                     _deduplicate([*warnings, *adapter.warnings]),
+                    artifacts=_artifact_audit_records(
+                        staged_artifacts.entries if staged_artifacts is not None else ()
+                    ),
                 ),
             )
 
@@ -1047,6 +1062,7 @@ def _finalize_worker_result(
                     [*outcome.warnings, f"artifact_publish_error:{type(error).__name__}"]
                 ),
             )
+            payload["artifacts"] = []
         else:
             outcome = replace(
                 outcome,
