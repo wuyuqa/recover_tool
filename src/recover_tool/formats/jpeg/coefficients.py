@@ -99,6 +99,7 @@ class CoefficientGrid:
     mcu_columns: int
     mcu_rows: int
     components: tuple[ComponentCoefficients, ...]
+    mcu_availability: tuple[bool, ...] = ()
     scan_outcomes: tuple[ScanOutcome, ...] = ()
 
 
@@ -348,7 +349,17 @@ def _new_grid(frame: JpegFrame) -> tuple[CoefficientGrid, list[_MutableComponent
         records.append(record)
         mutable.append(_MutableComponent(record, [0] * (block_count * 64), [0xFF] * 64, [0] * block_count))
     return (
-        CoefficientGrid(frame.width, frame.height, frame.precision, hmax, vmax, mcu_columns, mcu_rows, tuple(records)),
+        CoefficientGrid(
+            frame.width,
+            frame.height,
+            frame.precision,
+            hmax,
+            vmax,
+            mcu_columns,
+            mcu_rows,
+            tuple(records),
+            (False,) * (mcu_columns * mcu_rows),
+        ),
         mutable,
     )
 
@@ -791,6 +802,7 @@ def _freeze(
     base_grid: CoefficientGrid,
     mutable: list[_MutableComponent],
     outcome: ScanOutcome,
+    mcu_availability: list[bool],
 ) -> CoefficientGrid:
     components = tuple(
         replace(
@@ -801,7 +813,12 @@ def _freeze(
         )
         for item in mutable
     )
-    return replace(base_grid, components=components, scan_outcomes=base_grid.scan_outcomes + (outcome,))
+    return replace(
+        base_grid,
+        components=components,
+        mcu_availability=tuple(mcu_availability),
+        scan_outcomes=base_grid.scan_outcomes + (outcome,),
+    )
 
 
 def _split_restart_chunks(scan_bytes: bytes) -> tuple[tuple[bytes, ...], tuple[int, ...]]:
@@ -881,6 +898,9 @@ def decode_scan_coefficients(
     if frame.marker == 0xC2:
         _validate_progressive_state(mutable, scan)
     mcus = _scan_mcus(base_grid, frame, scan)
+    availability = list(base_grid.mcu_availability)
+    if len(availability) != len(mcus):
+        availability = [False] * len(mcus)
     chunks, markers = _split_restart_chunks(scan_bytes)
     interval_size = restart_interval if restart_interval and restart_interval > 0 else len(mcus)
     interval_count = (len(mcus) + interval_size - 1) // interval_size if mcus else 0
@@ -941,6 +961,7 @@ def decode_scan_coefficients(
         reader: _BitReader | None = None
         decoded = 0
         interval_snapshot = [(item.values.copy(), item.synthetic_masks.copy()) for item in mutable]
+        availability_snapshot = availability.copy()
         predictors = {component.component_id: 0 for component in frame.components}
         eobrun = [0]
         failure: DecodeFailure | None = None
@@ -971,6 +992,7 @@ def decode_scan_coefficients(
                     eobrun[0] = eob_snapshot
                     raise
                 decoded += 1
+                availability[mcu_start + local_mcu] = True
             if not reader.clean_end():
                 raise _CodecError("entropy padding is not all ones")
         except _CodecError as error:
@@ -993,6 +1015,7 @@ def decode_scan_coefficients(
                 for item, (values_snapshot, masks_snapshot) in zip(mutable, interval_snapshot):
                     item.values[:] = values_snapshot
                     item.synthetic_masks[:] = masks_snapshot
+                availability[:] = availability_snapshot
                 decoded = 0
         preserved += decoded
         interval_outcomes.append(
@@ -1025,7 +1048,7 @@ def decode_scan_coefficients(
         intervals=tuple(interval_outcomes),
         failure=first_failure,
     )
-    return _freeze(base_grid, mutable, outcome)
+    return _freeze(base_grid, mutable, outcome, availability)
 
 
 def recover_entropy_intervals(
@@ -1080,6 +1103,10 @@ def encode_scan_coefficients(
 ) -> bytes:
     _, mutable = _thaw_grid(frame, grid)
     mcus = _scan_mcus(grid, frame, scan)
+    if frame.marker == 0xC0 and grid.mcu_availability and (
+        len(grid.mcu_availability) != len(mcus) or not all(grid.mcu_availability)
+    ):
+        raise ValueError("cannot encode a grid with unavailable MCU coefficients")
     interval_size = restart_interval if restart_interval and restart_interval > 0 else len(mcus)
     output = bytearray()
     for interval_index, start in enumerate(range(0, len(mcus), interval_size)):

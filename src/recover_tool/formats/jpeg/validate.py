@@ -10,6 +10,18 @@ from recover_tool.core.model import ValidationResult
 from recover_tool.formats.jpeg.parse import parse_jpeg
 
 
+_RECOVERY_METRICS_PREFIX = b"recover-tool-coeff:"
+_RECOVERY_METRIC_KEYS = (
+    "expected_mcus",
+    "decoded_mcus",
+    "preserved_mcus",
+    "verified_post_restart_mcus",
+    "discarded_mcus",
+    "entropy_preservation",
+    "synthetic_mcus",
+)
+
+
 def _warning_messages(
     captured: list[warnings.WarningMessage],
     failure: Exception | None = None,
@@ -18,6 +30,37 @@ def _warning_messages(
     if failure is not None:
         messages.append(f"validation_error:{type(failure).__name__}")
     return tuple(sorted(messages))
+
+
+def _recorded_recovery_metrics(source: bytes) -> dict[str, float | int] | None:
+    """Read a crop's source-loss audit record after parsing its final bytes."""
+    for segment in parse_jpeg(source).segments:
+        if segment.marker != 0xFE or not segment.payload.startswith(_RECOVERY_METRICS_PREFIX):
+            continue
+        try:
+            values = dict(
+                item.split("=", 1)
+                for item in segment.payload[len(_RECOVERY_METRICS_PREFIX) :].decode("ascii").split(";")
+            )
+            if tuple(values) != _RECOVERY_METRIC_KEYS:
+                continue
+            metrics: dict[str, float | int] = {
+                key: float(values[key]) if key == "entropy_preservation" else int(values[key])
+                for key in _RECOVERY_METRIC_KEYS
+            }
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if (
+            metrics["expected_mcus"] <= 0
+            or metrics["preserved_mcus"] < 0
+            or metrics["discarded_mcus"] != metrics["expected_mcus"] - metrics["preserved_mcus"]
+            or metrics["decoded_mcus"] != metrics["preserved_mcus"]
+            or metrics["synthetic_mcus"] != 0
+            or not 0.0 <= metrics["entropy_preservation"] <= 1.0
+        ):
+            continue
+        return metrics
+    return None
 
 
 def _coefficient_metrics(source: bytes) -> dict[str, float | int] | None:
@@ -69,7 +112,7 @@ def _coefficient_metrics(source: bytes) -> dict[str, float | int] | None:
             if interval.interval_index > 0 and interval.disposition == "preserved"
         )
         prior_grid = grid
-    return {
+    metrics = {
         "expected_mcus": expected,
         "decoded_mcus": decoded,
         "preserved_mcus": preserved,
@@ -78,6 +121,7 @@ def _coefficient_metrics(source: bytes) -> dict[str, float | int] | None:
         "entropy_preservation": preserved / expected if expected else 0.0,
         "synthetic_mcus": 0,
     }
+    return _recorded_recovery_metrics(source) or metrics
 
 
 def validate_jpeg(path: Path) -> ValidationResult:

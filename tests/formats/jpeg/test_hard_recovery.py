@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 from io import BytesIO
 
+import pytest
+
 import recover_tool.formats.jpeg.repair as jpeg_repair
 from recover_tool.core.model import PatchOpKind, PatchPlan
 from recover_tool.core.patches import apply_patch_plan
@@ -374,22 +376,14 @@ def test_restart_intervals_round_trip_and_recover_after_a_damaged_interval(tmp_p
         tables,
         structure.restart_interval,
     )
-    encoded = encode_scan_coefficients(
-        damaged_grid,
-        frame,
-        scan,
-        tables,
-        structure.restart_interval,
-    )
-    repaired = clean[: scan.entropy_start] + encoded + clean[scan.entropy_end :]
-    repaired_path = tmp_path / "restart-recovered.jpg"
-    repaired_path.write_bytes(repaired)
-
-    from PIL import Image
-
-    with Image.open(repaired_path) as image:
-        image.load()
-        assert image.size == (64, 32)
+    with pytest.raises(ValueError, match="unavailable MCU"):
+        encode_scan_coefficients(
+            damaged_grid,
+            frame,
+            scan,
+            tables,
+            structure.restart_interval,
+        )
     assert clean_grid.scan_outcomes[-1].failure is None
     assert damaged_grid.scan_outcomes[-1].synthetic_mcus == 0
     assert damaged_grid.scan_outcomes[-1].preserved_mcus >= 2
@@ -1249,3 +1243,80 @@ def test_no_restart_deletion_does_not_publish_a_full_size_coefficient_suffix() -
         plan.name != "jpeg.coefficient_recovery" or "coefficient_prefix_crop" in plan.assumptions
         for plan in plans
     )
+
+
+def test_restart_row_crop_publishes_later_verified_intervals_without_pillow_planning(monkeypatch) -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 32), restart_marker_blocks=2)
+    scan = parse_jpeg(clean).scans[0]
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    first_boundary = entropy.index(b"\xff\xd0")
+    second_boundary = entropy.index(b"\xff\xd1")
+    damaged_entropy = entropy[: first_boundary + 2] + entropy[second_boundary:]
+    damaged = clean[: scan.entropy_start] + damaged_entropy + clean[scan.entropy_end :]
+
+    import PIL.Image
+
+    monkeypatch.setattr(
+        PIL.Image,
+        "open",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Pillow must not run")),
+    )
+    monkeypatch.setattr(
+        PIL.Image,
+        "save",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Pillow must not run")),
+        raising=False,
+    )
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    plan = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
+    repaired = apply_patch_plan(damaged, plan)
+    monkeypatch.undo()
+    result = validate_jpeg_bytes(repaired)
+
+    assert result.loadable is True
+    assert result.metrics["width"] == 64
+    assert result.metrics["height"] == 16
+    assert result.metrics["expected_mcus"] == 8
+    assert result.metrics["preserved_mcus"] == 4
+    assert result.metrics["verified_post_restart_mcus"] == 4
+    assert result.metrics["discarded_mcus"] == 4
+    assert result.metrics["entropy_preservation"] == 0.5
+    assert result.metrics["synthetic_mcus"] == 0
+
+
+def test_no_restart_prefix_crop_records_original_loss_and_strictly_loads(monkeypatch) -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    scan = parse_jpeg(clean).scans[0]
+    start = scan.entropy_start + (scan.entropy_end - scan.entropy_start) // 3
+    damaged = clean[:start] + clean[start + 8 :]
+
+    import PIL.Image
+
+    monkeypatch.setattr(
+        PIL.Image,
+        "open",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Pillow must not run")),
+    )
+    monkeypatch.setattr(
+        PIL.Image,
+        "save",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Pillow must not run")),
+        raising=False,
+    )
+    plan = next(
+        plan
+        for plan in generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+        if plan.name == "jpeg.coefficient_recovery"
+    )
+    repaired = apply_patch_plan(damaged, plan)
+    monkeypatch.undo()
+    result = validate_jpeg_bytes(repaired)
+
+    assert result.loadable is True
+    assert result.metrics["height"] == 16
+    assert result.metrics["expected_mcus"] == 8
+    assert result.metrics["preserved_mcus"] == 4
+    assert result.metrics["discarded_mcus"] == 4
+    assert result.metrics["entropy_preservation"] == 0.5
+    assert result.metrics["synthetic_mcus"] == 0

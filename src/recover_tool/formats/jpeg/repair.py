@@ -2509,33 +2509,47 @@ def select_huffman_configurations(
     return tuple(dict(configuration.tables) for configuration in configurations)
 
 
+_RECOVERY_METRICS_PREFIX = b"recover-tool-coeff:"
+
+
 def _crop_verified_mcu_rows(
     grid: CoefficientGrid,
     frame: JpegFrame,
+    start_mcu_row: int,
     mcu_rows: int,
 ) -> CoefficientGrid | None:
     """Return a whole-MCU-row crop without materializing absent coefficients."""
-    if not 0 < mcu_rows < grid.mcu_rows:
+    if not 0 <= start_mcu_row < grid.mcu_rows or not 0 < mcu_rows <= grid.mcu_rows - start_mcu_row:
         return None
     height = mcu_rows * 8 * grid.max_vertical_sampling
-    if height > frame.height:
+    if height <= 0 or height > frame.height:
         return None
     components = []
     for component in grid.components:
+        start_block = start_mcu_row * component.vertical_sampling * component.padded_block_columns
         block_rows = mcu_rows * component.vertical_sampling
         block_count = component.padded_block_columns * block_rows
-        if block_rows <= 0 or block_rows > component.padded_block_rows:
+        if block_rows <= 0 or start_block + block_count > component.padded_block_columns * component.padded_block_rows:
             return None
         components.append(
             replace(
                 component,
                 padded_block_rows=block_rows,
-                actual_block_rows=min(component.actual_block_rows, block_rows),
-                coefficients=component.coefficients[: block_count * 128],
-                synthetic_masks=component.synthetic_masks[:block_count],
+                actual_block_rows=min(
+                    block_rows,
+                    max(0, component.actual_block_rows - start_mcu_row * component.vertical_sampling),
+                ),
+                coefficients=component.coefficients[start_block * 128 : (start_block + block_count) * 128],
+                synthetic_masks=component.synthetic_masks[start_block : start_block + block_count],
             )
         )
-    return replace(grid, height=height, mcu_rows=mcu_rows, components=tuple(components))
+    return replace(
+        grid,
+        height=height,
+        mcu_rows=mcu_rows,
+        components=tuple(components),
+        mcu_availability=(True,) * (grid.mcu_columns * mcu_rows),
+    )
 
 
 def _active_scan_tables(
@@ -2556,13 +2570,33 @@ def _active_scan_tables(
     return tables
 
 
-def _coefficient_prefix_crop_plan(
+def _recovery_metrics_comment(
+    *,
+    expected_mcus: int,
+    preserved_mcus: int,
+    verified_post_restart_mcus: int,
+) -> bytes:
+    discarded_mcus = expected_mcus - preserved_mcus
+    entropy_preservation = preserved_mcus / expected_mcus if expected_mcus else 0.0
+    values = (
+        ("expected_mcus", expected_mcus),
+        ("decoded_mcus", preserved_mcus),
+        ("preserved_mcus", preserved_mcus),
+        ("verified_post_restart_mcus", verified_post_restart_mcus),
+        ("discarded_mcus", discarded_mcus),
+        ("entropy_preservation", f"{entropy_preservation:.12g}"),
+        ("synthetic_mcus", 0),
+    )
+    return _RECOVERY_METRICS_PREFIX + b";".join(
+        f"{key}={value}".encode("ascii") for key, value in values
+    )
+
+
+def _coefficient_crop_plan(
     data: bytes,
     structure: JpegStructure,
 ) -> PatchPlan | None:
-    """Publish a no-RST crop only when verified coefficients end on MCU rows."""
-    if structure.restart_interval:
-        return None
+    """Publish a source-evidenced crop over a contiguous verified MCU row run."""
     from recover_tool.core.patches import apply_patch_plan
     from recover_tool.formats.jpeg.coefficients import (
         encode_scan_coefficients,
@@ -2597,24 +2631,52 @@ def _coefficient_prefix_crop_plan(
             frame,
             scan,
             tables,
-            None,
+            structure.restart_interval,
         )
     except (KeyError, ValueError):
         return None
     outcome = grid.scan_outcomes[-1]
-    if (
-        outcome.preserved_mcus <= 0
-        or outcome.preserved_mcus >= outcome.expected_mcus
-        or outcome.preserved_mcus % grid.mcu_columns
-    ):
+    availability = grid.mcu_availability
+    if len(availability) != grid.mcu_columns * grid.mcu_rows:
         return None
-    cropped = _crop_verified_mcu_rows(grid, frame, outcome.preserved_mcus // grid.mcu_columns)
+    row_runs: list[tuple[int, int]] = []
+    row = 0
+    while row < grid.mcu_rows:
+        if not all(availability[row * grid.mcu_columns : (row + 1) * grid.mcu_columns]):
+            row += 1
+            continue
+        start_row = row
+        while row < grid.mcu_rows and all(
+            availability[row * grid.mcu_columns : (row + 1) * grid.mcu_columns]
+        ):
+            row += 1
+        row_runs.append((start_row, row - start_row))
+    if not row_runs:
+        return None
+    if not structure.restart_interval and row_runs[0][0] != 0:
+        return None
+    start_row, crop_rows = max(row_runs, key=lambda item: (item[1], -item[0]))
+    if crop_rows >= grid.mcu_rows:
+        return None
+    cropped = _crop_verified_mcu_rows(grid, frame, start_row, crop_rows)
     if cropped is None:
         return None
     cropped_frame = replace(frame, height=cropped.height)
     try:
-        encoded = encode_scan_coefficients(cropped, cropped_frame, scan, tables, None)
-        verified = recover_entropy_intervals(encoded, cropped_frame, scan, tables, None)
+        encoded = encode_scan_coefficients(
+            cropped,
+            cropped_frame,
+            scan,
+            tables,
+            structure.restart_interval,
+        )
+        verified = recover_entropy_intervals(
+            encoded,
+            cropped_frame,
+            scan,
+            tables,
+            structure.restart_interval,
+        )
     except (KeyError, ValueError):
         return None
     verified_outcome = verified.scan_outcomes[-1]
@@ -2623,7 +2685,28 @@ def _coefficient_prefix_crop_plan(
     payload_start = _payload_start(data, frame.offset)
     if payload_start is None:
         return None
+    preserved_mcus = grid.mcu_columns * crop_rows
+    verified_post_restart_mcus = (
+        preserved_mcus if structure.restart_interval and start_row > 0 else 0
+    )
+    metrics_comment = _recovery_metrics_comment(
+        expected_mcus=outcome.expected_mcus,
+        preserved_mcus=preserved_mcus,
+        verified_post_restart_mcus=verified_post_restart_mcus,
+    )
+    if len(metrics_comment) + 2 > 0xFFFF:
+        return None
+    serialized_metrics = _serialize_segment(0xFE, metrics_comment)
+    if serialized_metrics is None:
+        return None
     operations = (
+        PatchOp(
+            PatchOpKind.INSERT,
+            frame.offset,
+            0,
+            serialized_metrics,
+            "record source MCU preservation metrics for coefficient crop audit",
+        ),
         PatchOp(
             PatchOpKind.REPLACE,
             payload_start + 1,
@@ -2642,9 +2725,10 @@ def _coefficient_prefix_crop_plan(
     plan = _plan(
         operations,
         (
-            "coefficient_prefix_crop",
-            f"preserved_mcus={outcome.preserved_mcus}",
-            f"discarded_mcus={outcome.expected_mcus - outcome.preserved_mcus}",
+            "coefficient_prefix_crop" if not structure.restart_interval else "coefficient_restart_row_crop",
+            f"preserved_mcus={preserved_mcus}",
+            f"discarded_mcus={outcome.expected_mcus - preserved_mcus}",
+            f"verified_post_restart_mcus={verified_post_restart_mcus}",
             "verified coefficients re-encoded without pixel-domain recompression",
         ),
         "jpeg.coefficient_recovery",
@@ -2740,7 +2824,7 @@ def generate_hard_jpeg_plans(
             combined = topology_plans + plans
             return tuple(combined[:candidate_limit])
 
-    prefix_crop = _coefficient_prefix_crop_plan(data, structure)
+    prefix_crop = _coefficient_crop_plan(data, structure)
     if prefix_crop is not None:
         if len(plans) >= candidate_limit:
             plans = plans[: candidate_limit - 1]
