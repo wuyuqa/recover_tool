@@ -6,7 +6,7 @@ from itertools import islice, product
 from math import gcd, isqrt
 
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType, PatchOp, PatchOpKind, PatchPlan
-from recover_tool.formats.jpeg.coefficients import HuffmanTable
+from recover_tool.formats.jpeg.coefficients import CoefficientGrid, HuffmanTable
 from recover_tool.formats.jpeg.model import (
     JpegDimensionEvidence,
     JpegEntropyRegion,
@@ -87,7 +87,7 @@ class _TiffField:
 class _SourceHuffmanDefinition:
     order: int
     offset: int
-    table: object
+    table: HuffmanTable
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +96,13 @@ class _HuffmanCandidate:
     rank: tuple[object, ...]
     source_offset: int
     source_table_id: int
-    table: object
+    table: HuffmanTable
+
+
+@dataclass(frozen=True, slots=True)
+class _HuffmanConfiguration:
+    tables: dict[tuple[int, int], HuffmanTable]
+    selections: tuple[tuple[tuple[int, int], _HuffmanCandidate], ...]
 
 
 def _parse_exif_app1(payload: bytes) -> _App1Metadata | None:
@@ -2232,6 +2238,271 @@ def _recoverable_exif_frame(
     return None
 
 
+def _source_huffman_definitions(structure: JpegStructure) -> tuple[_SourceHuffmanDefinition, ...]:
+    from recover_tool.formats.jpeg.coefficients import parse_huffman_tables
+
+    definitions: list[_SourceHuffmanDefinition] = []
+    for segment in sorted(structure.huffman_segments, key=lambda item: item.offset):
+        try:
+            tables = parse_huffman_tables(segment.payload)
+        except ValueError:
+            continue
+        for table in tables:
+            definitions.append(_SourceHuffmanDefinition(len(definitions), segment.offset, table))
+    return tuple(definitions)
+
+
+def _remap_huffman_table(
+    table: HuffmanTable,
+    target: tuple[int, int],
+) -> HuffmanTable:
+    from recover_tool.formats.jpeg.coefficients import build_huffman_table
+
+    if (table.table_class, table.table_id) == target:
+        return table
+    payload = (
+        bytes(((target[0] << 4) | target[1],))
+        + bytes(table.counts)
+        + bytes(table.symbols)
+    )
+    return build_huffman_table(payload)
+
+
+def _select_huffman_configuration_candidates(
+    structure: JpegStructure,
+    scan: JpegScan,
+    frame: JpegFrame,
+    *,
+    limit: int,
+    prior_grid: CoefficientGrid | None = None,
+    seed_tables: Mapping[tuple[int, int], HuffmanTable] | None = None,
+) -> tuple[_HuffmanConfiguration, ...]:
+    from recover_tool.formats.jpeg.coefficients import (
+        build_huffman_table,
+        decode_scan_coefficients,
+    )
+
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit <= 0
+        or not frame.valid
+        or not scan.valid
+        or not 0 <= scan.entropy_start <= scan.entropy_end <= len(structure.source)
+    ):
+        return ()
+    maximum = min(limit, 64)
+    required_classes = _required_huffman_classes(scan, frame)
+    if required_classes is None:
+        return ()
+
+    target_components: dict[tuple[int, int], set[int]] = {}
+    target_primary: dict[tuple[int, int], bool] = {}
+    primary_component = max(
+        frame.components,
+        key=lambda component: component.horizontal_sampling * component.vertical_sampling,
+        default=None,
+    )
+    frame_components = {component.component_id: component for component in frame.components}
+    for component in scan.components:
+        frame_component = frame_components.get(component.component_id)
+        if frame_component is None:
+            return ()
+        selectors = {0: component.dc_table_id, 1: component.ac_table_id}
+        for table_class in sorted(required_classes):
+            target = (table_class, selectors[table_class])
+            target_components.setdefault(target, set()).add(component.component_id)
+            target_primary[target] = target_primary.get(target, False) or (
+                primary_component is not None
+                and frame_component.component_id == primary_component.component_id
+            )
+    targets = tuple(target_components)
+    if not targets:
+        return ()
+
+    definitions = _source_huffman_definitions(structure)
+    definition_uses: dict[int, set[tuple[int, int | None, int]]] = {}
+    for source_scan in sorted(
+        (item for item in structure.scans if item.valid),
+        key=lambda item: item.offset,
+    ):
+        source_classes = _required_huffman_classes(source_scan, None)
+        if source_classes is None:
+            continue
+        active: dict[tuple[int, int], _SourceHuffmanDefinition] = {}
+        for definition in definitions:
+            if definition.offset >= source_scan.offset:
+                break
+            key = (definition.table.table_class, definition.table.table_id)
+            active[key] = definition
+        for component in source_scan.components:
+            selectors = {0: component.dc_table_id, 1: component.ac_table_id}
+            for table_class in source_classes:
+                definition = active.get((table_class, selectors[table_class]))
+                if definition is not None:
+                    definition_uses.setdefault(definition.order, set()).add(
+                        (source_scan.offset, source_scan.frame_marker, component.component_id)
+                    )
+
+    annex_allowed = (
+        frame.marker == 0xC0
+        and frame.precision == 8
+        and _is_baseline_sequential_scan(scan, frame)
+    )
+    choices: list[tuple[tuple[int, int], tuple[_HuffmanCandidate, ...]]] = []
+    for target in targets:
+        candidates: list[_HuffmanCandidate] = []
+        if seed_tables is not None and target in seed_tables:
+            seeded = _remap_huffman_table(seed_tables[target], target)
+            candidates.append(
+                _HuffmanCandidate(-1, (-1,), -1, seeded.table_id, seeded)
+            )
+
+        same_selector = [
+            definition
+            for definition in definitions
+            if (definition.table.table_class, definition.table.table_id) == target
+        ]
+        same_selector.sort(
+            key=lambda definition: (
+                0 if definition.offset < scan.offset else 1,
+                -definition.offset if definition.offset < scan.offset else definition.offset,
+                -definition.order,
+            )
+        )
+        for exact_rank, definition in enumerate(same_selector):
+            fingerprint = bytes(definition.table.counts) + bytes(definition.table.symbols)
+            candidates.append(
+                _HuffmanCandidate(
+                    0,
+                    (0, exact_rank, definition.offset, fingerprint),
+                    definition.offset,
+                    definition.table.table_id,
+                    definition.table,
+                )
+            )
+
+        compatible_definitions = []
+        for definition in definitions:
+            table = definition.table
+            if table.table_class != target[0] or table.table_id == target[1]:
+                continue
+            uses = definition_uses.get(definition.order, ())
+            if not any(
+                source_scan_offset != scan.offset
+                and source_marker == scan.frame_marker
+                and component_id in target_components[target]
+                for source_scan_offset, source_marker, component_id in uses
+            ):
+                continue
+            compatible_definitions.append(definition)
+        compatible_definitions.sort(
+            key=lambda definition: (
+                0 if definition.offset < scan.offset else 1,
+                abs(scan.offset - definition.offset),
+                definition.offset,
+                definition.table.table_id,
+            )
+        )
+        for compatible_rank, definition in enumerate(compatible_definitions):
+            remapped = _remap_huffman_table(definition.table, target)
+            fingerprint = bytes(remapped.counts) + bytes(remapped.symbols)
+            candidates.append(
+                _HuffmanCandidate(
+                    1,
+                    (1, compatible_rank, definition.offset, definition.table.table_id, fingerprint),
+                    definition.offset,
+                    definition.table.table_id,
+                    remapped,
+                )
+            )
+
+        if annex_allowed:
+            annex_ids = (0, 1) if target_primary[target] else (1, 0)
+            for annex_rank, annex_id in enumerate(annex_ids):
+                payload = _ANNEX_K_TABLE_DEFINITIONS.get((target[0], annex_id))
+                if payload is None:
+                    continue
+                remapped_payload = bytes(((target[0] << 4) | target[1],)) + payload[1:]
+                annex_table = build_huffman_table(remapped_payload)
+                fingerprint = bytes(annex_table.counts) + bytes(annex_table.symbols)
+                candidates.append(
+                    _HuffmanCandidate(
+                        2,
+                        (2, annex_rank, annex_id, fingerprint),
+                        -1,
+                        annex_id,
+                        annex_table,
+                    )
+                )
+
+        deduplicated: dict[tuple[tuple[int, ...], tuple[int, ...]], _HuffmanCandidate] = {}
+        for candidate in sorted(candidates, key=lambda item: item.rank):
+            fingerprint = (candidate.table.counts, candidate.table.symbols)
+            deduplicated.setdefault(fingerprint, candidate)
+        ranked = tuple(sorted(deduplicated.values(), key=lambda item: item.rank))
+        if not ranked:
+            return ()
+        choices.append((target, ranked))
+
+    verified: list[_HuffmanConfiguration] = []
+    seen_maps: set[tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]] = set()
+    for combination in islice(product(*(items for _, items in choices)), 64):
+        selections = tuple(
+            (target, candidate)
+            for (target, _), candidate in zip(choices, combination)
+        )
+        tables = {target: candidate.table for target, candidate in selections}
+        fingerprint = tuple(
+            (tables[target].counts, tables[target].symbols)
+            for target in targets
+        )
+        if fingerprint in seen_maps:
+            continue
+        seen_maps.add(fingerprint)
+        try:
+            grid = decode_scan_coefficients(
+                structure.source[scan.entropy_start : scan.entropy_end],
+                frame,
+                scan,
+                tables,
+                structure.restart_interval,
+                prior_grid=prior_grid,
+            )
+        except (KeyError, ValueError):
+            continue
+        outcome = grid.scan_outcomes[-1]
+        if (
+            not outcome.complete
+            or not outcome.clean_end
+            or outcome.first_error_offset is not None
+            or outcome.decoded_mcus != outcome.expected_mcus
+            or outcome.synthetic_mcus != 0
+        ):
+            continue
+        verified.append(_HuffmanConfiguration(tables, selections))
+        if len(verified) >= maximum:
+            break
+    return tuple(verified)
+
+
+def select_huffman_configurations(
+    structure: JpegStructure,
+    scan: JpegScan,
+    frame: JpegFrame,
+    *,
+    limit: int = 64,
+) -> tuple[dict[tuple[int, int], HuffmanTable], ...]:
+    """Return full-decode Huffman maps in deterministic source-provenance order."""
+    configurations = _select_huffman_configuration_candidates(
+        structure,
+        scan,
+        frame,
+        limit=limit,
+    )
+    return tuple(dict(configuration.tables) for configuration in configurations)
+
+
 def generate_hard_jpeg_plans(
     data: bytes,
     structure: JpegStructure,
@@ -2299,13 +2570,7 @@ def generate_hard_jpeg_plans(
             combined = topology_plans + plans
             return tuple(combined[:candidate_limit])
 
-    from recover_tool.formats.jpeg.coefficients import (
-        HuffmanTable,
-        build_huffman_table,
-        decode_scan_coefficients,
-        encode_scan_coefficients,
-        parse_huffman_tables,
-    )
+    from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
 
     frame_entries: list[tuple[JpegFrame, tuple[PatchOp, ...], tuple[str, ...]]] = []
     for source_frame in structure.frames:
@@ -2323,42 +2588,7 @@ def generate_hard_jpeg_plans(
     active_frame_assumptions: tuple[str, ...] = ()
     selected_frame_operations: dict[tuple[int, int], PatchOp] = {}
     selected_frame_assumptions: list[str] = []
-    scan_contexts: list[tuple[JpegScan, JpegFrame, dict[tuple[int, int], HuffmanTable]]] = []
-    surviving_definitions: list[_SourceHuffmanDefinition] = []
-    try:
-        for segment in structure.huffman_segments:
-            for table in parse_huffman_tables(segment.payload):
-                surviving_definitions.append(
-                    _SourceHuffmanDefinition(len(surviving_definitions), segment.offset, table)
-                )
-    except ValueError:
-        return tuple(plans)
-    definition_uses: dict[int, set[tuple[int, int | None]]] = {}
-    for source_scan in scans:
-        required = _required_huffman_classes(source_scan, None)
-        if required is None:
-            continue
-        active_definitions: dict[tuple[int, int], _SourceHuffmanDefinition] = {}
-        for definition in surviving_definitions:
-            if definition.offset >= source_scan.offset:
-                break
-            table = definition.table
-            active_definitions[(table.table_class, table.table_id)] = definition
-        for component in source_scan.components:
-            if 0 in required:
-                key = (0, component.dc_table_id)
-                definition = active_definitions.get(key)
-                if definition is not None:
-                    definition_uses.setdefault(definition.order, set()).add(
-                        (source_scan.offset, source_scan.frame_marker)
-                    )
-            if 1 in required:
-                key = (1, component.ac_table_id)
-                definition = active_definitions.get(key)
-                if definition is not None:
-                    definition_uses.setdefault(definition.order, set()).add(
-                        (source_scan.offset, source_scan.frame_marker)
-                    )
+    surviving_definitions = _source_huffman_definitions(structure)
     injected_tables: dict[tuple[int, int], HuffmanTable] = {}
     dht_insertions: dict[int, dict[tuple[int, int], HuffmanTable]] = {}
     dht_assumptions: list[str] = []
@@ -2375,205 +2605,76 @@ def generate_hard_jpeg_plans(
             for assumption in active_frame_assumptions:
                 if assumption not in selected_frame_assumptions:
                     selected_frame_assumptions.append(assumption)
-            tables = dict(injected_tables)
-            for segment in structure.huffman_segments:
-                if segment.offset >= scan.offset:
-                    break
-                for table in parse_huffman_tables(segment.payload):
-                    tables[(table.table_class, table.table_id)] = table
-            required_classes = _required_huffman_classes(scan, active_frame)
-            if required_classes is None:
-                return tuple(plans)
-            primary_component = max(
-                active_frame.components,
-                key=lambda component: component.horizontal_sampling * component.vertical_sampling,
+            configurations = _select_huffman_configuration_candidates(
+                structure,
+                scan,
+                active_frame,
+                limit=64,
+                prior_grid=coefficient_grid,
+                seed_tables=injected_tables,
             )
-            missing_target_components: dict[tuple[int, int], list[bool]] = {}
-            for scan_component in scan.components:
-                table_ids = {0: scan_component.dc_table_id, 1: scan_component.ac_table_id}
-                for table_class in required_classes:
-                    target = (table_class, table_ids[table_class])
-                    if target in tables:
-                        continue
-                    frame_component = next(
-                        (component for component in active_frame.components if component.component_id == scan_component.component_id),
-                        None,
-                    )
-                    if frame_component is None:
-                        return tuple(plans)
-                    missing_target_components.setdefault(target, []).append(
-                        frame_component.component_id == primary_component.component_id
-                    )
-
-            missing_targets: list[tuple[tuple[int, int], tuple[_HuffmanCandidate, ...]]] = []
-            for target, primary_components in missing_target_components.items():
-                candidates: list[_HuffmanCandidate] = []
-                # Tier 1: the same selector's surviving definitions, nearest source first.
-                same_key = [
-                    definition
-                    for definition in surviving_definitions
-                    if (definition.table.table_class, definition.table.table_id) == target
-                ]
-                same_key.sort(
-                    key=lambda definition: (
-                        0 if definition.offset < scan.offset else 1,
-                        abs(scan.offset - definition.offset),
-                        definition.offset,
-                        definition.table.table_id,
-                        bytes(definition.table.counts) + bytes(definition.table.symbols),
-                    )
-                )
-                for definition in same_key:
-                    fingerprint = bytes(definition.table.counts) + bytes(definition.table.symbols)
-                    candidates.append(
-                        _HuffmanCandidate(
-                            0,
-                            (
-                                0,
-                                0 if definition.offset < scan.offset else 1,
-                                abs(scan.offset - definition.offset),
-                                definition.offset,
-                                definition.table.table_id,
-                                fingerprint,
-                            ),
-                            definition.offset,
-                            definition.table.table_id,
-                            definition.table,
-                        )
-                    )
-
-                # Tier 2: definitions actually selected by another compatible scan.
-                for definition in surviving_definitions:
-                    uses = definition_uses.get(definition.order, ())
-                    if not any(
-                        source_offset != scan.offset and source_marker == scan.frame_marker
-                        for source_offset, source_marker in uses
-                    ):
-                        continue
-                    if definition.table.table_class != target[0]:
-                        continue
-                    fingerprint = bytes(definition.table.counts) + bytes(definition.table.symbols)
-                    candidates.append(
-                        _HuffmanCandidate(
-                            1,
-                            (1, definition.offset, definition.table.table_id, fingerprint),
-                            definition.offset,
-                            definition.table.table_id,
-                            definition.table,
-                        )
-                    )
-
-                # Tier 3: both Annex K tables, luminance first for the primary component.
-                primary = any(primary_components)
-                annex_ids = (0, 1) if primary else (1, 0)
-                for annex_rank, annex_id in enumerate(annex_ids):
-                    annex_payload = _ANNEX_K_TABLE_DEFINITIONS.get((target[0], annex_id))
-                    if annex_payload is None:
-                        continue
-                    remapped = bytes([(target[0] << 4) | target[1]]) + annex_payload[1:]
-                    annex_table = build_huffman_table(remapped)
-                    fingerprint = bytes(annex_table.counts) + bytes(annex_table.symbols)
-                    candidates.append(
-                        _HuffmanCandidate(
-                            2,
-                            (2, annex_rank, annex_id, fingerprint),
-                            -1,
-                            annex_id,
-                            annex_table,
-                        )
-                    )
-                # Deduplicate by table content, retaining the strongest provenance.
-                deduplicated: dict[tuple[tuple[int, ...], tuple[int, ...]], _HuffmanCandidate] = {}
-                for candidate in sorted(candidates, key=lambda item: item.rank):
-                    fingerprint = (tuple(candidate.table.counts), tuple(candidate.table.symbols))
-                    deduplicated.setdefault(fingerprint, candidate)
-                ranked = tuple(sorted(deduplicated.values(), key=lambda item: item.rank)[:64])
-                if not ranked:
-                    return tuple(plans)
-                missing_targets.append((target, ranked))
-            configurations: list[dict[tuple[int, int], _HuffmanCandidate]] = []
-            if not missing_targets:
-                configurations.append({})
-            else:
-                for combination in islice(
-                    product(*(candidates for _, candidates in missing_targets)), 64
-                ):
-                    configurations.append(
-                        {
-                            target: candidate
-                            for (target, _), candidate in zip(missing_targets, combination)
-                        }
-                    )
-            best_grid = None
-            best_tables = None
-            best_config = None
-            best_score = None
-            best_provenance = None
-            for configuration in configurations:
-                trial_tables = dict(tables)
-                for target, candidate in configuration.items():
-                    trial_tables[target] = candidate.table
-                trial_grid = decode_scan_coefficients(
-                    data[scan.entropy_start : scan.entropy_end],
-                    active_frame,
-                    scan,
-                    trial_tables,
-                    structure.restart_interval,
-                    prior_grid=coefficient_grid,
-                )
-                outcome = trial_grid.scan_outcomes[-1]
-                score = (
-                    outcome.preserved_mcus == outcome.expected_mcus,
-                    outcome.failure is None,
-                    outcome.clean_end,
-                    outcome.complete,
-                    outcome.preserved_mcus,
-                    -outcome.synthetic_mcus,
-                )
-                provenance = tuple(configuration[target].rank for target, _ in missing_targets)
-                if (
-                    best_score is None
-                    or score > best_score
-                    or (score == best_score and (best_provenance is None or provenance < best_provenance))
-                ):
-                    best_score = score
-                    best_provenance = provenance
-                    best_grid = trial_grid
-                    best_tables = trial_tables
-                    best_config = configuration
-            if best_grid is None or best_tables is None or best_config is None:
+            if not configurations:
                 return tuple(plans)
-            if missing_targets and not (
-                best_grid.scan_outcomes[-1].failure is None
-                and best_grid.scan_outcomes[-1].clean_end
-                and best_grid.scan_outcomes[-1].preserved_mcus == best_grid.scan_outcomes[-1].expected_mcus
+            selected_configuration = configurations[0]
+            tables = dict(selected_configuration.tables)
+            trial_grid = decode_scan_coefficients(
+                data[scan.entropy_start : scan.entropy_end],
+                active_frame,
+                scan,
+                tables,
+                structure.restart_interval,
+                prior_grid=coefficient_grid,
+            )
+            outcome = trial_grid.scan_outcomes[-1]
+            if (
+                not outcome.complete
+                or not outcome.clean_end
+                or outcome.first_error_offset is not None
+                or outcome.decoded_mcus != outcome.expected_mcus
+                or outcome.synthetic_mcus != 0
             ):
                 return tuple(plans)
-            for target, selected_candidate in best_config.items():
+            active_tables = dict(injected_tables)
+            for definition in surviving_definitions:
+                if definition.offset >= scan.offset:
+                    break
+                table = definition.table
+                active_tables[(table.table_class, table.table_id)] = table
+            for target, selected_candidate in selected_configuration.selections:
                 source_offset = selected_candidate.source_offset
                 selected_table = selected_candidate.table
-                tables[target] = selected_table
+                active_table = active_tables.get(target)
+                if (
+                    active_table is not None
+                    and active_table.counts == selected_table.counts
+                    and active_table.symbols == selected_table.symbols
+                ):
+                    continue
                 injected_tables[target] = selected_table
                 dht_insertions.setdefault(scan.offset, {})[target] = selected_table
+                if selected_candidate.provenance_tier < 0:
+                    continue
                 if selected_candidate.provenance_tier == 0:
                     assumption = (
                         f"copied same-key surviving Huffman table class {target[0]} selector "
-                        f"{selected_candidate.source_table_id} from offset {source_offset} after bounded structural validation"
+                        f"{selected_candidate.source_table_id} from offset {source_offset} "
+                        "after complete coefficient decoding"
                     )
                 elif selected_candidate.provenance_tier == 1:
                     assumption = (
                         f"copied process-compatible scan-selected Huffman table class {target[0]} selector "
-                        f"{selected_candidate.source_table_id} from offset {source_offset} to selector {target[1]} "
-                        "after bounded structural validation"
+                        f"{selected_candidate.source_table_id} from offset {source_offset} "
+                        f"to selector {target[1]} "
+                        "after complete coefficient decoding"
                     )
                 else:
                     assumption = (
-                        f"Annex K Huffman fallback mapped to selector {target[1]} after bounded structural validation"
+                        f"Annex K Huffman fallback mapped to selector {target[1]} "
+                        "after complete coefficient decoding"
                     )
                 if assumption not in dht_assumptions:
                     dht_assumptions.append(assumption)
-            coefficient_grid = best_grid
-            scan_contexts.append((scan, active_frame, dict(tables)))
+            coefficient_grid = trial_grid
     except (KeyError, ValueError):
         return tuple(plans)
     if coefficient_grid is None:
@@ -2594,49 +2695,23 @@ def generate_hard_jpeg_plans(
                 insertion_offset,
                 0,
                 b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload,
-                "clone a surviving Huffman table under the selector referenced by SOS",
+                "insert a complete-decode-verified Huffman definition for the SOS selector",
             )
         )
     if not data.startswith(b"\xff\xd8"):
         operations.append(PatchOp(PatchOpKind.INSERT, 0, 0, b"\xff\xd8", "restore missing SOI marker"))
     assumptions: list[str] = [
-        "quantized DCT coefficients preserved without pixel-domain re-encoding",
+        "source entropy retained byte-for-byte without coefficient or pixel recompression",
         *selected_frame_assumptions,
         *dht_assumptions,
     ]
-    for scan, frame, tables in scan_contexts:
-        try:
-            encoded = encode_scan_coefficients(
-                coefficient_grid,
-                frame,
-                scan,
-                tables,
-                structure.restart_interval,
-            )
-        except (KeyError, ValueError):
-            return tuple(plans)
-        original = data[scan.entropy_start : scan.entropy_end]
-        if encoded != original:
-            hard_specific_operations = True
-            operations.append(
-                PatchOp(
-                    PatchOpKind.REPLACE,
-                    scan.entropy_start,
-                    scan.entropy_end - scan.entropy_start,
-                    encoded,
-                    "replace entropy data with coefficient-domain recovery output",
-                )
-            )
     if not data.endswith(b"\xff\xd9"):
-        operations.append(PatchOp(PatchOpKind.INSERT, len(data), 0, b"\xff\xd9", "restore missing EOI marker"))
+        operations.append(
+            PatchOp(PatchOpKind.INSERT, len(data), 0, b"\xff\xd9", "restore missing EOI marker")
+        )
     outcomes = coefficient_grid.scan_outcomes
-    preserved = sum(outcome.preserved_mcus for outcome in outcomes)
-    synthetic = sum(outcome.synthetic_mcus for outcome in outcomes)
-    assumptions.append(f"preserved MCU count: {preserved}")
-    if synthetic:
-        assumptions.append(f"synthetic neutral MCU contributions: {synthetic}")
-    if any(outcome.failure is not None for outcome in outcomes) and not structure.restart_interval:
-        assumptions.append("unsynchronized suffix replaced only after the last fully decoded MCU")
+    decoded = sum(outcome.decoded_mcus for outcome in outcomes)
+    assumptions.append(f"completely decoded MCU count: {decoded}")
     if operations and hard_specific_operations:
         hard_plan = _plan(
             tuple(operations),

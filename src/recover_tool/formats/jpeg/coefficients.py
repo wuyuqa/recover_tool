@@ -64,11 +64,13 @@ class IntervalOutcome:
 @dataclass(frozen=True, slots=True)
 class ScanOutcome:
     expected_mcus: int
+    decoded_mcus: int
     preserved_mcus: int
     synthetic_mcus: int
     raw_bytes_consumed: int
     clean_end: bool
     complete: bool
+    first_error_offset: int | None
     intervals: tuple[IntervalOutcome, ...]
     failure: DecodeFailure | None
 
@@ -1037,14 +1039,16 @@ def decode_scan_coefficients(
             for spectral in range(scan.spectral_start, scan.spectral_end + 1):
                 component.approximation[spectral] = scan.successive_low
     outcome = ScanOutcome(
-        len(mcus),
-        preserved,
-        synthetic,
-        len(scan_bytes),
-        first_failure is None,
-        preserved + synthetic == len(mcus),
-        tuple(interval_outcomes),
-        first_failure,
+        expected_mcus=len(mcus),
+        decoded_mcus=preserved,
+        preserved_mcus=preserved,
+        synthetic_mcus=synthetic,
+        raw_bytes_consumed=len(scan_bytes),
+        clean_end=first_failure is None,
+        complete=first_failure is None and preserved == len(mcus) and synthetic == 0,
+        first_error_offset=None if first_failure is None else first_failure.raw_byte_offset,
+        intervals=tuple(interval_outcomes),
+        failure=first_failure,
     )
     return _freeze(base_grid, mutable, outcome)
 

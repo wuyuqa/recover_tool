@@ -3,7 +3,7 @@ from __future__ import annotations
 from io import BytesIO
 
 import recover_tool.formats.jpeg.repair as jpeg_repair
-from recover_tool.core.model import PatchPlan
+from recover_tool.core.model import PatchOpKind, PatchPlan
 from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.jpeg.coefficients import (
     CoefficientGrid,
@@ -277,6 +277,8 @@ def test_baseline_coefficient_round_trip_preserves_exact_rgb_pixels(tmp_path):
 
     with Image.open(clean_path) as clean_image, Image.open(round_trip_path) as round_trip_image:
         assert grid.scan_outcomes[-1].complete is True
+        assert grid.scan_outcomes[-1].decoded_mcus == grid.scan_outcomes[-1].expected_mcus
+        assert grid.scan_outcomes[-1].first_error_offset is None
         assert grid.scan_outcomes[-1].failure is None
         assert round_trip_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
 
@@ -486,33 +488,40 @@ def test_without_restart_markers_only_complete_mcu_prefix_is_preserved():
     outcome = grid.scan_outcomes[-1]
 
     assert 0 < outcome.preserved_mcus < outcome.expected_mcus
+    assert outcome.decoded_mcus == outcome.preserved_mcus
     assert outcome.synthetic_mcus == outcome.expected_mcus - outcome.preserved_mcus
     assert outcome.clean_end is False
+    assert outcome.complete is False
+    assert outcome.first_error_offset is not None
 
 
-def test_hard_plan_rewrites_only_entropy_without_calling_pillow(monkeypatch, tmp_path):
+def test_huffman_recovery_preserves_entropy_without_recompression(monkeypatch):
     clean = _pattern_jpeg(progressive=False, size=(64, 32))
     structure = parse_jpeg(clean)
-    scan = structure.scans[0]
-    damaged = clean[: scan.entropy_start + 8] + clean[scan.entropy_end :]
+    damaged = clean
+    for segment in reversed(structure.huffman_segments):
+        damaged = damaged[: segment.offset] + damaged[segment.end_offset :]
+    damaged_structure = parse_jpeg(damaged)
+    damaged_scan = damaged_structure.scans[0]
+    source_entropy = damaged[damaged_scan.entropy_start : damaged_scan.entropy_end]
 
     import PIL.Image
+    import recover_tool.formats.jpeg.coefficients as coefficients
 
     monkeypatch.setattr(PIL.Image, "open", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Pillow must not run")))
-    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+    monkeypatch.setattr(
+        coefficients,
+        "encode_scan_coefficients",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("entropy must not be recompressed")),
+    )
+    plans = generate_hard_jpeg_plans(damaged, damaged_structure)
 
     hard = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
     repaired = apply_patch_plan(damaged, hard)
-    repaired_path = tmp_path / "hard.jpg"
-    repaired_path.write_bytes(repaired)
-    monkeypatch.undo()
+    repaired_scan = parse_jpeg(repaired).scans[0]
 
-    from PIL import Image
-
-    with Image.open(repaired_path) as image:
-        image.load()
-        assert image.size == (64, 32)
-    assert all(operation.offset >= scan.entropy_start for operation in hard.operations)
+    assert all(operation.kind is not PatchOpKind.REPLACE for operation in hard.operations)
+    assert repaired[repaired_scan.entropy_start : repaired_scan.entropy_end] == source_entropy
     assert hard.source_preservation > 0.0
 
 
@@ -575,7 +584,7 @@ def test_in_memory_validation_uses_the_same_strict_decode_contract():
     assert invalid.metrics["warning_count"] == len(invalid.warnings)
 
 
-def test_structural_plan_cap_cannot_suppress_a_coefficient_recovery_candidate(monkeypatch):
+def test_partial_entropy_decode_cannot_displace_bounded_structural_candidates(monkeypatch):
     clean = _pattern_jpeg(progressive=False, size=(64, 32))
     scan = parse_jpeg(clean).scans[0]
     damaged = clean[: scan.entropy_start + 8] + clean[scan.entropy_end :]
@@ -587,8 +596,8 @@ def test_structural_plan_cap_cannot_suppress_a_coefficient_recovery_candidate(mo
 
     plans = jpeg_repair.generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=3)
 
-    assert len(plans) == 3
-    assert any(plan.name == "jpeg.coefficient_recovery" for plan in plans)
+    assert plans == structural
+    assert all(plan.name != "jpeg.coefficient_recovery" for plan in plans)
 
 
 def test_dht_recovery_searches_beyond_a_structurally_valid_but_failing_candidate(tmp_path):
@@ -644,6 +653,28 @@ def test_annex_k_tables_are_the_last_validated_fallback_when_dht_is_fully_missin
     with Image.open(clean_path) as clean_image, Image.open(repaired_path) as repaired_image:
         assert repaired_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
     assert any("Annex K" in assumption for assumption in hard.assumptions)
+
+
+def test_annex_k_is_rejected_when_it_only_decodes_an_entropy_prefix() -> None:
+    clean = baseline_jpeg(size=(64, 32), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    damaged = clean
+    for segment in reversed(structure.huffman_segments):
+        damaged = damaged[: segment.offset] + damaged[segment.end_offset :]
+    scan = parse_jpeg(damaged).scans[0]
+    midpoint = scan.entropy_start + (scan.entropy_end - scan.entropy_start) // 2
+    damaged = damaged[:midpoint] + damaged[scan.entropy_end :]
+
+    damaged_structure = parse_jpeg(damaged)
+    configurations = jpeg_repair.select_huffman_configurations(
+        damaged_structure,
+        damaged_structure.scans[0],
+        damaged_structure.frames[0],
+    )
+    plans = generate_hard_jpeg_plans(damaged, damaged_structure)
+
+    assert configurations == ()
+    assert all(plan.name != "jpeg.coefficient_recovery" for plan in plans)
 
 
 def test_clean_annex_k_candidate_beats_partial_same_key_survivor(tmp_path):
