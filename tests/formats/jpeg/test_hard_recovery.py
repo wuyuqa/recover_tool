@@ -15,8 +15,10 @@ from recover_tool.formats.jpeg.coefficients import (
 )
 from recover_tool.formats.jpeg.model import (
     JpegEntropyRegion,
+    JpegDimensionEvidence,
     JpegFrame,
     JpegFrameComponent,
+    JpegHeaderTopology,
     JpegScan,
     JpegScanComponent,
 )
@@ -800,8 +802,11 @@ def _with_exif_dimensions(
 
 
 def test_missing_sof_dht_sos_has_a_bounded_reparsed_topology() -> None:
-    clean = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=32, height=16)
-    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+    thumbnail = baseline_jpeg(size=(16, 8))
+    clean = _with_exif_dimensions(
+        baseline_jpeg(size=(64, 32)), width=64, height=32, thumbnail=thumbnail
+    )
+    damaged = _delete_segments(clean, markers=(0xC0, 0xDA))
 
     plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
 
@@ -833,8 +838,11 @@ def test_exact_exif_dimensions_outrank_bounded_mcu_candidates() -> None:
 
 
 def test_topology_planning_stays_bounded_and_deterministic_for_large_limit() -> None:
-    clean = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=32, height=16)
-    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+    thumbnail = baseline_jpeg(size=(16, 8))
+    clean = _with_exif_dimensions(
+        baseline_jpeg(size=(64, 32)), width=64, height=32, thumbnail=thumbnail
+    )
+    damaged = _delete_segments(clean, markers=(0xC0, 0xDA))
 
     first = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=99)
     second = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=99)
@@ -844,12 +852,61 @@ def test_topology_planning_stays_bounded_and_deterministic_for_large_limit() -> 
 
 
 def test_topology_rejects_exif_dimensions_incompatible_with_entropy_mcus() -> None:
-    clean = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=64, height=16)
-    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+    thumbnail = baseline_jpeg(size=(16, 8))
+    clean = _with_exif_dimensions(
+        baseline_jpeg(size=(64, 32)), width=128, height=32, thumbnail=thumbnail
+    )
+    damaged = _delete_segments(clean, markers=(0xC0, 0xDA))
 
     topologies = jpeg_repair.recover_header_topologies(damaged, parse_jpeg(damaged), limit=99)
 
     assert topologies == ()
+
+
+def test_topology_rejects_fully_missing_dht() -> None:
+    thumbnail = baseline_jpeg(size=(16, 8))
+    clean = _with_exif_dimensions(
+        baseline_jpeg(size=(64, 32)), width=64, height=32, thumbnail=thumbnail
+    )
+    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+
+    assert jpeg_repair.recover_header_topologies(damaged, parse_jpeg(damaged), limit=99) == ()
+
+
+def test_topology_rejects_component_selector_mismatch() -> None:
+    frame = JpegFrame(
+        0xC0,
+        0,
+        8,
+        16,
+        16,
+        (JpegFrameComponent(1, 1, 1, 0),),
+        True,
+    )
+    scan = JpegScan(
+        0,
+        0,
+        0,
+        16,
+        (JpegScanComponent(2, 0, 0),),
+        0,
+        63,
+        0,
+        0,
+        0xC0,
+        (1,),
+        True,
+    )
+    topology = JpegHeaderTopology(
+        0,
+        frame,
+        scan,
+        JpegEntropyRegion(0, 16, (), 0xD9),
+        JpegDimensionEvidence(16, 16, "exif_exact", 1),
+        (),
+    )
+
+    assert jpeg_repair.build_topology_operations(topology, {}) == ()
 
 
 def test_same_selector_dht_survivor_precedes_compatible_selector() -> None:
@@ -886,8 +943,11 @@ def test_same_selector_dht_survivor_precedes_compatible_selector() -> None:
 
 
 def test_topology_planning_never_uses_pillow(monkeypatch) -> None:
-    clean = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=32, height=16)
-    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+    thumbnail = baseline_jpeg(size=(16, 8))
+    clean = _with_exif_dimensions(
+        baseline_jpeg(size=(64, 32)), width=64, height=32, thumbnail=thumbnail
+    )
+    damaged = _delete_segments(clean, markers=(0xC0, 0xDA))
 
     import PIL.Image
 
