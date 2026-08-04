@@ -466,6 +466,49 @@ def test_generation_collision_keeps_one_page_and_matching_kids_reference():
     assert dict(pages_root.dictionary)[b"Count"] == 1
 
 
+def test_catalog_and_pages_generation_collision_is_rejected_or_renumbered(
+    tmp_path: Path,
+) -> None:
+    payload = b"0 0 20 20 re f"
+    source = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Type /Catalog /Pages 1 1 R >> endobj\n"
+        b"1 1 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 1 1 R /MediaBox [0 0 72 72] /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(payload)).encode("ascii")
+        + b" >>\nstream\n"
+        + payload
+        + b"\nendstream\nendobj\n"
+    )
+
+    plans = tuple(
+        plan
+        for plan in generate_pdf_plans(source, parse_pdf(source))
+        if plan.name == "canonical_pdf_reconstruction"
+    )
+
+    if not plans:
+        return
+    repaired = apply_patch_plan(source, plans[0])
+    output = tmp_path / "renumbered-roots.pdf"
+    output.write_bytes(repaired)
+    result = validate_pdf(output)
+    rebuilt = parse_pdf(repaired)
+    catalog = next(
+        obj
+        for obj in rebuilt.objects
+        if dict(obj.dictionary).get(b"Type") == b"Catalog"
+    )
+    pages_reference = dict(catalog.dictionary)[b"Pages"]
+
+    assert result.loadable is True
+    assert result.metrics["dangling_refs"] == 0
+    assert len({obj.number for obj in rebuilt.objects}) == len(rebuilt.objects)
+    assert pages_reference != (catalog.number, catalog.generation, b"R")
+    assert pages_reference[:2] in {(obj.number, obj.generation) for obj in rebuilt.objects}
+
+
 def test_empty_content_stream_does_not_produce_a_reconstruction_plan():
     source = minimal_pdf(stream_payload=b"")
     damaged = source[: source.index(b"xref")]

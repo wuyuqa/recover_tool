@@ -785,8 +785,15 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
         pages_root = pages_roots[0] if pages_roots else None
     pages_number = pages_root.number if pages_root is not None else maximum + 1
     catalog_number = catalog.number if catalog is not None else maximum + (2 if pages_root is None else 1)
+    pages_generation = pages_root.generation if pages_root is not None else 0
+    renumbered_pages_root = pages_number == catalog_number
+    if renumbered_pages_root:
+        pages_number = maximum + 1
+        pages_generation = 0
+        if not valid_classic_object_key(pages_number, pages_generation):
+            return tuple(plans)
     root_key = (catalog_number, catalog.generation if catalog is not None else 0)
-    pages_key = (pages_number, pages_root.generation if pages_root is not None else 0)
+    pages_key = (pages_number, pages_generation)
 
     page_records = [
         record
@@ -863,6 +870,8 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     ]
     if orphan_object_count:
         assumptions.append("resynchronized orphan objects have independently verified source boundaries")
+    if renumbered_pages_root:
+        assumptions.append("Catalog and Pages roots sharing an object number are structurally renumbered")
     plans.append(
         PatchPlan(
             "canonical_pdf_reconstruction",
