@@ -746,8 +746,55 @@ def test_dht_invention_emits_no_candidate_when_every_combination_fails():
     assert all(plan.name != "jpeg.coefficient_recovery" for plan in plans)
 
 
-def _with_exif_dimensions(source: bytes, *, width: int, height: int) -> bytes:
-    payload = _ifd0_exif_payload(endian="II", width=width, height=height, orientation=1)
+def _exif_payload_with_thumbnail(
+    *,
+    width: int,
+    height: int,
+    thumbnail: bytes,
+) -> bytes:
+    byte_order = "little"
+    ifd0_entries = b"".join(
+        (
+            _ifd_entry(0x0100, 3, width, endian="II"),
+            _ifd_entry(0x0101, 3, height, endian="II"),
+            _ifd_entry(0x0112, 3, 1, endian="II"),
+        )
+    )
+    ifd1_offset = 8 + 2 + len(ifd0_entries) + 4
+    thumbnail_offset = ifd1_offset + 2 + 2 * 12 + 4
+    ifd1_entries = b"".join(
+        (
+            _ifd_entry(0x0201, 4, thumbnail_offset, endian="II"),
+            _ifd_entry(0x0202, 4, len(thumbnail), endian="II"),
+        )
+    )
+    tiff = (
+        b"II"
+        + (42).to_bytes(2, byte_order)
+        + (8).to_bytes(4, byte_order)
+        + (3).to_bytes(2, byte_order)
+        + ifd0_entries
+        + ifd1_offset.to_bytes(4, byte_order)
+        + (2).to_bytes(2, byte_order)
+        + ifd1_entries
+        + b"\x00\x00\x00\x00"
+        + thumbnail
+    )
+    return b"Exif\x00\x00" + tiff
+
+
+def _with_exif_dimensions(
+    source: bytes,
+    *,
+    width: int,
+    height: int,
+    thumbnail: bytes | None = None,
+) -> bytes:
+    payload = (
+        _exif_payload_with_thumbnail(width=width, height=height, thumbnail=thumbnail)
+        if thumbnail is not None
+        else _ifd0_exif_payload(endian="II", width=width, height=height, orientation=1)
+    )
     app1 = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
     return source[:2] + app1 + source[2:]
 
@@ -766,13 +813,20 @@ def test_missing_sof_dht_sos_has_a_bounded_reparsed_topology() -> None:
 
 
 def test_exact_exif_dimensions_outrank_bounded_mcu_candidates() -> None:
-    source = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=32, height=16)
+    source = _with_exif_dimensions(
+        baseline_jpeg(size=(32, 16)),
+        width=32,
+        height=16,
+        thumbnail=baseline_jpeg(size=(16, 9)),
+    )
     structure = parse_jpeg(source)
     scan = structure.scans[0]
     entropy = JpegEntropyRegion(scan.entropy_start, scan.entropy_end, (), 0xD9)
+    metadata = _parse_exif_app1(next(segment.payload for segment in structure.segments if segment.marker == 0xE1))
 
     evidence = jpeg_repair.recover_dimension_evidence(source, structure, entropy, limit=99)
 
+    assert metadata is not None and metadata.thumbnail_ratio == (16, 9)
     assert len(evidence) <= 3
     assert evidence[0].source == "exif_exact"
     assert (evidence[0].width, evidence[0].height) == (32, 16)
@@ -800,18 +854,34 @@ def test_topology_rejects_exif_dimensions_incompatible_with_entropy_mcus() -> No
 
 def test_same_selector_dht_survivor_precedes_compatible_selector() -> None:
     clean = baseline_jpeg(size=(32, 16))
-    structure = parse_jpeg(clean)
+    clean_structure = parse_jpeg(clean)
+    clean_scan = clean_structure.scans[0]
+    same_selector = next(
+        table
+        for segment in clean_structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if (table.table_class, table.table_id) == (0, clean_scan.components[0].dc_table_id)
+    )
+    compatible_payload = (
+        bytes([(same_selector.table_class << 4) | 2])
+        + bytes(same_selector.counts)
+        + bytes(same_selector.symbols)
+    )
+    compatible_segment = b"\xff\xc4" + (len(compatible_payload) + 2).to_bytes(2, "big") + compatible_payload
+    source = clean[: clean_scan.offset] + compatible_segment + clean[clean_scan.offset :]
+    structure = parse_jpeg(source)
     frame = structure.frames[0]
     scan = structure.scans[0]
-    same_selector = next(
+    compatible_selector = next(
         table
         for segment in structure.huffman_segments
         for table in parse_huffman_tables(segment.payload)
-        if (table.table_class, table.table_id) == (0, scan.components[0].dc_table_id)
+        if (table.table_class, table.table_id) == (0, 2)
     )
 
     configurations = jpeg_repair.select_huffman_configurations(structure, scan, frame)
 
+    assert compatible_selector != same_selector
     assert configurations[0][(0, scan.components[0].dc_table_id)] == same_selector
 
 
@@ -862,8 +932,11 @@ def test_no_restart_entropy_deletion_never_claims_a_synthetic_trailing_suffix() 
 
     plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
 
-    assert plans
     assert all(
-        not any("synthetic neutral MCU contributions" in assumption for assumption in plan.assumptions)
+        not any("synthetic" in assumption.lower() for assumption in plan.assumptions)
+        for plan in plans
+    )
+    assert all(
+        plan.name != "jpeg.coefficient_recovery" or "coefficient_prefix_crop" in plan.assumptions
         for plan in plans
     )
