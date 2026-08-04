@@ -144,7 +144,7 @@ def test_resync_rejects_object_headers_inside_confirmed_lexical_regions(insert: 
 
 def test_resync_candidate_bound_is_reported_after_more_than_512_anchors() -> None:
     anchors = b"".join(
-        f"{number} 0 obj << /Type /X >> endobj\n".encode("ascii")
+        f"{number} 0 obj invalid\n".encode("ascii")
         for number in range(4, 517)
     )
     source = b"1 0 obj << /Length 999 >>\nstream\nunterminated\n" + anchors
@@ -152,6 +152,38 @@ def test_resync_candidate_bound_is_reported_after_more_than_512_anchors() -> Non
     graph = parse_pdf(source)
 
     assert any(issue.category == "orphan_candidate_bound" for issue in graph.issues)
+
+
+def test_resync_object_bound_stops_before_candidate_bound() -> None:
+    anchors = b"".join(
+        f"{number} 0 obj << /Type /X >> endobj\n".encode("ascii")
+        for number in range(4, 517)
+    )
+    source = b"1 0 obj << /Length 999 >>\nstream\nunterminated\n" + anchors
+
+    graph = parse_pdf(source)
+
+    assert len(graph.orphan_objects) == 256
+    assert any(issue.category == "orphan_object_bound" for issue in graph.issues)
+    assert not any(issue.category == "orphan_candidate_bound" for issue in graph.issues)
+
+
+def test_accepted_orphan_stream_payload_anchors_do_not_consume_candidate_budget() -> None:
+    payload = b"99 0 obj " * 512
+    source = (
+        b"1 0 obj << /Length 999 >>\nstream\nunterminated\n"
+        b"4 0 obj << /Length "
+        + str(len(payload)).encode("ascii")
+        + b" >>\nstream\n"
+        + payload
+        + b"\nendstream\nendobj\n"
+        b"junk\n5 0 obj << /Type /Page >> endobj\n"
+    )
+
+    graph = parse_pdf(source)
+
+    assert {obj.number for obj in graph.orphan_objects} >= {4, 5}
+    assert not any(issue.category == "orphan_candidate_bound" for issue in graph.issues)
 
 
 def test_resync_rejects_candidate_larger_than_two_mib() -> None:

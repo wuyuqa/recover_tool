@@ -82,3 +82,22 @@ Final pre-approval evidence:
 - Updated PDF format plus model compatibility: `118 passed`.
 
 Independent final review: approved with no Critical or Important findings.
+
+## Candidate-budget fix round 1
+
+Review found that eager discovery charged raw anchors inside a newly accepted orphan stream against the 512-candidate cap before the stream range could become opaque. A RED regression used a directly length-bounded orphan stream containing 512 `99 0 obj` payload patterns, invalid continuation that kept the tail opaque to normal parsing, and a later valid orphan object. The old flow recovered the stream, emitted a false `orphan_candidate_bound`, and missed the later orphan.
+
+Discovery now returns a bounded batch plus the first overflow offset. Resynchronization processes each batch before continuing discovery, adds accepted object ranges to the next source-gap exclusion set, and charges only anchors outside those dynamic ranges to one global 512-candidate budget. A provisional raw overflow inside an accepted stream resumes at that offset with the stream excluded, so the next scan jumps to the stream end. True candidate and 256-object limit diagnostics remain bounded; objects beyond the acceptance cap are not parsed.
+
+Fix evidence:
+
+- Payload-anchor regression: `1 passed`.
+- Candidate-limit and arbitrary-byte property selection: `4 passed`.
+- Updated parser suite: `56 passed`.
+- Updated PDF format plus model compatibility: `119 passed`.
+
+Follow-up review found that discovery continued after the 256-object acceptance cap and could add a later candidate-limit issue. The candidate-bound regression now uses 513 lexically valid but unparsable anchors, isolating that budget. A new RED regression with 513 valid objects requires exactly 256 accepted orphans, `orphan_object_bound`, and no `orphan_candidate_bound`. Resynchronization now stops both the candidate loop and outer discovery loop at the first object beyond the acceptance cap.
+
+Limit-precedence focused evidence: `3 passed, 54 deselected`.
+
+Final fix-round verification: parser `57 passed`; PDF format plus model compatibility `120 passed`; compileall and scoped diff checks exited 0. Independent re-review approved with no Critical or Important findings.

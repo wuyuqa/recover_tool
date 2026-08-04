@@ -212,14 +212,13 @@ def _immediately_follows_control_line(data: bytes, start: int, offset: int, keyw
     return data[line_start:cursor].strip(_PDF_WHITESPACE) == keyword
 
 
-def _resync_candidate_offsets(
+def _discover_resync_candidate_offsets(
     data: bytes,
     *,
     start: int,
     stop: int,
     excluded: tuple[tuple[int, int], ...],
-    issues: list[DamageIssue],
-) -> tuple[int, ...]:
+) -> tuple[tuple[int, ...], int | None]:
     start = max(0, min(len(data), start))
     stop = max(start, min(len(data), stop))
     excluded = _merge_ranges(excluded)
@@ -249,10 +248,31 @@ def _resync_candidate_offsets(
             if not 1 <= number <= 100_000 or not 0 <= generation <= 65_534:
                 continue
             if len(candidates) >= _MAX_RESYNC_CANDIDATES:
-                _add_issue(issues, _issue("orphan_candidate_bound", offset, offset, "orphan candidate count exceeded bound"))
-                return tuple(candidates)
+                return tuple(candidates), offset
             candidates.append(offset)
-    return tuple(candidates)
+    return tuple(candidates), None
+
+
+def _resync_candidate_offsets(
+    data: bytes,
+    *,
+    start: int,
+    stop: int,
+    excluded: tuple[tuple[int, int], ...],
+    issues: list[DamageIssue],
+) -> tuple[int, ...]:
+    candidates, overflow = _discover_resync_candidate_offsets(
+        data,
+        start=start,
+        stop=stop,
+        excluded=excluded,
+    )
+    if overflow is not None:
+        _add_resync_limit_issue(
+            issues,
+            _issue("orphan_candidate_bound", overflow, overflow, "orphan candidate count exceeded bound"),
+        )
+    return candidates
 
 
 def _closed_value_end(tokens: tuple[PdfToken, ...], index: int, stop: int, depth: int = 0) -> int | None:
@@ -485,37 +505,68 @@ def _resynchronize_orphan_objects(
     excluded = _merge_ranges(_confirmed_opaque_ranges(tokens) + physical_ranges)
     if stop < len(data):
         _add_issue(issues, _issue("orphan_scan_bound", stop, stop, "orphan resynchronization scan exceeded byte bound"))
-    candidates = _resync_candidate_offsets(data, start=start, stop=stop, excluded=excluded, issues=issues)
     known_keys = {(obj.number, obj.generation) for obj in known}
     rejected_anchors = {issue.offset for issue in issues if issue.category == "impossible_object"}
     accepted: list[PdfObject] = []
     accepted_ranges: list[tuple[int, int]] = []
-    for offset in candidates:
-        if offset in rejected_anchors:
+    candidate_count = 0
+    cursor = start
+    candidate_bound_reached = False
+    object_bound_reached = False
+    while cursor < stop and not candidate_bound_reached and not object_bound_reached:
+        candidates, overflow = _discover_resync_candidate_offsets(
+            data,
+            start=cursor,
+            stop=stop,
+            excluded=excluded + tuple(accepted_ranges),
+        )
+        for offset in candidates:
+            if any(begin <= offset < end for begin, end in accepted_ranges):
+                continue
+            if candidate_count >= _MAX_RESYNC_CANDIDATES:
+                _add_resync_limit_issue(
+                    issues,
+                    _issue("orphan_candidate_bound", offset, offset, "orphan candidate count exceeded bound"),
+                )
+                candidate_bound_reached = True
+                break
+            candidate_count += 1
+            if offset in rejected_anchors:
+                continue
+            if len(accepted) >= _MAX_ORPHAN_OBJECTS:
+                _add_resync_limit_issue(
+                    issues,
+                    _issue("orphan_object_bound", offset, offset, "orphan object count exceeded bound"),
+                )
+                object_bound_reached = True
+                break
+            obj = _parse_resynchronized_object(data, offset, stop=stop, issues=issues)
+            if obj is None or (obj.number, obj.generation) in known_keys:
+                continue
+            obj_range = (obj.offset, obj.end_offset)
+            if any(_ranges_overlap(obj_range, normal_range) for normal_range in physical_ranges):
+                continue
+            if any(_ranges_overlap(obj_range, accepted_range) for accepted_range in accepted_ranges):
+                continue
+            accepted.append(obj)
+            accepted_ranges.append(obj_range)
+            known_keys.add((obj.number, obj.generation))
+            _add_issue(
+                issues,
+                _issue("orphan_resynchronized", obj.offset, obj.offset, "orphan object boundaries were independently verified"),
+            )
+        if candidate_bound_reached or object_bound_reached or overflow is None:
+            break
+        if any(begin <= overflow < end for begin, end in accepted_ranges):
+            cursor = overflow
             continue
-        if any(begin <= offset < end for begin, end in accepted_ranges):
-            continue
-        if len(accepted) >= _MAX_ORPHAN_OBJECTS:
+        if candidate_count >= _MAX_RESYNC_CANDIDATES:
             _add_resync_limit_issue(
                 issues,
-                _issue("orphan_object_bound", offset, offset, "orphan object count exceeded bound"),
+                _issue("orphan_candidate_bound", overflow, overflow, "orphan candidate count exceeded bound"),
             )
             break
-        obj = _parse_resynchronized_object(data, offset, stop=stop, issues=issues)
-        if obj is None or (obj.number, obj.generation) in known_keys:
-            continue
-        obj_range = (obj.offset, obj.end_offset)
-        if any(_ranges_overlap(obj_range, normal_range) for normal_range in physical_ranges):
-            continue
-        if any(_ranges_overlap(obj_range, accepted_range) for accepted_range in accepted_ranges):
-            continue
-        accepted.append(obj)
-        accepted_ranges.append(obj_range)
-        known_keys.add((obj.number, obj.generation))
-        _add_issue(
-            issues,
-            _issue("orphan_resynchronized", obj.offset, obj.offset, "orphan object boundaries were independently verified"),
-        )
+        cursor = overflow
     return tuple(accepted)
 
 
