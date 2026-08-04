@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from itertools import islice, product
 from math import gcd, isqrt
 
@@ -2713,7 +2714,7 @@ def _coefficient_crop_plan(
     repaired_structure = parse_jpeg(repaired)
     if not repaired_structure.frames or not repaired_structure.scans:
         return None
-    return plan
+    return replace(plan, assumptions=plan.assumptions + (f"output_sha256={sha256(repaired).hexdigest()}",))
 
 
 def generate_hard_jpeg_plans(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import warnings
@@ -23,6 +24,7 @@ def _warning_messages(
 def _plan_recovery_metrics(
     plan: PatchPlan | None,
     decoded_metrics: dict[str, float | int] | None,
+    final_bytes: bytes,
 ) -> dict[str, float | int] | None:
     """Return source-relative crop metrics only from a generated recovery plan."""
     if plan is None or plan.name != "jpeg.coefficient_recovery" or decoded_metrics is None:
@@ -31,6 +33,15 @@ def _plan_recovery_metrics(
         assumption in {"coefficient_prefix_crop", "coefficient_restart_row_crop"}
         for assumption in plan.assumptions
     ):
+        return None
+    output_digests = [
+        assumption.removeprefix("output_sha256=")
+        for assumption in plan.assumptions
+        if assumption.startswith("output_sha256=")
+    ]
+    # Callers pass only final bytes through this helper, so the digest binds a
+    # source-relative plan to this exact output without trusting JPEG metadata.
+    if len(output_digests) != 1 or output_digests[0] != sha256(final_bytes).hexdigest():
         return None
     values: dict[str, int] = {}
     for assumption in plan.assumptions:
@@ -189,7 +200,7 @@ def validate_jpeg(path: Path, *, recovery_plan: PatchPlan | None = None) -> Vali
         non_uniform_pixels=non_uniform_pixels,
         warning_count=len(warning_messages),
     )
-    plan_metrics = _plan_recovery_metrics(recovery_plan, coefficient_metrics)
+    plan_metrics = _plan_recovery_metrics(recovery_plan, coefficient_metrics, source)
     if plan_metrics is not None:
         metrics.update(plan_metrics)
     loadable = width > 0 and height > 0
@@ -250,7 +261,7 @@ def validate_jpeg_bytes(
         non_uniform_pixels=non_uniform_pixels,
         warning_count=len(warning_messages),
     )
-    plan_metrics = _plan_recovery_metrics(recovery_plan, coefficient_metrics)
+    plan_metrics = _plan_recovery_metrics(recovery_plan, coefficient_metrics, source)
     if plan_metrics is not None:
         metrics.update(plan_metrics)
     loadable = width > 0 and height > 0

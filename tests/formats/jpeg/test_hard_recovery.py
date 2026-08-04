@@ -1369,3 +1369,23 @@ def test_forged_jpeg_comment_cannot_override_recovery_plan_metrics() -> None:
     assert recovered.metrics["expected_mcus"] == 8
     assert recovered.metrics["preserved_mcus"] == 4
     assert recovered.metrics["discarded_mcus"] == 4
+
+
+def test_crop_recovery_plan_cannot_transfer_metrics_to_unrelated_jpeg() -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    scan = parse_jpeg(clean).scans[0]
+    start = scan.entropy_start + (scan.entropy_end - scan.entropy_start) // 3
+    damaged = clean[:start] + clean[start + 8 :]
+    plan = next(
+        plan
+        for plan in generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+        if plan.name == "jpeg.coefficient_recovery"
+    )
+    unrelated = baseline_jpeg(size=(64, 16), color=(17, 91, 143))
+
+    plain = validate_jpeg_bytes(unrelated)
+    mismatched = validate_jpeg_bytes(unrelated, recovery_plan=plan)
+
+    assert mismatched.metrics["expected_mcus"] == plain.metrics["expected_mcus"] == 4
+    assert mismatched.metrics["discarded_mcus"] == plain.metrics["discarded_mcus"] == 0
+    assert mismatched.metrics["entropy_preservation"] == plain.metrics["entropy_preservation"] == 1.0
