@@ -868,26 +868,6 @@ def _restart_boundary_alignment(markers: tuple[int, ...], interval_count: int) -
     return alignments[0]
 
 
-def _synthesize_mcus(
-    mutable: list[_MutableComponent],
-    mcus: tuple[tuple[tuple[int, int], ...], ...],
-    start: int,
-    count: int,
-    scan: JpegScan,
-) -> None:
-    for mcu_index in range(start, min(start + count, len(mcus))):
-        for component_index, block_index in mcus[mcu_index]:
-            component = mutable[component_index]
-            mask = 0
-            for spectral in range(scan.spectral_start, scan.spectral_end + 1):
-                natural = ZIGZAG_TO_NATURAL[spectral]
-                position = block_index * 64 + natural
-                if scan.successive_high == 0:
-                    component.values[position] = 0
-                mask |= 1 << natural
-            component.synthetic_masks[block_index] |= mask
-
-
 def decode_scan_coefficients(
     scan_bytes: bytes,
     frame: JpegFrame,
@@ -932,7 +912,6 @@ def decode_scan_coefficients(
         work_items = [(0, chunks[0] if chunks else scan_bytes, None, False)] if mcus else []
 
     preserved = 0
-    synthetic = 0
     interval_outcomes: list[IntervalOutcome] = []
     first_failure: DecodeFailure | None = None
 
@@ -942,8 +921,6 @@ def decode_scan_coefficients(
         if expected <= 0:
             continue
         if forced_synthetic or chunk is None:
-            _synthesize_mcus(mutable, mcus, mcu_start, expected, scan)
-            synthetic += expected
             failure = DecodeFailure(
                 "missing_restart_boundary",
                 0,
@@ -958,7 +935,7 @@ def decode_scan_coefficients(
             if first_failure is None:
                 first_failure = failure
             interval_outcomes.append(
-                IntervalOutcome(interval_index, 0, 0, expected, 0, marker, "synthetic", failure)
+                IntervalOutcome(interval_index, 0, 0, expected, 0, marker, "absent", failure)
             )
             continue
         reader: _BitReader | None = None
@@ -1017,8 +994,6 @@ def decode_scan_coefficients(
                     item.values[:] = values_snapshot
                     item.synthetic_masks[:] = masks_snapshot
                 decoded = 0
-            _synthesize_mcus(mutable, mcus, mcu_start + decoded, expected - decoded, scan)
-            synthetic += expected - decoded
         preserved += decoded
         interval_outcomes.append(
             IntervalOutcome(
@@ -1028,7 +1003,7 @@ def decode_scan_coefficients(
                 expected,
                 decoded,
                 marker,
-                "preserved" if decoded == expected else "synthetic" if decoded == 0 else "partial",
+                "preserved" if decoded == expected else "absent" if decoded == 0 else "partial",
                 failure,
             )
         )
@@ -1042,15 +1017,58 @@ def decode_scan_coefficients(
         expected_mcus=len(mcus),
         decoded_mcus=preserved,
         preserved_mcus=preserved,
-        synthetic_mcus=synthetic,
+        synthetic_mcus=0,
         raw_bytes_consumed=len(scan_bytes),
         clean_end=first_failure is None,
-        complete=first_failure is None and preserved == len(mcus) and synthetic == 0,
+        complete=first_failure is None and preserved == len(mcus),
         first_error_offset=None if first_failure is None else first_failure.raw_byte_offset,
         intervals=tuple(interval_outcomes),
         failure=first_failure,
     )
     return _freeze(base_grid, mutable, outcome)
+
+
+def recover_entropy_intervals(
+    scan_bytes: bytes,
+    frame: JpegFrame,
+    scan: JpegScan,
+    huffman_tables: Mapping[tuple[int, int], HuffmanTable],
+    restart_interval: int | None,
+    *,
+    prior_grid: CoefficientGrid | None = None,
+) -> CoefficientGrid:
+    """Decode only source-verifiable MCU data, leaving unavailable MCUs absent.
+
+    The decoder leaves incomplete intervals absent.  This explicit entry point
+    normalizes their provenance for publishable recovery so unavailable data is
+    never counted as decoded or allowed to authorize a full-size re-encode.
+    """
+    grid = decode_scan_coefficients(
+        scan_bytes,
+        frame,
+        scan,
+        huffman_tables,
+        restart_interval,
+        prior_grid=prior_grid,
+    )
+    outcome = grid.scan_outcomes[-1]
+    intervals = tuple(
+        replace(
+            interval,
+            disposition="absent"
+            if interval.disposition in {"synthetic", "partial"}
+            else interval.disposition,
+        )
+        for interval in outcome.intervals
+    )
+    strict_outcome = replace(
+        outcome,
+        decoded_mcus=outcome.preserved_mcus,
+        synthetic_mcus=0,
+        complete=outcome.failure is None and outcome.preserved_mcus == outcome.expected_mcus,
+        intervals=intervals,
+    )
+    return replace(grid, scan_outcomes=grid.scan_outcomes[:-1] + (strict_outcome,))
 
 
 def encode_scan_coefficients(

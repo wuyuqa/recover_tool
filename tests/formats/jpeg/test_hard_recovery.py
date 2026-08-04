@@ -13,6 +13,7 @@ from recover_tool.formats.jpeg.coefficients import (
     decode_scan_coefficients,
     encode_scan_coefficients,
     parse_huffman_tables,
+    recover_entropy_intervals,
 )
 from recover_tool.formats.jpeg.model import (
     JpegEntropyRegion,
@@ -390,7 +391,7 @@ def test_restart_intervals_round_trip_and_recover_after_a_damaged_interval(tmp_p
         image.load()
         assert image.size == (64, 32)
     assert clean_grid.scan_outcomes[-1].failure is None
-    assert damaged_grid.scan_outcomes[-1].synthetic_mcus >= 2
+    assert damaged_grid.scan_outcomes[-1].synthetic_mcus == 0
     assert damaged_grid.scan_outcomes[-1].preserved_mcus >= 2
 
 
@@ -489,7 +490,7 @@ def test_missing_restart_boundary_discards_spanning_chunk_but_resumes_later_inte
     )
     outcome = grid.scan_outcomes[-1]
 
-    assert outcome.synthetic_mcus == 4
+    assert outcome.synthetic_mcus == 0
     assert outcome.preserved_mcus == 4
     assert outcome.intervals[-1].disposition == "preserved"
 
@@ -512,7 +513,7 @@ def test_without_restart_markers_only_complete_mcu_prefix_is_preserved():
 
     assert 0 < outcome.preserved_mcus < outcome.expected_mcus
     assert outcome.decoded_mcus == outcome.preserved_mcus
-    assert outcome.synthetic_mcus == outcome.expected_mcus - outcome.preserved_mcus
+    assert outcome.synthetic_mcus == 0
     assert outcome.clean_end is False
     assert outcome.complete is False
     assert outcome.first_error_offset is not None
@@ -1196,6 +1197,54 @@ def test_no_restart_entropy_deletion_never_claims_a_synthetic_trailing_suffix() 
         not any("synthetic" in assumption.lower() for assumption in plan.assumptions)
         for plan in plans
     )
+    assert all(
+        plan.name != "jpeg.coefficient_recovery" or "coefficient_prefix_crop" in plan.assumptions
+        for plan in plans
+    )
+
+
+def test_restart_recovery_resumes_after_next_verified_rst_without_synthesis() -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 32), restart_marker_blocks=2)
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        if segment.offset < scan.offset
+        for table in parse_huffman_tables(segment.payload)
+    }
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    first_boundary = entropy.index(b"\xff\xd0")
+    second_boundary = entropy.index(b"\xff\xd1")
+    damaged_entropy = entropy[: first_boundary + 2] + entropy[second_boundary:]
+
+    grid = recover_entropy_intervals(
+        damaged_entropy,
+        frame,
+        scan,
+        tables,
+        structure.restart_interval,
+    )
+    outcome = grid.scan_outcomes[-1]
+
+    assert outcome.preserved_mcus > 0
+    assert any(
+        interval.disposition == "preserved" and interval.interval_index > 0
+        for interval in outcome.intervals
+    )
+    assert outcome.synthetic_mcus == 0
+
+
+def test_no_restart_deletion_does_not_publish_a_full_size_coefficient_suffix() -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    scan = parse_jpeg(clean).scans[0]
+    start = scan.entropy_start + (scan.entropy_end - scan.entropy_start) // 3
+    damaged = clean[:start] + clean[start + 8 :]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all("synthetic_mcus" not in plan.assumptions for plan in plans)
     assert all(
         plan.name != "jpeg.coefficient_recovery" or "coefficient_prefix_crop" in plan.assumptions
         for plan in plans

@@ -7,7 +7,7 @@ from recover_tool.core.model import DamagePrecision, PatchOpKind
 from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.repair import diagnose_jpeg, generate_jpeg_plans
-from recover_tool.formats.jpeg.validate import validate_jpeg
+from recover_tool.formats.jpeg.validate import validate_jpeg, validate_jpeg_bytes
 from tests.builders.jpeg import baseline_jpeg
 
 
@@ -489,6 +489,23 @@ def test_missing_validation_path_uses_the_same_complete_failure_result(tmp_path)
         "scan_count": 0,
         "warning_count": 1,
     }
+
+
+def test_strict_validation_reports_coefficient_preservation_metrics() -> None:
+    result = validate_jpeg_bytes(baseline_jpeg(size=(32, 16), color=(31, 97, 151)))
+
+    assert result.loadable is True
+    assert {
+        "expected_mcus",
+        "decoded_mcus",
+        "preserved_mcus",
+        "verified_post_restart_mcus",
+        "discarded_mcus",
+        "entropy_preservation",
+        "synthetic_mcus",
+    }.issubset(result.metrics)
+    assert result.metrics["preserved_mcus"] == result.metrics["expected_mcus"]
+    assert result.metrics["synthetic_mcus"] == 0
 
 
 def test_filled_resynchronization_marker_uses_first_ff_for_length_repair():

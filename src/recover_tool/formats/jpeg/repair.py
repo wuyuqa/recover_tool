@@ -2509,6 +2509,157 @@ def select_huffman_configurations(
     return tuple(dict(configuration.tables) for configuration in configurations)
 
 
+def _crop_verified_mcu_rows(
+    grid: CoefficientGrid,
+    frame: JpegFrame,
+    mcu_rows: int,
+) -> CoefficientGrid | None:
+    """Return a whole-MCU-row crop without materializing absent coefficients."""
+    if not 0 < mcu_rows < grid.mcu_rows:
+        return None
+    height = mcu_rows * 8 * grid.max_vertical_sampling
+    if height > frame.height:
+        return None
+    components = []
+    for component in grid.components:
+        block_rows = mcu_rows * component.vertical_sampling
+        block_count = component.padded_block_columns * block_rows
+        if block_rows <= 0 or block_rows > component.padded_block_rows:
+            return None
+        components.append(
+            replace(
+                component,
+                padded_block_rows=block_rows,
+                actual_block_rows=min(component.actual_block_rows, block_rows),
+                coefficients=component.coefficients[: block_count * 128],
+                synthetic_masks=component.synthetic_masks[:block_count],
+            )
+        )
+    return replace(grid, height=height, mcu_rows=mcu_rows, components=tuple(components))
+
+
+def _active_scan_tables(
+    structure: JpegStructure,
+    scan: JpegScan,
+) -> dict[tuple[int, int], HuffmanTable] | None:
+    from recover_tool.formats.jpeg.coefficients import parse_huffman_tables
+
+    tables: dict[tuple[int, int], HuffmanTable] = {}
+    try:
+        for segment in structure.huffman_segments:
+            if segment.offset >= scan.offset:
+                break
+            for table in parse_huffman_tables(segment.payload):
+                tables[(table.table_class, table.table_id)] = table
+    except ValueError:
+        return None
+    return tables
+
+
+def _coefficient_prefix_crop_plan(
+    data: bytes,
+    structure: JpegStructure,
+) -> PatchPlan | None:
+    """Publish a no-RST crop only when verified coefficients end on MCU rows."""
+    if structure.restart_interval:
+        return None
+    from recover_tool.core.patches import apply_patch_plan
+    from recover_tool.formats.jpeg.coefficients import (
+        encode_scan_coefficients,
+        recover_entropy_intervals,
+    )
+
+    frames = tuple(frame for frame in structure.frames if frame.valid and frame.marker == 0xC0)
+    scans = tuple(scan for scan in structure.scans if scan.valid)
+    if len(frames) != 1 or len(scans) != 1:
+        return None
+    frame = frames[0]
+    scan = scans[0]
+    if not _is_baseline_sequential_scan(scan, frame):
+        return None
+    tables = _active_scan_tables(structure, scan)
+    if tables is None:
+        return None
+    required = _required_huffman_classes(scan, frame)
+    if required is None or any(
+        (table_class, selector) not in tables
+        for component in scan.components
+        for table_class, selector in (
+            (0, component.dc_table_id),
+            (1, component.ac_table_id),
+        )
+        if table_class in required
+    ):
+        return None
+    try:
+        grid = recover_entropy_intervals(
+            data[scan.entropy_start : scan.entropy_end],
+            frame,
+            scan,
+            tables,
+            None,
+        )
+    except (KeyError, ValueError):
+        return None
+    outcome = grid.scan_outcomes[-1]
+    if (
+        outcome.preserved_mcus <= 0
+        or outcome.preserved_mcus >= outcome.expected_mcus
+        or outcome.preserved_mcus % grid.mcu_columns
+    ):
+        return None
+    cropped = _crop_verified_mcu_rows(grid, frame, outcome.preserved_mcus // grid.mcu_columns)
+    if cropped is None:
+        return None
+    cropped_frame = replace(frame, height=cropped.height)
+    try:
+        encoded = encode_scan_coefficients(cropped, cropped_frame, scan, tables, None)
+        verified = recover_entropy_intervals(encoded, cropped_frame, scan, tables, None)
+    except (KeyError, ValueError):
+        return None
+    verified_outcome = verified.scan_outcomes[-1]
+    if not verified_outcome.complete or verified_outcome.preserved_mcus != verified_outcome.expected_mcus:
+        return None
+    payload_start = _payload_start(data, frame.offset)
+    if payload_start is None:
+        return None
+    operations = (
+        PatchOp(
+            PatchOpKind.REPLACE,
+            payload_start + 1,
+            2,
+            cropped.height.to_bytes(2, "big"),
+            "crop SOF height to verified whole MCU rows",
+        ),
+        PatchOp(
+            PatchOpKind.REPLACE,
+            scan.entropy_start,
+            scan.entropy_end - scan.entropy_start,
+            encoded,
+            "re-encode only verified coefficient-prefix MCU rows",
+        ),
+    )
+    plan = _plan(
+        operations,
+        (
+            "coefficient_prefix_crop",
+            f"preserved_mcus={outcome.preserved_mcus}",
+            f"discarded_mcus={outcome.expected_mcus - outcome.preserved_mcus}",
+            "verified coefficients re-encoded without pixel-domain recompression",
+        ),
+        "jpeg.coefficient_recovery",
+        len(data),
+    )
+    try:
+        repaired = apply_patch_plan(data, plan)
+    except ValueError:
+        return None
+    repaired_structure = parse_jpeg(repaired)
+    if not repaired_structure.frames or not repaired_structure.scans:
+        return None
+    return plan
+
+
 def generate_hard_jpeg_plans(
     data: bytes,
     structure: JpegStructure,
@@ -2588,6 +2739,13 @@ def generate_hard_jpeg_plans(
         if topology_plans:
             combined = topology_plans + plans
             return tuple(combined[:candidate_limit])
+
+    prefix_crop = _coefficient_prefix_crop_plan(data, structure)
+    if prefix_crop is not None:
+        if len(plans) >= candidate_limit:
+            plans = plans[: candidate_limit - 1]
+        plans.append(prefix_crop)
+        return tuple(plans[:candidate_limit])
 
     from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
 

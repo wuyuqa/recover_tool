@@ -20,6 +20,66 @@ def _warning_messages(
     return tuple(sorted(messages))
 
 
+def _coefficient_metrics(source: bytes) -> dict[str, float | int] | None:
+    """Audit decoded JPEG coefficients; Pillow remains only the final loader."""
+    from recover_tool.formats.jpeg.coefficients import (
+        parse_huffman_tables,
+        recover_entropy_intervals,
+    )
+
+    structure = parse_jpeg(source)
+    frames = tuple(frame for frame in structure.frames if frame.valid)
+    scans = tuple(scan for scan in structure.scans if scan.valid)
+    if not frames or not scans:
+        return None
+    frame_index = 0
+    active_frame = None
+    prior_grid = None
+    expected = decoded = preserved = post_restart = 0
+    for scan in scans:
+        while frame_index < len(frames) and frames[frame_index].offset < scan.offset:
+            active_frame = frames[frame_index]
+            frame_index += 1
+        if active_frame is None:
+            return None
+        tables = {}
+        try:
+            for segment in structure.huffman_segments:
+                if segment.offset >= scan.offset:
+                    break
+                for table in parse_huffman_tables(segment.payload):
+                    tables[(table.table_class, table.table_id)] = table
+            grid = recover_entropy_intervals(
+                source[scan.entropy_start : scan.entropy_end],
+                active_frame,
+                scan,
+                tables,
+                structure.restart_interval,
+                prior_grid=prior_grid,
+            )
+        except (KeyError, ValueError):
+            return None
+        outcome = grid.scan_outcomes[-1]
+        expected += outcome.expected_mcus
+        decoded += outcome.decoded_mcus
+        preserved += outcome.preserved_mcus
+        post_restart += sum(
+            interval.decoded_mcus
+            for interval in outcome.intervals
+            if interval.interval_index > 0 and interval.disposition == "preserved"
+        )
+        prior_grid = grid
+    return {
+        "expected_mcus": expected,
+        "decoded_mcus": decoded,
+        "preserved_mcus": preserved,
+        "verified_post_restart_mcus": post_restart,
+        "discarded_mcus": expected - preserved,
+        "entropy_preservation": preserved / expected if expected else 0.0,
+        "synthetic_mcus": 0,
+    }
+
+
 def validate_jpeg(path: Path) -> ValidationResult:
     """Strictly validate a JPEG with Pillow without accepting truncated images."""
     metrics: dict[str, float | int | str | bool] = {
@@ -35,6 +95,9 @@ def validate_jpeg(path: Path) -> ValidationResult:
         try:
             source = path.read_bytes()
             metrics["scan_count"] = len(parse_jpeg(source).scans)
+            coefficient_metrics = _coefficient_metrics(source)
+            if coefficient_metrics is not None:
+                metrics.update(coefficient_metrics)
             with Image.open(path) as image:
                 image.verify()
             with Image.open(path) as image:
@@ -86,6 +149,9 @@ def validate_jpeg_bytes(source: bytes) -> ValidationResult:
         warnings.simplefilter("always")
         try:
             metrics["scan_count"] = len(parse_jpeg(source).scans)
+            coefficient_metrics = _coefficient_metrics(source)
+            if coefficient_metrics is not None:
+                metrics.update(coefficient_metrics)
             with Image.open(BytesIO(source)) as image:
                 image.verify()
             with Image.open(BytesIO(source)) as image:
