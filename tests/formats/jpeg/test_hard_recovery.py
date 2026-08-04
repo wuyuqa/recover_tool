@@ -5,6 +5,7 @@ from io import BytesIO
 
 import pytest
 
+import recover_tool.formats.jpeg.coefficients as jpeg_coefficients
 import recover_tool.formats.jpeg.repair as jpeg_repair
 from recover_tool.core.model import PatchOpKind, PatchPlan
 from recover_tool.core.patches import apply_patch_plan
@@ -347,6 +348,71 @@ def test_progressive_scans_share_state_and_round_trip_exact_rgb_pixels(tmp_path)
     with Image.open(clean_path) as clean_image, Image.open(round_trip_path) as round_trip_image:
         assert all(outcome.failure is None for outcome in grid.scan_outcomes)
         assert round_trip_image.convert("RGB").tobytes() == clean_image.convert("RGB").tobytes()
+
+
+def test_dri_one_decode_never_copies_the_full_coefficient_grid(monkeypatch) -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 64), restart_marker_blocks=1)
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        if segment.offset < scan.offset
+        for table in parse_huffman_tables(segment.payload)
+    }
+    real_thaw = jpeg_coefficients._thaw_grid
+
+    class NoFullCopyList(list[int]):
+        def copy(self):
+            raise AssertionError("full coefficient-grid copy is forbidden")
+
+    def bounded_thaw(frame, prior_grid):
+        grid, mutable = real_thaw(frame, prior_grid)
+        for component in mutable:
+            component.values = NoFullCopyList(component.values)
+        return grid, mutable
+
+    monkeypatch.setattr(jpeg_coefficients, "_thaw_grid", bounded_thaw)
+
+    grid = decode_scan_coefficients(
+        clean[scan.entropy_start : scan.entropy_end],
+        frame,
+        scan,
+        tables,
+        structure.restart_interval,
+    )
+
+    assert grid.scan_outcomes[-1].complete is True
+    assert grid.scan_outcomes[-1].synthetic_mcus == 0
+
+
+def test_oversized_geometry_is_rejected_before_grid_materialization(monkeypatch) -> None:
+    frame = _single_component_frame(width=65535, height=65535, marker=0xC0)
+    scan = JpegScan(
+        offset=0,
+        end_offset=0,
+        entropy_start=0,
+        entropy_end=1,
+        components=(JpegScanComponent(1, 0, 0),),
+        spectral_start=0,
+        spectral_end=63,
+        successive_high=0,
+        successive_low=0,
+        frame_marker=0xC0,
+        frame_component_ids=(1,),
+        valid=True,
+    )
+    monkeypatch.setattr(
+        jpeg_coefficients,
+        "_thaw_grid",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("hostile geometry reached grid allocation")
+        ),
+    )
+
+    with pytest.raises(ValueError, match="coefficient decode work budget exceeded"):
+        decode_scan_coefficients(b"\x00", frame, scan, {}, None)
 
 
 def test_restart_intervals_round_trip_and_recover_after_a_damaged_interval(tmp_path):

@@ -109,7 +109,6 @@ class _CodecError(ValueError):
 
 def _decode_work_budget(
     scan_bytes: bytes,
-    mcus: tuple[tuple[tuple[int, int], ...], ...],
     restart_interval: int | None,
 ) -> int:
     """Bound coefficient work by the source entropy payload.
@@ -122,6 +121,33 @@ def _decode_work_budget(
     """
     source_units = 256 if restart_interval and restart_interval > 0 else 64
     return max(4096, len(scan_bytes) * source_units)
+
+
+def _scan_geometry(frame: JpegFrame, scan: JpegScan) -> tuple[int, int]:
+    """Return MCU count and blocks per MCU without allocating coefficient state."""
+    if not frame.valid or not frame.components or not scan.components:
+        raise ValueError("invalid JPEG scan geometry")
+    hmax = max(component.horizontal_sampling for component in frame.components)
+    vmax = max(component.vertical_sampling for component in frame.components)
+    component_ids = {component.component_id for component in frame.components}
+    selected = tuple(item for item in scan.components if item.component_id in component_ids)
+    if len(selected) != len(scan.components):
+        raise ValueError("scan references unknown frame component")
+    if len(selected) > 1:
+        mcu_columns = (frame.width + 8 * hmax - 1) // (8 * hmax)
+        mcu_rows = (frame.height + 8 * vmax - 1) // (8 * vmax)
+        blocks_per_mcu = sum(
+            component.horizontal_sampling * component.vertical_sampling
+            for component in frame.components
+            if component.component_id in {item.component_id for item in selected}
+        )
+        return mcu_columns * mcu_rows, blocks_per_mcu
+    component = next(
+        component for component in frame.components if component.component_id == selected[0].component_id
+    )
+    block_columns = (frame.width * component.horizontal_sampling + 8 * hmax - 1) // (8 * hmax)
+    block_rows = (frame.height * component.vertical_sampling + 8 * vmax - 1) // (8 * vmax)
+    return block_columns * block_rows, 1
 
 
 def _snapshot_blocks(
@@ -932,14 +958,15 @@ def decode_scan_coefficients(
     *,
     prior_grid: CoefficientGrid | None = None,
 ) -> CoefficientGrid:
+    mcu_count, blocks_per_mcu = _scan_geometry(frame, scan)
+    work_budget = _decode_work_budget(scan_bytes, restart_interval)
+    estimated_work = mcu_count * blocks_per_mcu * 64
+    if estimated_work > work_budget:
+        raise ValueError("coefficient decode work budget exceeded")
     base_grid, mutable = _thaw_grid(frame, prior_grid)
     if frame.marker == 0xC2:
         _validate_progressive_state(mutable, scan)
     mcus = _scan_mcus(base_grid, frame, scan)
-    work_budget = _decode_work_budget(scan_bytes, mcus, restart_interval)
-    estimated_work = sum(len(mcu) * 64 for mcu in mcus)
-    if estimated_work > work_budget:
-        raise ValueError("coefficient decode work budget exceeded")
     availability = list(base_grid.mcu_availability)
     if len(availability) != len(mcus):
         availability = [False] * len(mcus)
@@ -1003,8 +1030,13 @@ def decode_scan_coefficients(
             continue
         reader: _BitReader | None = None
         decoded = 0
-        interval_snapshot = [(item.values.copy(), item.synthetic_masks.copy()) for item in mutable]
-        availability_snapshot = availability.copy()
+        interval_blocks = tuple(
+            block
+            for mcu in mcus[mcu_start : mcu_start + expected]
+            for block in mcu
+        )
+        interval_snapshot = _snapshot_blocks(mutable, interval_blocks)
+        availability_snapshot = availability[mcu_start : mcu_start + expected]
         predictors = {component.component_id: 0 for component in frame.components}
         eobrun = [0]
         failure: DecodeFailure | None = None
@@ -1058,10 +1090,8 @@ def decode_scan_coefficients(
             if first_failure is None:
                 first_failure = failure
             if restart_interval:
-                for item, (values_snapshot, masks_snapshot) in zip(mutable, interval_snapshot):
-                    item.values[:] = values_snapshot
-                    item.synthetic_masks[:] = masks_snapshot
-                availability[:] = availability_snapshot
+                _restore_blocks(mutable, interval_snapshot)
+                availability[mcu_start : mcu_start + expected] = availability_snapshot
                 decoded = 0
         preserved += decoded
         interval_outcomes.append(
