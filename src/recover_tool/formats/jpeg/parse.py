@@ -3,6 +3,7 @@ from __future__ import annotations
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType
 from recover_tool.formats.jpeg.entropy import iter_entropy_events
 from recover_tool.formats.jpeg.model import (
+    JpegEntropyRegion,
     JpegFrame,
     JpegFrameComponent,
     JpegScan,
@@ -30,6 +31,8 @@ _SOF_MARKERS = {
 _LENGTH_MARKERS = {*range(0xE0, 0xF0), 0xDB, 0xC4, 0xCC, 0xDC, 0xDD, 0xDE, 0xDF, 0xDA, 0xFE, *_SOF_MARKERS}
 _LEGAL_MARKERS = _STANDALONE_MARKERS | _LENGTH_MARKERS
 _MAX_ISSUES = 32
+_MAX_ENTROPY_DIAGNOSTIC_SCAN_BYTES = 16 << 10
+_MIN_ENTROPY_REGION_BYTES = 16
 
 
 def _marker_at(data: bytes, offset: int) -> tuple[int, int] | None:
@@ -321,3 +324,91 @@ def parse_jpeg(data: bytes) -> JpegStructure:
         huffman_segments=tuple(huffman_segments),
         restart_interval=restart_interval,
     )
+
+
+def find_entropy_regions(data: bytes, start: int = 0, *, limit: int = 3) -> tuple[JpegEntropyRegion, ...]:
+    """Find bounded runs that obey JPEG entropy byte-stuffing semantics."""
+    maximum = min(max(0, limit), 3)
+    if maximum == 0 or not data:
+        return ()
+
+    segment_spans = tuple(
+        sorted((segment.offset, segment.end_offset) for segment in parse_jpeg(data).segments)
+    )
+    regions: list[JpegEntropyRegion] = []
+    cursor = min(max(0, start), len(data))
+
+    while cursor < len(data) and len(regions) < maximum:
+        containing_span = next(
+            ((span_start, span_end) for span_start, span_end in segment_spans if span_start <= cursor < span_end),
+            None,
+        )
+        if containing_span is not None:
+            cursor = containing_span[1]
+            continue
+
+        candidate_start = cursor
+        scan_stop = min(len(data), candidate_start + _MAX_ENTROPY_DIAGNOSTIC_SCAN_BYTES)
+        offset = candidate_start
+        restart_markers: list[int] = []
+        has_entropy_escape = False
+        terminal_marker: int | None = None
+        candidate_end = scan_stop
+        next_cursor = scan_stop
+        valid = True
+
+        while offset < scan_stop:
+            if data[offset] != 0xFF:
+                offset += 1
+                continue
+
+            marker_prefix = offset
+            code_offset = offset + 1
+            while code_offset < scan_stop and data[code_offset] == 0xFF:
+                code_offset += 1
+            if code_offset >= scan_stop:
+                valid = False
+                next_cursor = scan_stop
+                break
+
+            marker = data[code_offset]
+            has_fill = code_offset > marker_prefix + 1
+            if marker == 0x00 and not has_fill:
+                has_entropy_escape = True
+                offset = code_offset + 1
+                continue
+
+            if 0xD0 <= marker <= 0xD7 and not has_fill:
+                has_entropy_escape = True
+                restart_markers.append(code_offset)
+                offset = code_offset + 1
+                continue
+
+            if marker in _LEGAL_MARKERS:
+                candidate_end = marker_prefix
+                terminal_marker = marker
+                next_cursor = code_offset + 1
+                break
+
+            valid = False
+            next_cursor = code_offset + 1
+            break
+
+        terminated = terminal_marker is not None
+        long_enough = candidate_end - candidate_start >= _MIN_ENTROPY_REGION_BYTES
+        if valid and (long_enough or (has_entropy_escape and terminated)):
+            regions.append(
+                JpegEntropyRegion(
+                    start=candidate_start,
+                    end=candidate_end,
+                    restart_markers=tuple(restart_markers),
+                    terminal_marker=terminal_marker,
+                )
+            )
+
+        if next_cursor <= cursor:
+            next_cursor = cursor + 1
+        cursor = next_cursor
+
+    regions.sort(key=lambda region: (region.start, -(region.end - region.start)))
+    return tuple(regions[:maximum])

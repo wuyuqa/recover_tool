@@ -63,7 +63,44 @@ def test_find_entropy_regions_accepts_stuffing_rst_and_eoi_only() -> None:
 
     regions = jpeg_parse.find_entropy_regions(data, start=6)
 
-    assert regions == (JpegEntropyRegion(6, 13, (10,), 0xD9),)
+    assert regions == (JpegEntropyRegion(6, 13, (11,), 0xD9),)
+
+
+def test_entropy_region_keeps_ff00_as_data_and_reports_restart_offsets() -> None:
+    data = b"\xff\xd8\xff\x00\x7f\xff\xd3\x01\xff\xd9"
+    region = jpeg_parse.find_entropy_regions(data, start=2)[0]
+    assert region.restart_markers == (6,)
+    assert region.end == 8
+    assert region.terminal_marker == 0xD9
+
+
+def test_entropy_region_stops_at_legal_nonrestart_marker_without_consuming_it() -> None:
+    data = b"\x11\xff\x00\x22\xff\xdb\x00\x43"
+    region = jpeg_parse.find_entropy_regions(data)[0]
+    assert (region.end, region.terminal_marker) == (4, 0xDB)
+
+
+def test_entropy_region_rejects_dangling_ff_after_a_long_run() -> None:
+    assert jpeg_parse.find_entropy_regions(b"A" * 16 + b"\xff") == ()
+
+
+def test_entropy_region_excludes_fill_bytes_before_terminal_marker() -> None:
+    region = jpeg_parse.find_entropy_regions(b"A" * 16 + b"\xff\xff\xd9")[0]
+    assert (region.end, region.terminal_marker) == (16, 0xD9)
+
+
+def test_entropy_region_skips_known_parsed_segment_spans() -> None:
+    app = _segment(0xE1, b"metadata-is-not-entropy")
+    data = app + b"\x11\xff\x00\x22\xff\xd9"
+    assert jpeg_parse.find_entropy_regions(data) == (
+        JpegEntropyRegion(len(app), len(app) + 4, (), 0xD9),
+    )
+
+
+def test_entropy_region_limit_is_hard_capped_at_three() -> None:
+    run = b"\x11\xff\x00\x22\xff\xd9"
+    assert len(jpeg_parse.find_entropy_regions(run * 4, limit=99)) == 3
+    assert jpeg_parse.find_entropy_regions(run, limit=0) == ()
 
 
 @pytest.mark.parametrize("data", [b"\xff\x11random", b"\xff\xe1metadata", b"\xff\xc4table"])
