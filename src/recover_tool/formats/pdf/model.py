@@ -63,6 +63,7 @@ class PdfObject:
     decoded_end_offset: int | None = None
     container_index: int | None = None
     orphan: bool = False
+    body_kind: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

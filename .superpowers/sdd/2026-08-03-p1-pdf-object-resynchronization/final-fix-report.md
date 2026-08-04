@@ -39,3 +39,23 @@ After the minimal fixes:
 - P1/P0 integration gate covering PDF parser, repair, extraction, core model, runtime isolation, and pipeline CLI: `194 passed in 137.28s`.
 - `conda run -n py310 python -m compileall -q src/recover_tool/formats/pdf`: exit 0.
 - Scoped `git diff --check`: exit 0; only the repository's configured LF-to-CRLF notices were printed.
+
+## Residual Important Review Addendum
+
+### Root causes and fixes
+
+1. `PdfObject.dictionary` records the first parsed dictionary anywhere in an object body, so it cannot identify the top-level body type. An array body such as `[6 0 R << /K 7 0 R >>]` was therefore mistaken for a dictionary and dependency closure omitted reference `6 0 R`. `PdfObject.body_kind` now records the first non-comment top-level parser token for normal, resynchronized, and object-stream members. Closure traverses parsed dictionary values only for a genuine top-level `DICT_START`, retains stream `/Length` exclusion there, and otherwise traverses every lexical `PdfObject.reference`. Canonical serialization uses the same parser-derived distinction and preserves non-dictionary body bytes from the source instead of promoting a nested dictionary.
+2. Form warning traversal checked stream boundaries and filter names but did not require supported filters to decode or the decoded Form content to tokenize. It consequently recursed through corrupt Forms and could publish a nested JPEG. Supported but undecodable Forms now emit `undecodable_form_stream`; invalid decoded Form content emits `invalid_form_stream`. Both warnings are recorded deterministically before recursion stops, and only image references reached through verified Form streams remain artifact candidates.
+
+### TDD evidence
+
+- Focused RED: `3 failed` for the nested array/dictionary dependency, corrupt supported-Flate Form, and invalid decoded Form. The Form failures demonstrated nested JPEG promotion as well as missing warnings.
+- Focused GREEN: `3 passed in 0.62s`.
+- Full PDF regression suite: `140 passed in 28.49s`.
+- P1/P0 integration gate (`tests/formats/pdf`, core model, runtime isolation, and pipeline CLI): `196 passed in 112.48s`.
+
+### Bounds and isolation
+
+- Existing limits remain unchanged: 16 MiB resynchronization scan, 512 resync candidates, 256 accepted orphans, 1 MiB per resynchronized object, 4096 dependency objects, and 4096 warning-traversal XObjects.
+- Top-level body classification is produced by the bounded tokenizer/parser state already used to construct each object. Form decisions use only supplied source bytes and parser-derived decoded stream state.
+- No filename, hash, fixture, training-data, reference-data, network, or external PDF-library input was added. Artifact bytes still originate only from verified source stream ranges.

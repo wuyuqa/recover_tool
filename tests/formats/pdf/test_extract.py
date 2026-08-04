@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import zlib
+
 from recover_tool.formats.pdf.extract import extract_pdf_artifacts
 from recover_tool.formats.pdf.parse import parse_pdf
 from tests.builders.jpeg import baseline_jpeg
@@ -221,6 +223,63 @@ def test_unsupported_form_filter_warns_before_nested_traversal_stops() -> None:
 
     assert artifacts.images == ()
     assert artifacts.warnings == ("unsupported_form_filter",)
+
+
+def _pdf_with_invalid_form_and_nested_image(
+    form_payload: bytes,
+    *,
+    form_filter: bytes = b"",
+) -> bytes:
+    jpeg = baseline_jpeg()
+    form = (
+        b"3 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 10 10] "
+        b"/Resources << /XObject << /Im0 4 0 R >> >>"
+        + form_filter
+        + b" /Length "
+        + str(len(form_payload)).encode("ascii")
+        + b" >>\nstream\n"
+        + form_payload
+        + b"\nendstream\nendobj\n"
+    )
+    image = (
+        b"4 0 obj << /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+        b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "
+        + str(len(jpeg)).encode("ascii")
+        + b" >>\nstream\n"
+        + jpeg
+        + b"\nendstream\nendobj\n"
+    )
+    return _pdf_with_resources(
+        b"/Fm0 Do",
+        b"<< /XObject << /Fm0 3 0 R >> >>",
+        form,
+        image,
+    )
+
+
+def test_corrupt_supported_flate_form_warns_without_promoting_nested_image() -> None:
+    source = _pdf_with_invalid_form_and_nested_image(
+        b"not-flate-data",
+        form_filter=b" /Filter /FlateDecode",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert artifacts.warnings == ("undecodable_form_stream",)
+
+
+def test_invalid_decoded_form_warns_without_promoting_nested_image() -> None:
+    invalid_content = zlib.compress(b"(")
+    source = _pdf_with_invalid_form_and_nested_image(
+        invalid_content,
+        form_filter=b" /Filter /FlateDecode",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert artifacts.warnings == ("invalid_form_stream",)
 
 
 def test_dct_stream_with_trailing_bytes_fails_strict_buffer_check() -> None:

@@ -71,18 +71,21 @@ def _inspect_image_warning(
     image_keys: frozenset[tuple[int, int]],
     physical: dict[tuple[int, int], PdfObject],
     warnings: list[str],
-) -> None:
+) -> bool:
     if reference not in image_keys:
-        return
+        return False
     if reference in duplicate_keys:
         warnings.append("ambiguous_image_stream")
-        return
+        return False
     image = physical.get(reference)
     stream = image.stream if image is not None else None
     if stream is None or not stream.valid:
         warnings.append("ambiguous_image_stream")
+        return False
     elif stream.filters not in {(), (b"DCTDecode",)}:
         warnings.append("unsupported_image_filter")
+        return False
+    return True
 
 
 def _verified_dictionary(
@@ -125,9 +128,10 @@ def _inspect_xobject_warnings(
     form_keys: frozenset[tuple[int, int]],
     physical: dict[tuple[int, int], PdfObject],
     warnings: list[str],
-) -> None:
+) -> frozenset[tuple[int, int]]:
     pending = deque(initial)
     visited: set[tuple[int, int]] = set()
+    extractable_images: set[tuple[int, int]] = set()
     while pending:
         reference = pending.popleft()
         if reference in visited:
@@ -136,7 +140,8 @@ def _inspect_xobject_warnings(
             warnings.append("xobject_warning_limit")
             break
         visited.add(reference)
-        _inspect_image_warning(reference, duplicate_keys, image_keys, physical, warnings)
+        if _inspect_image_warning(reference, duplicate_keys, image_keys, physical, warnings):
+            extractable_images.add(reference)
         if reference not in form_keys:
             continue
         if reference in duplicate_keys:
@@ -157,16 +162,23 @@ def _inspect_xobject_warnings(
         ):
             warnings.append("unsupported_form_filter")
             continue
+        if resource.stream.decoded is None:
+            warnings.append("undecodable_form_stream")
+            continue
+        if _tokenize_content(resource.stream.decoded) is None:
+            warnings.append("invalid_form_stream")
+            continue
         pending.extend(
             _xobject_references(_entry(resource, b"Resources"), duplicate_keys, physical)
         )
+    return frozenset(extractable_images)
 
 
 def _inspect_page_stream_warnings(
     graph: PdfGraph,
     physical: dict[tuple[int, int], PdfObject],
     warnings: list[str],
-) -> None:
+) -> frozenset[tuple[int, int]]:
     duplicate_keys = frozenset(graph.duplicate_object_keys)
     image_keys = frozenset(
         (obj.number, obj.generation)
@@ -178,6 +190,7 @@ def _inspect_page_stream_warnings(
         for obj in graph.objects
         if _entry(obj, b"Subtype") == b"Form"
     )
+    extractable_images: set[tuple[int, int]] = set()
     for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
         if _entry(page, b"Type") != b"Page":
             continue
@@ -186,9 +199,12 @@ def _inspect_page_stream_warnings(
         initial = _xobject_references(
             _inherited(page, b"Resources", physical), duplicate_keys, physical
         )
-        _inspect_xobject_warnings(
-            initial, duplicate_keys, image_keys, form_keys, physical, warnings
+        extractable_images.update(
+            _inspect_xobject_warnings(
+                initial, duplicate_keys, image_keys, form_keys, physical, warnings
+            )
         )
+    return frozenset(extractable_images)
 
 
 def _decode_literal(value: bytes) -> bytes | None:
@@ -399,6 +415,7 @@ def _extract_images(
     pages: tuple[tuple[PdfObject, PdfValue | None, tuple[PdfObject, ...]], ...],
     data: bytes,
     warnings: list[str],
+    extractable_image_keys: frozenset[tuple[int, int]],
 ) -> tuple[RecoveredArtifact, ...]:
     candidates = sorted(
         {
@@ -406,6 +423,7 @@ def _extract_images(
             for _, _, dependencies in pages
             for obj in dependencies
             if _entry(obj, b"Subtype") == b"Image"
+            and (obj.number, obj.generation) in extractable_image_keys
         }.values(),
         key=lambda item: (item.number, item.generation),
     )
@@ -466,10 +484,10 @@ def extract_pdf_artifacts(data: bytes, graph: PdfGraph) -> RecoveredArtifacts:
         return RecoveredArtifacts("", (), ("source_mismatch",))
     physical = _physical_objects(graph)
     warnings: list[str] = []
-    _inspect_page_stream_warnings(graph, physical, warnings)
+    extractable_image_keys = _inspect_page_stream_warnings(graph, physical, warnings)
     pages = _eligible_pages(graph, physical)
     text, text_ranges, text_chunks = _extract_text(pages, physical, warnings)
-    images = _extract_images(pages, data, warnings)
+    images = _extract_images(pages, data, warnings, extractable_image_keys)
     return RecoveredArtifacts(
         text,
         images,

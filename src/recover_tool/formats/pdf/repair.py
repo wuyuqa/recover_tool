@@ -249,7 +249,7 @@ def _dependency_closure(
             return None
         selected[key] = obj
         selected_numbers[obj.number] = obj.generation
-        if obj.dictionary:
+        if obj.body_kind == "DICT_START":
             for name, value in obj.dictionary:
                 if obj.stream is not None and name == b"Length":
                     continue

@@ -107,7 +107,8 @@ def canonical_object_from_source(graph: PdfGraph, obj: PdfObject) -> CanonicalOb
             dictionary + b"\nstream\n" + payload + b"\nendstream",
             ((obj.stream.data_offset, obj.stream.data_end_offset),) if payload else (),
         )
-    if obj.dictionary:
+    dictionary_body = obj.body_kind == "DICT_START"
+    if dictionary_body:
         body = serialize_dictionary(obj.dictionary, drop=frozenset({b"Linearized"}))
     else:
         raw_body = graph.source[obj.body_offset : obj.body_end_offset]
@@ -116,7 +117,7 @@ def canonical_object_from_source(graph: PdfGraph, obj: PdfObject) -> CanonicalOb
         body = raw_body[leading:trailing]
     if not body:
         raise ValueError("object has no serializable body")
-    source_ranges = () if obj.dictionary else ((obj.body_offset + leading, obj.body_offset + trailing),)
+    source_ranges = () if dictionary_body else ((obj.body_offset + leading, obj.body_offset + trailing),)
     return CanonicalObject(obj.number, obj.generation, body, source_ranges)
 
 

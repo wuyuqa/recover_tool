@@ -90,6 +90,17 @@ def _dictionary_for(tokens: tuple[PdfToken, ...], start: int, stop: int) -> tupl
     return ()
 
 
+def _top_level_body_kind(
+    tokens: tuple[PdfToken, ...],
+    start: int,
+    stop: int,
+) -> str | None:
+    return next(
+        (tokens[index].kind for index in range(start, stop) if tokens[index].kind != "COMMENT"),
+        None,
+    )
+
+
 def _references_for(tokens: tuple[PdfToken, ...], start: int, stop: int) -> tuple[PdfReference, ...]:
     references: list[PdfReference] = []
     for index in range(start, max(start, stop - 2)):
@@ -462,6 +473,7 @@ def _parse_resynchronized_object(
         references,
         stream,
         orphan=True,
+        body_kind=tokens[3].kind,
     )
 
 
@@ -710,7 +722,20 @@ def parse_pdf(data: bytes) -> PdfGraph:
         dictionary = _dictionary_for(tokens, index + 3, end)
         references = _references_for(tokens, index + 3, end)
         stream = _stream_for(tokens, index + 3, end, dictionary)
-        objects.append(PdfObject(number, generation, tokens[index].offset, tokens[end].end_offset, tokens[index + 2].end_offset, tokens[end].offset, dictionary, references, stream))
+        objects.append(
+            PdfObject(
+                number,
+                generation,
+                tokens[index].offset,
+                tokens[end].end_offset,
+                tokens[index + 2].end_offset,
+                tokens[end].offset,
+                dictionary,
+                references,
+                stream,
+                body_kind=_top_level_body_kind(tokens, index + 3, end),
+            )
+        )
         index = end + 1
     references = tuple(reference for obj in objects for reference in obj.references)
     object_counts = Counter((obj.number, obj.generation) for obj in objects)
@@ -727,7 +752,7 @@ def parse_pdf(data: bytes) -> PdfGraph:
         if obj.stream.valid and not obj.stream.filters:
             raw = data[obj.stream.data_offset : obj.stream.data_end_offset]
             stream = PdfStream(obj.stream.marker_offset, obj.stream.end_marker_offset, obj.stream.data_offset, obj.stream.data_end_offset, obj.stream.declared_length, obj.stream.valid, obj.stream.filters, raw)
-            objects[object_index] = PdfObject(obj.number, obj.generation, obj.offset, obj.end_offset, obj.body_offset, obj.body_end_offset, obj.dictionary, obj.references, stream, obj.container_number, obj.standalone, obj.decoded_offset, obj.decoded_end_offset, obj.container_index)
+            objects[object_index] = PdfObject(obj.number, obj.generation, obj.offset, obj.end_offset, obj.body_offset, obj.body_end_offset, obj.dictionary, obj.references, stream, obj.container_number, obj.standalone, obj.decoded_offset, obj.decoded_end_offset, obj.container_index, obj.orphan, obj.body_kind)
             continue
         if obj.stream.valid and b"FlateDecode" in obj.stream.filters:
             try:
@@ -736,7 +761,7 @@ def parse_pdf(data: bytes) -> PdfGraph:
                     obj.stream.filters,
                 )
                 stream = PdfStream(obj.stream.marker_offset, obj.stream.end_marker_offset, obj.stream.data_offset, obj.stream.data_end_offset, obj.stream.declared_length, obj.stream.valid, obj.stream.filters, decoded)
-                objects[object_index] = PdfObject(obj.number, obj.generation, obj.offset, obj.end_offset, obj.body_offset, obj.body_end_offset, obj.dictionary, obj.references, stream, obj.container_number, obj.standalone, obj.decoded_offset, obj.decoded_end_offset, obj.container_index)
+                objects[object_index] = PdfObject(obj.number, obj.generation, obj.offset, obj.end_offset, obj.body_offset, obj.body_end_offset, obj.dictionary, obj.references, stream, obj.container_number, obj.standalone, obj.decoded_offset, obj.decoded_end_offset, obj.container_index, obj.orphan, obj.body_kind)
             except ValueError as error:
                 category = "flate_expansion_bound" if "bound" in str(error) else "flate_decode"
                 _add_issue(issues, _issue(category, obj.stream.data_offset, obj.stream.data_end_offset, str(error)))
@@ -810,7 +835,25 @@ def parse_pdf(data: bytes) -> PdfGraph:
             )
             if len(dictionary) != len({name for name, _ in dictionary}):
                 _add_issue(issues, _issue("duplicate_key", obj.offset, obj.end_offset, "duplicate embedded dictionary key"))
-            objects.append(PdfObject(number, 0, obj.offset, obj.end_offset, obj.body_offset, obj.body_end_offset, dictionary, refs, None, obj.number, False, body_start, body_end, member_index))
+            objects.append(
+                PdfObject(
+                    number,
+                    0,
+                    obj.offset,
+                    obj.end_offset,
+                    obj.body_offset,
+                    obj.body_end_offset,
+                    dictionary,
+                    refs,
+                    None,
+                    obj.number,
+                    False,
+                    body_start,
+                    body_end,
+                    member_index,
+                    body_kind=_top_level_body_kind(embedded_tokens, 0, len(embedded_tokens)),
+                )
+            )
     orphan_objects = _resynchronize_orphan_objects(data, tokens, tuple(objects), issues)
     objects.extend(orphan_objects)
     xref_entries, trailer, startxref, startxref_valid = _parse_xref(data, objects, issues)

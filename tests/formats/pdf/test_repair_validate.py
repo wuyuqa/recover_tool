@@ -213,8 +213,9 @@ def test_dependency_closure_traverses_references_in_non_dictionary_object_bodies
     source = _damaged_pdf_with_resources(
         b"0 0 10 10 re f",
         b"<< /Other 5 0 R >>",
-        b"5 0 obj [6 0 R] endobj\n",
+        b"5 0 obj [6 0 R << /K 7 0 R >>] endobj\n",
         b"6 0 obj << /Type /ExtGState >> endobj\n",
+        b"7 0 obj << /Type /ExtGState >> endobj\n",
     )
     graph = parse_pdf(source)
 
@@ -226,7 +227,8 @@ def test_dependency_closure_traverses_references_in_non_dictionary_object_bodies
     repaired = apply_patch_plan(source, plan)
     rebuilt = parse_pdf(repaired)
 
-    assert {obj.number for obj in rebuilt.objects} >= {5, 6}
+    assert {obj.number for obj in rebuilt.objects} >= {5, 6, 7}
+    assert b"[6 0 R << /K 7 0 R >>]" in repaired
     assert not rebuilt.dangling_references
 
 
