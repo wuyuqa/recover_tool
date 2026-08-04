@@ -209,6 +209,27 @@ def test_orphan_reconstruction_planning_is_deterministic() -> None:
     assert first == second
 
 
+def test_dependency_closure_traverses_references_in_non_dictionary_object_bodies() -> None:
+    source = _damaged_pdf_with_resources(
+        b"0 0 10 10 re f",
+        b"<< /Other 5 0 R >>",
+        b"5 0 obj [6 0 R] endobj\n",
+        b"6 0 obj << /Type /ExtGState >> endobj\n",
+    )
+    graph = parse_pdf(source)
+
+    plan = next(
+        plan
+        for plan in generate_pdf_plans(source, graph)
+        if plan.name == "canonical_pdf_reconstruction"
+    )
+    repaired = apply_patch_plan(source, plan)
+    rebuilt = parse_pdf(repaired)
+
+    assert {obj.number for obj in rebuilt.objects} >= {5, 6}
+    assert not rebuilt.dangling_references
+
+
 def test_page_is_excluded_when_orphan_dependencies_require_two_generations() -> None:
     source = _ambiguous_orphan_resource_pdf()
     graph = parse_pdf(source)

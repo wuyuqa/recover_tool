@@ -187,6 +187,42 @@ def test_unsupported_jpeg_nested_under_ineligible_form_warns() -> None:
     assert "unsupported_image_filter" in artifacts.warnings
 
 
+def test_invalid_form_stream_warns_before_nested_traversal_stops() -> None:
+    form = b"3 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 10 10] >> endobj\n"
+    source = _pdf_with_resources(
+        b"/Fm0 Do",
+        b"<< /XObject << /Fm0 3 0 R >> >>",
+        form,
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert artifacts.warnings == ("ambiguous_form_stream",)
+
+
+def test_unsupported_form_filter_warns_before_nested_traversal_stops() -> None:
+    payload = b"/Im0 Do"
+    form = (
+        b"3 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 10 10] "
+        b"/Filter /UnknownDecode /Length "
+        + str(len(payload)).encode("ascii")
+        + b" >>\nstream\n"
+        + payload
+        + b"\nendstream\nendobj\n"
+    )
+    source = _pdf_with_resources(
+        b"/Fm0 Do",
+        b"<< /XObject << /Fm0 3 0 R >> >>",
+        form,
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert artifacts.warnings == ("unsupported_form_filter",)
+
+
 def test_dct_stream_with_trailing_bytes_fails_strict_buffer_check() -> None:
     source = _pdf_with_image(baseline_jpeg() + b"trailing", b"/DCTDecode")
 

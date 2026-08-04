@@ -249,10 +249,13 @@ def _dependency_closure(
             return None
         selected[key] = obj
         selected_numbers[obj.number] = obj.generation
-        for name, value in obj.dictionary:
-            if obj.stream is not None and name == b"Length":
-                continue
-            pending.extend(_references(value))
+        if obj.dictionary:
+            for name, value in obj.dictionary:
+                if obj.stream is not None and name == b"Length":
+                    continue
+                pending.extend(_references(value))
+        else:
+            pending.extend((reference.number, reference.generation) for reference in obj.references)
     if pending:
         return None
     return tuple(selected.values())

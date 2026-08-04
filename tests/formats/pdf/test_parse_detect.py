@@ -107,6 +107,27 @@ def test_missing_length_stream_followed_by_ordinary_object_is_recoverable():
     assert graph.objects[0].stream is not None and graph.objects[0].stream.valid
 
 
+@pytest.mark.parametrize(
+    "length_entry",
+    [b"/Other 1", b"/Length 9 0 R"],
+    ids=["missing-length", "unresolved-indirect-length"],
+)
+def test_fallback_bounded_stream_resyncs_later_object_whose_endstream_was_swallowed(
+    length_entry: bytes,
+) -> None:
+    source = (
+        b"1 0 obj << "
+        + length_entry
+        + b" >>\nstream\nunterminated\n"
+        b"4 0 obj << /Length 5 >>\nstream\nhello\nendstream\nendobj\n"
+    )
+
+    graph = parse_pdf(source)
+
+    recovered = next(obj for obj in graph.orphan_objects if obj.number == 4)
+    assert recovered.stream is not None and recovered.stream.valid
+
+
 def test_parse_resynchronizes_contents_after_bad_preceding_stream() -> None:
     source = (
         b"%PDF-1.7\n1 0 obj\n<< /Type /Page /MediaBox [0 0 72 72] /Contents 4 0 R >>\nendobj\n"
@@ -140,6 +161,29 @@ def test_resync_rejects_object_headers_inside_confirmed_lexical_regions(insert: 
     graph = parse_pdf(_valid_pdf_with_literal_or_stream(insert))
 
     assert not any(obj.orphan and obj.number == 99 for obj in graph.objects)
+
+
+@pytest.mark.parametrize(
+    ("damage_prefix", "false_anchor"),
+    [
+        (b"1 0 obj << /Other 1 >>\n", b"% 99 0 obj << /Type /Page >> endobj\n"),
+        (
+            b"1 0 obj << /Length 999 >>\nstream\nunterminated\n",
+            b"/99 0 obj << /Type /Page >> endobj\n",
+        ),
+    ],
+    ids=["comment", "name-prefix"],
+)
+def test_resync_rejects_comment_and_name_prefixed_object_anchors(
+    damage_prefix: bytes,
+    false_anchor: bytes,
+) -> None:
+    source = damage_prefix + false_anchor + b"4 0 obj << /Type /Page >> endobj\n"
+
+    graph = parse_pdf(source)
+
+    assert not any(obj.orphan and obj.number == 99 for obj in graph.objects)
+    assert any(obj.orphan and obj.number == 4 for obj in graph.objects)
 
 
 def test_resync_candidate_bound_is_reported_after_more_than_512_anchors() -> None:

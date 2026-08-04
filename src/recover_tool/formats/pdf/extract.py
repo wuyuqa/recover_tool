@@ -122,6 +122,7 @@ def _inspect_xobject_warnings(
     initial: tuple[tuple[int, int], ...],
     duplicate_keys: frozenset[tuple[int, int]],
     image_keys: frozenset[tuple[int, int]],
+    form_keys: frozenset[tuple[int, int]],
     physical: dict[tuple[int, int], PdfObject],
     warnings: list[str],
 ) -> None:
@@ -136,7 +137,10 @@ def _inspect_xobject_warnings(
             break
         visited.add(reference)
         _inspect_image_warning(reference, duplicate_keys, image_keys, physical, warnings)
+        if reference not in form_keys:
+            continue
         if reference in duplicate_keys:
+            warnings.append("ambiguous_form_stream")
             continue
         resource = physical.get(reference)
         if (
@@ -146,6 +150,12 @@ def _inspect_xobject_warnings(
             or resource.stream is None
             or not resource.stream.valid
         ):
+            warnings.append("ambiguous_form_stream")
+            continue
+        if resource.stream.filters and not all(
+            item in _SUPPORTED_CONTENT_FILTERS for item in resource.stream.filters
+        ):
+            warnings.append("unsupported_form_filter")
             continue
         pending.extend(
             _xobject_references(_entry(resource, b"Resources"), duplicate_keys, physical)
@@ -163,6 +173,11 @@ def _inspect_page_stream_warnings(
         for obj in graph.objects
         if _entry(obj, b"Subtype") == b"Image"
     )
+    form_keys = frozenset(
+        (obj.number, obj.generation)
+        for obj in graph.objects
+        if _entry(obj, b"Subtype") == b"Form"
+    )
     for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
         if _entry(page, b"Type") != b"Page":
             continue
@@ -171,7 +186,9 @@ def _inspect_page_stream_warnings(
         initial = _xobject_references(
             _inherited(page, b"Resources", physical), duplicate_keys, physical
         )
-        _inspect_xobject_warnings(initial, duplicate_keys, image_keys, physical, warnings)
+        _inspect_xobject_warnings(
+            initial, duplicate_keys, image_keys, form_keys, physical, warnings
+        )
 
 
 def _decode_literal(value: bytes) -> bytes | None:

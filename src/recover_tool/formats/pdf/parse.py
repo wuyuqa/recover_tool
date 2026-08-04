@@ -150,7 +150,16 @@ def _stream_data_is_confirmed(tokens: tuple[PdfToken, ...], index: int) -> bool:
     declared_length = _entry(dictionary, b"Length")
     if isinstance(declared_length, int):
         return declared_length >= 0 and token.end_offset - token.offset == declared_length
-    return True
+    return False
+
+
+def _stream_data_is_lexically_opaque(tokens: tuple[PdfToken, ...], index: int) -> bool:
+    return (
+        index > 0
+        and index + 1 < len(tokens)
+        and tokens[index - 1].value == b"stream"
+        and tokens[index + 1].value == b"endstream"
+    )
 
 
 def _literal_string_is_confirmed(token: PdfToken) -> bool:
@@ -187,7 +196,9 @@ def _confirmed_opaque_ranges(tokens: tuple[PdfToken, ...]) -> tuple[tuple[int, i
             ranges.append((token.offset, token.end_offset))
         elif token.kind == "HEX_STRING" and _hex_string_is_confirmed(token):
             ranges.append((token.offset, token.end_offset))
-        elif token.kind == "STREAM_DATA" and _stream_data_is_confirmed(tokens, index):
+        elif token.kind == "COMMENT":
+            ranges.append((token.offset, token.end_offset))
+        elif token.kind == "STREAM_DATA" and _stream_data_is_lexically_opaque(tokens, index):
             ranges.append((token.offset, token.end_offset))
     return tuple(ranges)
 
@@ -238,6 +249,8 @@ def _discover_resync_candidate_offsets(
             offset = match.start(1)
             marker_end = match.end()
             if offset > 0 and data[offset - 1] not in _PDF_WHITESPACE + _PDF_DELIMITERS:
+                continue
+            if offset > 0 and data[offset - 1] == 0x2F:
                 continue
             if marker_end < len(data) and data[marker_end] not in _PDF_WHITESPACE + _PDF_DELIMITERS:
                 continue
@@ -476,7 +489,46 @@ def _is_confirmed_physical_object(obj: PdfObject) -> bool:
     declared_length = _entry(obj.dictionary, b"Length")
     if isinstance(declared_length, int):
         return declared_length >= 0 and obj.stream.data_end_offset - obj.stream.data_offset == declared_length
-    return True
+    return False
+
+
+def _fallback_tail_candidates(
+    data: bytes,
+    known: tuple[PdfObject, ...],
+    stop: int,
+) -> tuple[dict[int, int], int | None]:
+    """Find bounded anchors that could own a fallback stream's consumed endobj."""
+    candidates: dict[int, int] = {}
+    for obj in sorted(known, key=lambda item: (item.offset, item.end_offset)):
+        stream = obj.stream
+        if (
+            not obj.standalone
+            or obj.orphan
+            or stream is None
+            or not stream.valid
+            or _is_confirmed_physical_object(obj)
+        ):
+            continue
+        start = max(stream.data_offset, obj.end_offset - _MAX_RESYNC_OBJECT_BYTES)
+        end = min(stream.data_end_offset, stop)
+        for match in _RESYNC_ANCHOR.finditer(data, start, end):
+            offset = match.start(1)
+            marker_end = match.end()
+            if offset > 0 and (
+                data[offset - 1] not in _PDF_WHITESPACE + _PDF_DELIMITERS
+                or data[offset - 1] == 0x2F
+            ):
+                continue
+            if marker_end < len(data) and data[marker_end] not in _PDF_WHITESPACE + _PDF_DELIMITERS:
+                continue
+            number = int(match.group(1))
+            generation = int(match.group(2))
+            if not 1 <= number <= 100_000 or not 0 <= generation <= 65_534:
+                continue
+            if len(candidates) >= _MAX_RESYNC_CANDIDATES:
+                return candidates, offset
+            candidates[offset] = obj.end_offset
+    return candidates, None
 
 
 def _resynchronize_orphan_objects(
@@ -507,6 +559,7 @@ def _resynchronize_orphan_objects(
         _add_issue(issues, _issue("orphan_scan_bound", stop, stop, "orphan resynchronization scan exceeded byte bound"))
     known_keys = {(obj.number, obj.generation) for obj in known}
     rejected_anchors = {issue.offset for issue in issues if issue.category == "impossible_object"}
+    fallback_tail_candidates, fallback_overflow = _fallback_tail_candidates(data, known, stop)
     accepted: list[PdfObject] = []
     accepted_ranges: list[tuple[int, int]] = []
     candidate_count = 0
@@ -520,6 +573,16 @@ def _resynchronize_orphan_objects(
             stop=stop,
             excluded=excluded + tuple(accepted_ranges),
         )
+        if fallback_tail_candidates:
+            candidates = tuple(sorted(set(candidates) | set(fallback_tail_candidates)))
+            if fallback_overflow is not None:
+                overflow = min(
+                    value for value in (overflow, fallback_overflow) if value is not None
+                )
+            fallback_tail_candidates_pending = fallback_tail_candidates
+            fallback_tail_candidates = {}
+        else:
+            fallback_tail_candidates_pending = {}
         for offset in candidates:
             if any(begin <= offset < end for begin, end in accepted_ranges):
                 continue
@@ -542,6 +605,9 @@ def _resynchronize_orphan_objects(
                 break
             obj = _parse_resynchronized_object(data, offset, stop=stop, issues=issues)
             if obj is None or (obj.number, obj.generation) in known_keys:
+                continue
+            expected_end = fallback_tail_candidates_pending.get(offset)
+            if expected_end is not None and obj.end_offset != expected_end:
                 continue
             obj_range = (obj.offset, obj.end_offset)
             if any(_ranges_overlap(obj_range, normal_range) for normal_range in physical_ranges):
