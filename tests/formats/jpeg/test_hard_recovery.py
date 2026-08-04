@@ -17,6 +17,7 @@ from recover_tool.formats.jpeg.coefficients import (
     encode_scan_coefficients,
     parse_huffman_tables,
     recover_entropy_intervals,
+    _restart_boundary_alignment,
 )
 from recover_tool.formats.jpeg.model import (
     JpegEntropyRegion,
@@ -385,6 +386,19 @@ def test_dri_one_decode_never_copies_the_full_coefficient_grid(monkeypatch) -> N
 
     assert grid.scan_outcomes[-1].complete is True
     assert grid.scan_outcomes[-1].synthetic_mcus == 0
+
+
+def test_restart_alignment_large_marker_stream_is_linear() -> None:
+    import time
+
+    marker_count = 4000
+    markers = tuple(0xD0 + (index & 7) for index in range(marker_count))
+    started = time.monotonic()
+
+    alignment = _restart_boundary_alignment(markers, marker_count + 1)
+
+    assert time.monotonic() - started < 2.0
+    assert alignment == tuple(range(marker_count))
 
 
 def test_oversized_geometry_is_rejected_before_grid_materialization(monkeypatch) -> None:

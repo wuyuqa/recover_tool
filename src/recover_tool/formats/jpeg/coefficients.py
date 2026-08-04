@@ -915,38 +915,23 @@ def _split_restart_chunks(scan_bytes: bytes) -> tuple[tuple[bytes, ...], tuple[i
 
 
 def _restart_boundary_alignment(markers: tuple[int, ...], interval_count: int) -> tuple[int, ...] | None:
-    """Map observed RST markers to bounded boundary ordinals."""
+    """Map observed RST markers to the earliest valid boundary ordinals."""
     if not markers:
         return ()
-    alignments: list[tuple[int, ...]] = [()]
+    if interval_count <= 1:
+        return None
+    alignment: list[int] = []
+    next_ordinal = 0
     for marker in markers:
         if not 0xD0 <= marker <= 0xD7:
             return None
-        candidates: list[tuple[int, ...]] = []
-        for alignment in alignments:
-            start = alignment[-1] + 1 if alignment else 0
-            for ordinal in range(start, max(start, interval_count - 1)):
-                if 0xD0 + (ordinal & 7) == marker:
-                    candidates.append(alignment + (ordinal,))
-        if not candidates:
+        target = marker - 0xD0
+        next_ordinal += (target - (next_ordinal & 7)) & 7
+        if next_ordinal >= interval_count - 1:
             return None
-        # Retain only a small deterministic frontier; missing intervals are the cost.
-        unique_candidates = set(candidates)
-        candidates = sorted(
-            unique_candidates,
-            key=lambda item: (
-                item[0] + sum((item[index] - item[index - 1] - 1) for index in range(1, len(item))),
-                item,
-            ),
-        )[:8]
-        alignments = candidates
-    if len(alignments) > 1:
-        def alignment_cost(item: tuple[int, ...]) -> int:
-            return item[0] + sum((item[index] - item[index - 1] - 1) for index in range(1, len(item)))
-
-        if alignment_cost(alignments[0]) == alignment_cost(alignments[1]):
-            return None
-    return alignments[0]
+        alignment.append(next_ordinal)
+        next_ordinal += 1
+    return tuple(alignment)
 
 
 def decode_scan_coefficients(
