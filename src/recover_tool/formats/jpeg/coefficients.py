@@ -107,6 +107,44 @@ class _CodecError(ValueError):
     pass
 
 
+def _decode_work_budget(
+    scan_bytes: bytes,
+    mcus: tuple[tuple[tuple[int, int], ...], ...],
+    restart_interval: int | None,
+) -> int:
+    """Bound coefficient work by the source entropy payload.
+
+    A malformed stream can otherwise make a decoder spend disproportionate
+    effort revisiting a large coefficient grid.  The source-byte allowance is
+    deliberately finite (64 units normally, 256 with restart markers), with a
+    small floor for short valid scans.  Exceeding this budget is a validation
+    failure, never a reason to synthesize coefficients.
+    """
+    source_units = 256 if restart_interval and restart_interval > 0 else 64
+    return max(4096, len(scan_bytes) * source_units)
+
+
+def _snapshot_blocks(
+    mutable: list[_MutableComponent],
+    mcus: tuple[tuple[int, int], ...],
+) -> tuple[tuple[int, int, tuple[int, ...]], ...]:
+    return tuple(
+        (component_index, block_index, tuple(
+            mutable[component_index].values[block_index * 64 : block_index * 64 + 64]
+        ))
+        for component_index, block_index in mcus
+    )
+
+
+def _restore_blocks(
+    mutable: list[_MutableComponent],
+    snapshot: tuple[tuple[int, int, tuple[int, ...]], ...],
+) -> None:
+    for component_index, block_index, values in snapshot:
+        start = block_index * 64
+        mutable[component_index].values[start : start + 64] = values
+
+
 def build_huffman_table(payload: bytes) -> HuffmanTable:
     """Build one canonical JPEG Huffman table from a complete DHT definition."""
     if len(payload) < 17:
@@ -898,6 +936,10 @@ def decode_scan_coefficients(
     if frame.marker == 0xC2:
         _validate_progressive_state(mutable, scan)
     mcus = _scan_mcus(base_grid, frame, scan)
+    work_budget = _decode_work_budget(scan_bytes, mcus, restart_interval)
+    estimated_work = sum(len(mcu) * 64 for mcu in mcus)
+    if estimated_work > work_budget:
+        raise ValueError("coefficient decode work budget exceeded")
     availability = list(base_grid.mcu_availability)
     if len(availability) != len(mcus):
         availability = [False] * len(mcus)
@@ -932,6 +974,7 @@ def decode_scan_coefficients(
         work_items = [(0, chunks[0] if chunks else scan_bytes, None, False)] if mcus else []
 
     preserved = 0
+    work_used = 0
     interval_outcomes: list[IntervalOutcome] = []
     first_failure: DecodeFailure | None = None
 
@@ -968,11 +1011,15 @@ def decode_scan_coefficients(
         try:
             reader = _BitReader(chunk)
             for local_mcu in range(expected):
-                mcu_snapshot = [item.values.copy() for item in mutable]
+                current_mcu = mcus[mcu_start + local_mcu]
+                work_used += len(current_mcu) * 64
+                if work_used > work_budget:
+                    raise _CodecError("coefficient decode work budget exceeded")
+                mcu_snapshot = _snapshot_blocks(mutable, current_mcu)
                 predictor_snapshot = predictors.copy()
                 eob_snapshot = eobrun[0]
                 try:
-                    for component_index, block_index in mcus[mcu_start + local_mcu]:
+                    for component_index, block_index in current_mcu:
                         dc_table, ac_table = _tables_for_block(scan, frame, component_index, huffman_tables)
                         _decode_block(
                             reader,
@@ -986,8 +1033,7 @@ def decode_scan_coefficients(
                             eobrun,
                         )
                 except _CodecError:
-                    for item, snapshot in zip(mutable, mcu_snapshot):
-                        item.values[:] = snapshot
+                    _restore_blocks(mutable, mcu_snapshot)
                     predictors = predictor_snapshot
                     eobrun[0] = eob_snapshot
                     raise

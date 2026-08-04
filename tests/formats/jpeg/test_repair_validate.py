@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
+import time
+
 import pytest
 
 import recover_tool.formats.jpeg.repair as jpeg_repair
@@ -506,6 +509,22 @@ def test_strict_validation_reports_coefficient_preservation_metrics() -> None:
     }.issubset(result.metrics)
     assert result.metrics["preserved_mcus"] == result.metrics["expected_mcus"]
     assert result.metrics["synthetic_mcus"] == 0
+
+
+def test_malformed_progressive_fixture_validation_has_a_bounded_coefficient_audit() -> None:
+    fixture = Path(__file__).resolve().parents[3] / "赛前训练数据集" / "damaged" / "19_6"
+    if not fixture.is_file():
+        pytest.skip("training JPEG fixture is not present")
+    source = fixture.read_bytes()
+
+    started = time.monotonic()
+    result = validate_jpeg_bytes(source)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 5.0
+    assert result.loadable is False
+    assert result.metrics["scan_count"] == 8
+    assert "expected_mcus" not in result.metrics
 
 
 def test_filled_resynchronization_marker_uses_first_ff_for_length_repair():
