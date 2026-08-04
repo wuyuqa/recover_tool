@@ -92,6 +92,42 @@ def test_unknown_filter_or_ambiguous_stream_is_skipped_not_guessed() -> None:
     assert any("unsupported_image_filter" in warning for warning in artifacts.warnings)
 
 
+def test_ambiguous_jpeg_xobject_rejected_by_page_eligibility_warns() -> None:
+    jpeg = baseline_jpeg()
+    image = (
+        b"3 0 obj << /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+        b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "
+        + str(len(jpeg)).encode("ascii")
+        + b" >>\nstream\n"
+        + jpeg
+        + b"\nendstream\nendobj\n"
+    )
+    source = _pdf_with_resources(
+        b"/Im0 Do",
+        b"<< /XObject << /Im0 3 0 R >> >>",
+        image,
+        image,
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert "ambiguous_image_stream" in artifacts.warnings
+
+
+def test_undecodable_content_rejected_by_page_eligibility_warns() -> None:
+    source = _pdf_with_resources(b"not-flate-data", b"<<>>").replace(
+        b"2 0 obj << /Length ",
+        b"2 0 obj << /Filter /FlateDecode /Length ",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.text == ""
+    assert artifacts.images == ()
+    assert "undecodable_content_stream" in artifacts.warnings
+
+
 def test_dct_stream_with_trailing_bytes_fails_strict_buffer_check() -> None:
     source = _pdf_with_image(baseline_jpeg() + b"trailing", b"/DCTDecode")
 

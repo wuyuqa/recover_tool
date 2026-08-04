@@ -6,10 +6,12 @@ from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, Recov
 from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfToken, PdfValue
 from recover_tool.formats.pdf.repair import (
+    _as_dictionary,
     _entry,
     _inherited,
     _page_candidate,
     _physical_objects,
+    _reference,
     _references,
     _tokenize_content,
     _usable_resource_names,
@@ -19,6 +21,7 @@ _MAX_IMAGES = 16
 _MAX_IMAGE_BYTES = 64 * 1024 * 1024
 _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _MAX_CONTENT_NESTING = 64
+_SUPPORTED_CONTENT_FILTERS = frozenset({b"ASCII85Decode", b"FlateDecode"})
 
 
 def _eligible_pages(
@@ -34,6 +37,79 @@ def _eligible_pages(
             _, resources, dependencies = candidate
             pages.append((page, resources, dependencies))
     return tuple(pages)
+
+
+def _inspect_content_warning(
+    reference: tuple[int, int],
+    duplicate_keys: frozenset[tuple[int, int]],
+    physical: dict[tuple[int, int], PdfObject],
+    warnings: list[str],
+) -> None:
+    if reference in duplicate_keys:
+        warnings.append("ambiguous_content_stream")
+        return
+    content = physical.get(reference)
+    stream = content.stream if content is not None else None
+    if stream is None or not stream.valid:
+        warnings.append("ambiguous_content_stream")
+        return
+    if stream.decoded is None:
+        if stream.filters and all(item in _SUPPORTED_CONTENT_FILTERS for item in stream.filters):
+            warnings.append("undecodable_content_stream")
+        else:
+            warnings.append("unsupported_content_filter")
+        return
+    if _tokenize_content(stream.decoded) is None:
+        warnings.append("invalid_content_stream")
+
+
+def _inspect_image_warning(
+    reference: tuple[int, int],
+    duplicate_keys: frozenset[tuple[int, int]],
+    image_keys: frozenset[tuple[int, int]],
+    physical: dict[tuple[int, int], PdfObject],
+    warnings: list[str],
+) -> None:
+    if reference not in image_keys:
+        return
+    if reference in duplicate_keys:
+        warnings.append("ambiguous_image_stream")
+        return
+    image = physical.get(reference)
+    stream = image.stream if image is not None else None
+    if stream is None or not stream.valid:
+        warnings.append("ambiguous_image_stream")
+    elif stream.filters not in {(), (b"DCTDecode",)}:
+        warnings.append("unsupported_image_filter")
+
+
+def _inspect_page_stream_warnings(
+    graph: PdfGraph,
+    physical: dict[tuple[int, int], PdfObject],
+    warnings: list[str],
+) -> None:
+    duplicate_keys = frozenset(graph.duplicate_object_keys)
+    image_keys = frozenset(
+        (obj.number, obj.generation)
+        for obj in graph.objects
+        if _entry(obj, b"Subtype") == b"Image"
+    )
+    for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
+        if _entry(page, b"Type") != b"Page":
+            continue
+        for reference in _references(_entry(page, b"Contents")):
+            _inspect_content_warning(reference, duplicate_keys, physical, warnings)
+        resources = _as_dictionary(_inherited(page, b"Resources", physical), physical)
+        if resources is None:
+            continue
+        xobject_value = next((value for name, value in resources if name == b"XObject"), None)
+        xobjects = _as_dictionary(xobject_value, physical)
+        if xobjects is None:
+            continue
+        for _, value in xobjects:
+            reference = _reference(value)
+            if reference is not None:
+                _inspect_image_warning(reference, duplicate_keys, image_keys, physical, warnings)
 
 
 def _decode_literal(value: bytes) -> bytes | None:
@@ -310,8 +386,9 @@ def extract_pdf_artifacts(data: bytes, graph: PdfGraph) -> RecoveredArtifacts:
     if len(data) != graph.data_length or data != graph.source:
         return RecoveredArtifacts("", (), ("source_mismatch",))
     physical = _physical_objects(graph)
-    pages = _eligible_pages(graph, physical)
     warnings: list[str] = []
+    _inspect_page_stream_warnings(graph, physical, warnings)
+    pages = _eligible_pages(graph, physical)
     text, text_ranges, text_chunks = _extract_text(pages, physical, warnings)
     images = _extract_images(pages, data, warnings)
     return RecoveredArtifacts(
