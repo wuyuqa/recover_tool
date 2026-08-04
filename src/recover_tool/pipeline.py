@@ -636,15 +636,28 @@ class _PipelineAdapter(DiagnosticAdapter):
     @staticmethod
     def _candidate_validation_key(data: bytes, plan: PatchPlan) -> str:
         output_digest = sha256(data).hexdigest()
-        plan_digest = next(
-            (
-                assumption.removeprefix("output_sha256=")
-                for assumption in plan.assumptions
-                if assumption.startswith("output_sha256=")
-            ),
-            "",
+        plan_identity = json.dumps(
+            {
+                "name": plan.name,
+                "operations": [
+                    {
+                        "kind": operation.kind.value,
+                        "offset": operation.offset,
+                        "delete_length": operation.delete_length,
+                        "data": operation.data.hex(),
+                        "reason": operation.reason,
+                    }
+                    for operation in plan.operations
+                ],
+                "assumptions": list(plan.assumptions),
+                "estimated_cost": plan.estimated_cost,
+                "source_preservation": plan.source_preservation,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
         )
-        return f"{output_digest}:{plan.name}:{plan_digest}"
+        plan_digest = sha256(plan_identity.encode("utf-8")).hexdigest()
+        return f"{output_digest}:{plan_digest}"
 
     def validate_candidate(self, path: Path, plan: PatchPlan) -> ValidationResult:
         try:

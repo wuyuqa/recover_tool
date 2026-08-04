@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from io import BytesIO
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from PIL import Image
 
 import recover_tool.pipeline as pipeline
 from recover_tool.core.model import FileType
+from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.repair import generate_hard_jpeg_plans
 from tests.builders.jpeg import baseline_jpeg
@@ -74,3 +76,41 @@ def test_pipeline_adapter_rejects_plan_metrics_for_unrelated_candidate(tmp_path:
     assert validation.metrics["expected_mcus"] == 4
     assert validation.metrics["discarded_mcus"] == 0
     assert validation.metrics["entropy_preservation"] == 1.0
+
+
+def test_pipeline_validation_cache_keeps_complete_plan_identities_separate(tmp_path: Path) -> None:
+    damaged, plan = _crop_fixture()
+    candidate = tmp_path / "crop.jpg"
+    candidate.write_bytes(apply_patch_plan(damaged, plan))
+    altered = replace(
+        plan,
+        assumptions=tuple(
+            "expected_mcus=12"
+            if assumption == "expected_mcus=8"
+            else "discarded_mcus=8"
+            if assumption == "discarded_mcus=4"
+            else assumption
+            for assumption in plan.assumptions
+        ),
+    )
+    output_digest = next(
+        assumption for assumption in plan.assumptions if assumption.startswith("output_sha256=")
+    )
+    duplicate_digest = replace(plan, assumptions=plan.assumptions + (output_digest,))
+
+    first = pipeline._PipelineAdapter(FileType.JPEG, candidate, monotonic() + 20, 3)
+    altered_validation = first.validate_candidate(candidate, altered)
+    valid_after_altered = first.validate_candidate(candidate, plan)
+    duplicate_after_valid = first.validate_candidate(candidate, duplicate_digest)
+
+    assert altered_validation.metrics["expected_mcus"] == 12
+    assert valid_after_altered.metrics["expected_mcus"] == 8
+    assert duplicate_after_valid.metrics["expected_mcus"] == 4
+    assert duplicate_after_valid.metrics["discarded_mcus"] == 0
+
+    second = pipeline._PipelineAdapter(FileType.JPEG, candidate, monotonic() + 20, 3)
+    duplicate_first = second.validate_candidate(candidate, duplicate_digest)
+    valid_after_duplicate = second.validate_candidate(candidate, plan)
+
+    assert duplicate_first.metrics["expected_mcus"] == 4
+    assert valid_after_duplicate.metrics["expected_mcus"] == 8
