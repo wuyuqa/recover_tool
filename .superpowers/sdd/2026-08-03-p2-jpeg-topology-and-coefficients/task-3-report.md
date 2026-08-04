@@ -44,3 +44,14 @@ Separate negative tests assert that fully missing DHT yields no topology and tha
 - JPEG module bytecode compilation: passed.
 - Synthesized fixture candidate strict in-memory validation: loadable, 64x32, one scan, zero warnings.
 - `git diff --check`: passed.
+
+## Review Round 1
+
+Accepted review findings were implemented as follows:
+
+- A valid surviving SOF whose complete entropy decode matches now produces `sof_exact` evidence ahead of `exif_exact`, thumbnail-ratio, and bounded-MCU evidence.
+- APP1 metadata, SOF layouts, SOS templates, DQT selectors, and DHT definitions used for a raw entropy region must occur before `entropy.start`. Later records are rejected, and final topology serialization reparses using the same preceding-table cutoff.
+
+The suggestion to remove bounded test coefficient decoding was not accepted because Task 3 explicitly requires a whole-MCU test decode before thumbnail-ratio or bounded-MCU dimensions can be considered evidence. That probe remains bounded to 512 dimension trials, performs no Pillow calls or pixel-domain recompression, and cannot fabricate entropy or coefficients.
+
+Round 1 verification: 10 Task 3 tests passed. The full hard-recovery file reported 36 passed and the same three later-task failures described above.

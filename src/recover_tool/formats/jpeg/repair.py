@@ -1504,9 +1504,15 @@ def recover_dimension_candidates(
     return tuple((candidate[0], candidate[1]) for candidate in best)
 
 
-def _valid_app1_metadata(structure: JpegStructure) -> tuple[_App1Metadata, ...]:
+def _valid_app1_metadata(
+    structure: JpegStructure,
+    *,
+    before_offset: int | None = None,
+) -> tuple[_App1Metadata, ...]:
     metadata: list[_App1Metadata] = []
     for segment in sorted(structure.segments, key=lambda item: item.offset):
+        if before_offset is not None and segment.offset >= before_offset:
+            break
         if segment.marker != 0xE1:
             continue
         parsed = _parse_exif_app1(segment.payload)
@@ -1515,11 +1521,17 @@ def _valid_app1_metadata(structure: JpegStructure) -> tuple[_App1Metadata, ...]:
     return tuple(metadata)
 
 
-def _surviving_huffman_tables(structure: JpegStructure) -> dict[tuple[int, int], HuffmanTable]:
+def _surviving_huffman_tables(
+    structure: JpegStructure,
+    *,
+    before_offset: int | None = None,
+) -> dict[tuple[int, int], HuffmanTable]:
     from recover_tool.formats.jpeg.coefficients import parse_huffman_tables
 
     tables: dict[tuple[int, int], HuffmanTable] = {}
     for segment in sorted(structure.huffman_segments, key=lambda item: item.offset):
+        if before_offset is not None and segment.offset >= before_offset:
+            break
         try:
             parsed = parse_huffman_tables(segment.payload)
         except ValueError:
@@ -1676,32 +1688,40 @@ def _dimension_hypotheses(
     structure: JpegStructure,
     entropy: JpegEntropyRegion,
     metadata: tuple[_App1Metadata, ...],
-) -> tuple[tuple[JpegFrame, JpegScan], ...]:
-    hypotheses: list[tuple[JpegFrame, JpegScan]] = []
-    tables = _surviving_huffman_tables(structure)
-    valid_frames = tuple(
+) -> tuple[tuple[JpegFrame, JpegScan, str], ...]:
+    hypotheses: list[tuple[JpegFrame, JpegScan, str]] = []
+    tables = _surviving_huffman_tables(structure, before_offset=entropy.start)
+    preceding_frames = tuple(
         frame
         for frame in sorted(structure.frames, key=lambda item: item.offset)
-        if _has_baseline_frame_layout(frame)
+        if frame.offset < entropy.start
+    )
+    valid_frames = (
+        (preceding_frames[-1],)
+        if preceding_frames and _has_baseline_frame_layout(preceding_frames[-1])
+        else ()
     )
     for frame in valid_frames:
         found_scan = False
         for scan in sorted(structure.scans, key=lambda item: item.offset):
             if (
-                scan.entropy_start == entropy.start
+                frame.offset < scan.offset < entropy.start
+                and scan.entropy_start == entropy.start
                 and scan.entropy_end == entropy.end
                 and _is_baseline_sequential_scan(
                     scan,
                     replace(frame, width=max(1, frame.width), height=max(1, frame.height), valid=True),
                 )
             ):
-                hypotheses.append((frame, scan))
+                source = "sof_exact" if frame.valid else "sof_layout"
+                hypotheses.append((frame, scan, source))
                 found_scan = True
         if not found_scan:
             assigned = _assigned_scan_template(frame, tables)
             if assigned is not None:
-                hypotheses.append((frame, assigned))
-    hypotheses.extend(_thumbnail_templates(metadata))
+                source = "sof_exact" if frame.valid else "sof_layout"
+                hypotheses.append((frame, assigned, source))
+    hypotheses.extend((frame, scan, "thumbnail") for frame, scan in _thumbnail_templates(metadata))
     return tuple(hypotheses)
 
 
@@ -1762,11 +1782,32 @@ def recover_dimension_evidence(
         or not 0 <= entropy.start < entropy.end <= len(data)
     ):
         return ()
-    metadata = _valid_app1_metadata(structure)
+    metadata = _valid_app1_metadata(structure, before_offset=entropy.start)
     hypotheses = _dimension_hypotheses(structure, entropy, metadata)
-    tables = _surviving_huffman_tables(structure)
+    tables = _surviving_huffman_tables(structure, before_offset=entropy.start)
     if not hypotheses or not tables:
         return ()
+
+    for template_frame, template_scan, source in hypotheses:
+        if source != "sof_exact":
+            continue
+        mcu_count = _decode_dimension_mcu_count(
+            data,
+            entropy,
+            template_frame,
+            template_scan,
+            tables,
+            structure.restart_interval,
+        )
+        if mcu_count is not None:
+            return (
+                JpegDimensionEvidence(
+                    template_frame.width,
+                    template_frame.height,
+                    "sof_exact",
+                    mcu_count,
+                ),
+            )
 
     exact_pairs: list[tuple[int, int]] = []
     for item in metadata:
@@ -1775,7 +1816,7 @@ def recover_dimension_evidence(
                 exact_pairs.append(pair)
     if exact_pairs:
         for width, height in exact_pairs:
-            for template_frame, template_scan in hypotheses:
+            for template_frame, template_scan, _ in hypotheses:
                 frame = replace(template_frame, width=width, height=height, valid=True)
                 mcu_count = _decode_dimension_mcu_count(
                     data,
@@ -1794,7 +1835,7 @@ def recover_dimension_evidence(
     ratios = (ratio,) if ratio is not None else ((4, 3), (3, 2), (16, 9))
     source = "thumbnail_ratio" if ratio is not None else "bounded_mcu"
     trials = 0
-    for template_frame, template_scan in hypotheses:
+    for template_frame, template_scan, _ in hypotheses:
         hmax = max(component.horizontal_sampling for component in template_frame.components)
         vmax = max(component.vertical_sampling for component in template_frame.components)
         for ratio_width, ratio_height in ratios:
@@ -1977,8 +2018,7 @@ def recover_header_topologies(
         scan.valid for scan in structure.scans
     ):
         return ()
-    tables = _surviving_huffman_tables(structure)
-    if not tables:
+    if not _surviving_huffman_tables(structure):
         return ()
     quantization_ids = {
         table_id
@@ -1987,8 +2027,7 @@ def recover_header_topologies(
     }
     if not quantization_ids:
         return ()
-    metadata = _valid_app1_metadata(structure)
-    templates: list[tuple[JpegFrame, JpegScan, tuple[str, ...]]] = []
+    source_templates: list[tuple[JpegFrame, JpegScan | None, tuple[str, ...]]] = []
     for frame in sorted(structure.frames, key=lambda item: item.offset):
         if not _has_baseline_frame_layout(frame):
             continue
@@ -2000,39 +2039,64 @@ def recover_header_topologies(
                 height=max(1, frame.height),
                 valid=True,
             )
-            if _is_baseline_sequential_scan(scan, normalized_frame):
-                templates.append((frame, scan, ("surviving baseline frame and scan layout",)))
+            if frame.offset < scan.offset and _is_baseline_sequential_scan(scan, normalized_frame):
+                source_templates.append(
+                    (frame, scan, ("surviving baseline frame and scan layout",))
+                )
                 found_scan = True
                 break
         if not found_scan:
-            assigned = _assigned_scan_template(frame, tables)
-            if assigned is not None:
-                templates.append(
-                    (
-                        frame,
-                        assigned,
-                        ("sequential scan selectors assigned from surviving DHT pairs",),
-                    )
+            source_templates.append(
+                (
+                    frame,
+                    None,
+                    ("sequential scan selectors assigned from surviving DHT pairs",),
                 )
-    if not templates:
-        templates.extend(
-            (frame, scan, ("standard baseline 4:2:0 layout derived from Exif thumbnail",))
-            for frame, scan in _thumbnail_templates(metadata)
-        )
-    if not templates:
-        return ()
+            )
 
     from recover_tool.core.patches import apply_patch_plan
 
     topologies: list[JpegHeaderTopology] = []
     seen: set[tuple[object, ...]] = set()
     for entropy in find_entropy_regions(data, limit=maximum):
+        tables = _surviving_huffman_tables(structure, before_offset=entropy.start)
+        if not tables:
+            continue
         preceding_quantization_ids = {
             table_id
             for segment in structure.quantization_segments
             if segment.offset < entropy.start
             for table_id in _dqt_table_ids(segment.payload)
         }
+        templates: list[tuple[JpegFrame, JpegScan, tuple[str, ...]]] = []
+        preceding_source_templates = tuple(
+            template for template in source_templates if template[0].offset < entropy.start
+        )
+        if preceding_source_templates:
+            latest_frame_offset = max(template[0].offset for template in preceding_source_templates)
+            preceding_source_templates = tuple(
+                template
+                for template in preceding_source_templates
+                if template[0].offset == latest_frame_offset
+            )
+        for source_frame, source_scan, assumptions in preceding_source_templates:
+            scan = source_scan
+            if scan is None or scan.offset >= entropy.start:
+                scan = _assigned_scan_template(source_frame, tables)
+            if scan is not None:
+                templates.append((source_frame, scan, assumptions))
+        if not templates:
+            metadata = _valid_app1_metadata(structure, before_offset=entropy.start)
+            templates.extend(
+                (
+                    frame,
+                    scan,
+                    ("standard baseline 4:2:0 layout derived from Exif thumbnail",),
+                )
+                for frame, scan in _thumbnail_templates(metadata)
+            )
+        if not templates:
+            continue
         dimensions = recover_dimension_evidence(data, structure, entropy, limit=maximum)
         for template_frame, template_scan, assumptions in templates:
             if any(
@@ -2201,7 +2265,11 @@ def generate_hard_jpeg_plans(
 
         seen_outputs: set[bytes] = set()
         for topology in recover_header_topologies(data, structure, limit=candidate_limit):
-            operations = list(build_topology_operations(topology, topology_tables))
+            applicable_tables = _surviving_huffman_tables(
+                structure,
+                before_offset=topology.entropy.start,
+            )
+            operations = list(build_topology_operations(topology, applicable_tables))
             if not operations:
                 continue
             if not data.startswith(b"\xff\xd8"):

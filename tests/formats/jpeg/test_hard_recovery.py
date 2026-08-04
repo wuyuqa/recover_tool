@@ -22,7 +22,7 @@ from recover_tool.formats.jpeg.model import (
     JpegScan,
     JpegScanComponent,
 )
-from recover_tool.formats.jpeg.parse import parse_jpeg
+from recover_tool.formats.jpeg.parse import find_entropy_regions, parse_jpeg
 from recover_tool.formats.jpeg.repair import (
     _parse_exif_app1,
     generate_hard_jpeg_plans,
@@ -818,12 +818,13 @@ def test_missing_sof_dht_sos_has_a_bounded_reparsed_topology() -> None:
 
 
 def test_exact_exif_dimensions_outrank_bounded_mcu_candidates() -> None:
-    source = _with_exif_dimensions(
+    clean = _with_exif_dimensions(
         baseline_jpeg(size=(32, 16)),
         width=32,
         height=16,
         thumbnail=baseline_jpeg(size=(16, 9)),
     )
+    source = _delete_segments(clean, markers=(0xC0,))
     structure = parse_jpeg(source)
     scan = structure.scans[0]
     entropy = JpegEntropyRegion(scan.entropy_start, scan.entropy_end, (), 0xD9)
@@ -835,6 +836,22 @@ def test_exact_exif_dimensions_outrank_bounded_mcu_candidates() -> None:
     assert len(evidence) <= 3
     assert evidence[0].source == "exif_exact"
     assert (evidence[0].width, evidence[0].height) == (32, 16)
+
+
+def test_surviving_sof_dimensions_outrank_conflicting_exif() -> None:
+    source = _with_exif_dimensions(
+        baseline_jpeg(size=(64, 32)),
+        width=128,
+        height=32,
+    )
+    structure = parse_jpeg(source)
+    scan = structure.scans[0]
+    entropy = JpegEntropyRegion(scan.entropy_start, scan.entropy_end, (), 0xD9)
+
+    evidence = jpeg_repair.recover_dimension_evidence(source, structure, entropy, limit=99)
+
+    assert evidence[0].source == "sof_exact"
+    assert (evidence[0].width, evidence[0].height) == (64, 32)
 
 
 def test_topology_planning_stays_bounded_and_deterministic_for_large_limit() -> None:
@@ -871,6 +888,44 @@ def test_topology_rejects_fully_missing_dht() -> None:
     damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
 
     assert jpeg_repair.recover_header_topologies(damaged, parse_jpeg(damaged), limit=99) == ()
+
+
+def test_topology_rejects_dht_definitions_after_raw_entropy() -> None:
+    thumbnail = baseline_jpeg(size=(16, 8))
+    clean = _with_exif_dimensions(
+        baseline_jpeg(size=(64, 32)), width=64, height=32, thumbnail=thumbnail
+    )
+    clean_structure = parse_jpeg(clean)
+    dht_bytes = b"".join(
+        clean[segment.offset : segment.end_offset]
+        for segment in clean_structure.huffman_segments
+    )
+    headerless = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+    damaged = headerless[:-2] + dht_bytes + headerless[-2:]
+    structure = parse_jpeg(damaged)
+    entropy = find_entropy_regions(damaged)[0]
+
+    assert structure.huffman_segments
+    assert all(segment.offset >= entropy.end for segment in structure.huffman_segments)
+    assert jpeg_repair.recover_header_topologies(damaged, structure, limit=99) == ()
+
+
+def test_dimension_evidence_rejects_frame_layout_after_raw_entropy() -> None:
+    clean = _with_exif_dimensions(
+        baseline_jpeg(size=(64, 32)),
+        width=64,
+        height=32,
+    )
+    clean_structure = parse_jpeg(clean)
+    frame_segment = next(segment for segment in clean_structure.segments if segment.marker == 0xC0)
+    frame_bytes = clean[frame_segment.offset : frame_segment.end_offset]
+    headerless = _delete_segments(clean, markers=(0xC0, 0xDA))
+    damaged = headerless[:-2] + frame_bytes + headerless[-2:]
+    structure = parse_jpeg(damaged)
+    entropy = find_entropy_regions(damaged)[0]
+
+    assert structure.frames and structure.frames[0].offset >= entropy.end
+    assert jpeg_repair.recover_dimension_evidence(damaged, structure, entropy, limit=99) == ()
 
 
 def test_topology_rejects_component_selector_mismatch() -> None:
