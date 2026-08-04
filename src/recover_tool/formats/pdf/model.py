@@ -62,6 +62,7 @@ class PdfObject:
     decoded_offset: int | None = None
     decoded_end_offset: int | None = None
     container_index: int | None = None
+    orphan: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,3 +96,4 @@ class PdfGraph:
     issues: tuple[DamageIssue, ...]
     header_offsets: tuple[int, ...]
     eof_offsets: tuple[int, ...]
+    orphan_objects: tuple[PdfObject, ...] = ()

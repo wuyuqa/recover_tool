@@ -20,6 +20,7 @@ from recover_tool.core.model import (
     RecoveredArtifact,
     RecoveredArtifacts,
 )
+from recover_tool.formats.pdf.model import PdfGraph, PdfObject
 from tests.builders.jpeg import baseline_jpeg
 
 
@@ -30,6 +31,14 @@ def test_contracts_are_immutable_and_type_names_are_stable():
     assert DecisionState.UNKNOWN_CANDIDATE.value == "unknown_candidate"
     with pytest.raises(FrozenInstanceError):
         evidence.weight = 1.0
+
+
+def test_pdf_provenance_defaults_preserve_existing_constructor_shapes() -> None:
+    obj = PdfObject(1, 0, 0, 17, 7, 10, (), (), None)
+    graph = PdfGraph(b"1 0 obj endobj", 14, (), (obj,), (), (), (), (), None, False, (), (), (), (), ())
+
+    assert not obj.orphan
+    assert graph.orphan_objects == ()
 
 
 def test_patch_plan_rejects_negative_offsets():

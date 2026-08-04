@@ -4,6 +4,7 @@ from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.tokenize import tokenize_pdf
 from tests.builders.pdf import minimal_pdf
 
+import pytest
 from hypothesis import given, strategies as st
 
 
@@ -95,6 +96,76 @@ def test_missing_length_stream_followed_by_ordinary_object_is_recoverable():
 
     assert {obj.number for obj in graph.objects} == {1, 2}
     assert graph.objects[0].stream is not None and graph.objects[0].stream.valid
+
+
+def test_parse_resynchronizes_contents_after_bad_preceding_stream() -> None:
+    source = (
+        b"%PDF-1.7\n1 0 obj\n<< /Type /Page /MediaBox [0 0 72 72] /Contents 4 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Length 999 >>\nstream\nunterminated\n"
+        b"4 0 obj\n<< /Length 28 >>\nstream\nBT /F1 12 Tf (Recovered) Tj ET\nendstream\nendobj\n"
+    )
+
+    graph = parse_pdf(source)
+
+    content = next(obj for obj in graph.objects if (obj.number, obj.generation) == (4, 0))
+    assert content.orphan
+    assert content.stream is not None and content.stream.valid
+    assert content in graph.orphan_objects
+
+
+def _valid_pdf_with_literal_or_stream(insert: bytes) -> bytes:
+    if insert.startswith(b"stream"):
+        return minimal_pdf(stream_payload=insert)
+    return (
+        b"%PDF-1.7\n1 0 obj\n<< /Literal "
+        + insert
+        + b" /Hex <39392030206f626a3e> >>\nendobj\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "insert",
+    [b"(99 0 obj)", b"<39392030206f626a3e>", b"stream\n99 0 obj\nendstream"],
+)
+def test_resync_rejects_object_headers_inside_confirmed_lexical_regions(insert: bytes) -> None:
+    graph = parse_pdf(_valid_pdf_with_literal_or_stream(insert))
+
+    assert not any(obj.orphan and obj.number == 99 for obj in graph.objects)
+
+
+def test_resync_candidate_bound_is_reported_after_more_than_512_anchors() -> None:
+    anchors = b"".join(
+        f"{number} 0 obj << /Type /X >> endobj\n".encode("ascii")
+        for number in range(4, 517)
+    )
+    source = b"1 0 obj << /Length 999 >>\nstream\nunterminated\n" + anchors
+
+    graph = parse_pdf(source)
+
+    assert any(issue.category == "orphan_candidate_bound" for issue in graph.issues)
+
+
+def test_resync_rejects_candidate_larger_than_two_mib() -> None:
+    source = (
+        b"1 0 obj << /Length 999 >>\nstream\nunterminated\n"
+        b"4 0 obj << /Payload ("
+        + b"A" * (2 * 1024 * 1024)
+        + b") >> endobj\n"
+    )
+
+    graph = parse_pdf(source)
+
+    assert not any(obj.orphan and obj.number == 4 for obj in graph.objects)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [b"4 0 obj << /Type /Page", b"4 0 obj << /Length 5 >>\nstream\nabcde"],
+)
+def test_resync_rejects_unclosed_or_uncertain_candidates(suffix: bytes) -> None:
+    graph = parse_pdf(b"1 0 obj << /Length 999 >>\nstream\nunterminated\n" + suffix)
+
+    assert not any(obj.orphan and obj.number == 4 for obj in graph.objects)
 
 
 def test_stream_fallback_candidate_bound_exhaustion_keeps_payload_opaque():
@@ -430,6 +501,8 @@ def test_arbitrary_bytes_terminate_and_score_is_bounded(data: bytes):
     evidence = detect_pdf(data)
 
     assert len(graph.tokens) <= 65_536
+    assert len(graph.orphan_objects) <= 256
+    assert all(0 <= obj.offset < obj.end_offset <= len(data) for obj in graph.orphan_objects)
     assert 0.0 <= evidence.score <= 1.0
 
 
