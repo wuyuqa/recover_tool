@@ -633,20 +633,37 @@ class _PipelineAdapter(DiagnosticAdapter):
             self.on_change()
         return self.built
 
-    def validate_candidate(self, path: Path) -> ValidationResult:
+    @staticmethod
+    def _candidate_validation_key(data: bytes, plan: PatchPlan) -> str:
+        output_digest = sha256(data).hexdigest()
+        plan_digest = next(
+            (
+                assumption.removeprefix("output_sha256=")
+                for assumption in plan.assumptions
+                if assumption.startswith("output_sha256=")
+            ),
+            "",
+        )
+        return f"{output_digest}:{plan.name}:{plan_digest}"
+
+    def validate_candidate(self, path: Path, plan: PatchPlan) -> ValidationResult:
         try:
-            digest = sha256(path.read_bytes()).hexdigest()
+            candidate_data = path.read_bytes()
         except OSError as error:
             warning = f"candidate_read_error:{type(error).__name__}"
             self.warnings.append(warning)
             return ValidationResult(False, 0.0, 0.0, (warning,), {})
-        cached = self.validations.get(digest)
+        key = self._candidate_validation_key(candidate_data, plan)
+        cached = self.validations.get(key)
         if cached is not None:
             return cached
-        result, warnings = _run_validator(path, self.validator_name, self._budget())
-        self.warnings.extend(warnings)
-        validation = result or ValidationResult(False, 0.0, 0.0, warnings, {})
-        self.validations[digest] = validation
+        if self.file_type is FileType.JPEG:
+            validation = validate_jpeg_bytes(candidate_data, recovery_plan=plan)
+        else:
+            result, warnings = _run_validator(path, self.validator_name, self._budget())
+            self.warnings.extend(warnings)
+            validation = result or ValidationResult(False, 0.0, 0.0, warnings, {})
+        self.validations[key] = validation
         if self.on_change is not None:
             self.on_change()
         return validation
@@ -742,8 +759,7 @@ def _diagnostic_records(
         adapter = adapters[file_type]
         issues.extend(adapter.issues)
         for index, (plan, data) in enumerate(adapter.built or ()):
-            digest = sha256(data).hexdigest()
-            validation = adapter.validations.get(digest)
+            validation = adapter.validations.get(adapter._candidate_validation_key(data, plan))
             if validation is None:
                 validation = ValidationResult(False, 0.0, 0.0, ("candidate_not_validated",), {})
             path = Path(f"{file_type.value.lower()}-candidate-{index}{_EXTENSIONS[file_type]}")
@@ -1046,7 +1062,7 @@ def _recover_one_impl(
                 )
             candidate_path = root / f"candidate-{index}{_EXTENSIONS[final_type]}"
             candidate_path.write_bytes(candidate_data)
-            validation = adapter.validate_candidate(candidate_path)
+            validation = adapter.validate_candidate(candidate_path, plan)
             materialized.append(CandidateResult(plan, candidate_path, validation, 0.0))
             current_issues, _ = _diagnostic_records(adapters)
             latest_audit_json = _emit_progress(
