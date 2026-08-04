@@ -59,3 +59,22 @@ After the minimal fixes:
 - Existing limits remain unchanged: 16 MiB resynchronization scan, 512 resync candidates, 256 accepted orphans, 1 MiB per resynchronized object, 4096 dependency objects, and 4096 warning-traversal XObjects.
 - Top-level body classification is produced by the bounded tokenizer/parser state already used to construct each object. Form decisions use only supplied source bytes and parser-derived decoded stream state.
 - No filename, hash, fixture, training-data, reference-data, network, or external PDF-library input was added. Artifact bytes still originate only from verified source stream ranges.
+
+## Final Residual Review Addendum
+
+### Root causes and fixes
+
+1. Bounded Flate decoding checked expansion size and zlib errors but not `decompressobj.eof` or `unused_data`. A payload truncated only in its checksum could therefore yield the complete decoded Form prefix, and bytes after a complete zlib member were silently ignored. Flate decoding now requires one complete zlib member that consumes the entire parser-confirmed stream range. Incomplete streams and streams with trailing or concatenated encoded data remain undecodable; a rejected Form emits `undecodable_form_stream` and its nested resources are not traversed.
+2. `_tokenize_content()` emitted array delimiters without validating their structure. It now tracks array depth, rejects unmatched closers, unclosed arrays, and nesting beyond the existing 64-level content bound. Other paired content delimiters retain their existing strict handling: literal strings are scanned to a balanced close, hex strings require `>`, dictionaries are not accepted in content streams, and stray `)`, `>`, `{`, or `}` are rejected. A rejected decoded Form emits `invalid_form_stream` and cannot promote nested images.
+
+### TDD evidence
+
+- Focused RED: `3 failed, 15 passed` because a checksum-truncated Flate Form, a Flate Form with trailing encoded data, and a decoded Form containing only `[` all promoted their nested JPEGs.
+- Focused GREEN: `18 passed in 0.66s` for `tests/formats/pdf/test_extract.py`.
+- Full PDF regression suite: `143 passed in 28.08s`.
+
+### Bounds and isolation
+
+- The 16 MiB decoded-output limit and 64-level content nesting limit remain unchanged.
+- Decoding and delimiter validation use only the exact source stream bytes and parser-derived stream bounds. No repair output, external parser, filename, hash, fixture, reference data, or network input participates in the decision.
+- Strict stream semantics are explicit: a declared Flate stream range must contain exactly one complete zlib member. Extra encoded bytes are not reinterpreted as another source or as recoverable Form content.

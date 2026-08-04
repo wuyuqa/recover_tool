@@ -269,10 +269,48 @@ def test_corrupt_supported_flate_form_warns_without_promoting_nested_image() -> 
     assert artifacts.warnings == ("undecodable_form_stream",)
 
 
+def test_truncated_flate_form_warns_without_promoting_nested_image() -> None:
+    truncated = zlib.compress(b"/Im0 Do")[:-1]
+    source = _pdf_with_invalid_form_and_nested_image(
+        truncated,
+        form_filter=b" /Filter /FlateDecode",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert artifacts.warnings == ("undecodable_form_stream",)
+
+
+def test_flate_form_with_trailing_data_warns_without_promoting_nested_image() -> None:
+    payload = zlib.compress(b"/Im0 Do") + b"trailing"
+    source = _pdf_with_invalid_form_and_nested_image(
+        payload,
+        form_filter=b" /Filter /FlateDecode",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert artifacts.warnings == ("undecodable_form_stream",)
+
+
 def test_invalid_decoded_form_warns_without_promoting_nested_image() -> None:
     invalid_content = zlib.compress(b"(")
     source = _pdf_with_invalid_form_and_nested_image(
         invalid_content,
+        form_filter=b" /Filter /FlateDecode",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert artifacts.warnings == ("invalid_form_stream",)
+
+
+def test_unbalanced_array_form_warns_without_promoting_nested_image() -> None:
+    source = _pdf_with_invalid_form_and_nested_image(
+        zlib.compress(b"["),
         form_filter=b" /Filter /FlateDecode",
     )
 

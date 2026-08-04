@@ -140,6 +140,10 @@ def _decode_stream_filters(raw: bytes, filters: tuple[bytes, ...]) -> bytes:
             inflated = decoder.decompress(decoded, _MAX_FLATE_OUTPUT + 1)
             if len(inflated) > _MAX_FLATE_OUTPUT or decoder.unconsumed_tail:
                 raise ValueError("Flate output exceeded bound")
+            if not decoder.eof:
+                raise ValueError("incomplete Flate stream")
+            if decoder.unused_data:
+                raise ValueError("trailing data after Flate stream")
             inflated += decoder.flush(_MAX_FLATE_OUTPUT - len(inflated) + 1)
             if len(inflated) > _MAX_FLATE_OUTPUT:
                 raise ValueError("Flate output exceeded bound")

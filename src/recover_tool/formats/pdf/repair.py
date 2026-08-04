@@ -348,6 +348,7 @@ def _tokenize_content(payload: bytes) -> tuple[PdfToken, ...] | None:
     tokens: list[PdfToken] = []
     inline_parameters: list[PdfToken] | None = None
     inline_start = 0
+    array_depth = 0
     offset = 0
     while offset < len(payload) and len(tokens) < _MAX_CONTENT_TOKENS:
         byte = payload[offset]
@@ -377,6 +378,14 @@ def _tokenize_content(payload: bytes) -> tuple[PdfToken, ...] | None:
                 end += 1
             token = PdfToken("NAME", payload[offset + 1 : end], offset, end)
         elif byte in (0x5B, 0x5D):
+            if byte == 0x5B:
+                array_depth += 1
+                if array_depth > _MAX_CONTENT_NESTING:
+                    return None
+            else:
+                if array_depth == 0:
+                    return None
+                array_depth -= 1
             end = offset + 1
             token = PdfToken("ARRAY_START" if byte == 0x5B else "ARRAY_END", payload[offset:end], offset, end)
         elif byte in b")>{}":
@@ -409,7 +418,7 @@ def _tokenize_content(payload: bytes) -> tuple[PdfToken, ...] | None:
         else:
             tokens.append(token)
         offset = token.end_offset
-    if offset < len(payload) or inline_parameters is not None or not tokens:
+    if offset < len(payload) or inline_parameters is not None or array_depth or not tokens:
         return None
     return tuple(tokens)
 
