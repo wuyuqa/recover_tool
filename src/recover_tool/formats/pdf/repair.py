@@ -131,24 +131,71 @@ def diagnose_pdf(data: bytes, graph: PdfGraph) -> tuple[DamageIssue, ...]:
 
 
 def _physical_objects(graph: PdfGraph) -> dict[tuple[int, int], PdfObject]:
-    candidates: dict[int, list[PdfObject]] = {}
-    duplicate_keys = set(graph.duplicate_object_keys)
+    """Return one serializable standalone object per physical generation."""
+    candidates: dict[tuple[int, int], list[PdfObject]] = {}
     for obj in graph.objects:
         key = (obj.number, obj.generation)
-        if obj.standalone and key not in duplicate_keys and valid_classic_object_key(*key):
-            candidates.setdefault(obj.number, []).append(obj)
-    xref_keys = {
-        (entry.number, entry.generation)
+        if (
+            obj.standalone
+            and _safe_object_range(obj, graph)
+            and valid_classic_object_key(*key)
+        ):
+            candidates.setdefault(key, []).append(obj)
+    xref_locations = {
+        (entry.number, entry.generation, entry.offset)
         for entry in graph.xref_entries
         if entry.in_use and not entry.compressed and entry.matches_object is True
     }
     selected: dict[tuple[int, int], PdfObject] = {}
-    for objects in candidates.values():
-        matched = [obj for obj in objects if (obj.number, obj.generation) in xref_keys]
+    for key, objects in candidates.items():
+        matched = [obj for obj in objects if (*key, obj.offset) in xref_locations]
         pool = matched or objects
-        representative = max(pool, key=lambda item: (item.generation, item.offset))
-        selected[(representative.number, representative.generation)] = representative
+        selected[key] = max(pool, key=lambda item: item.offset)
     return selected
+
+
+def _safe_object_range(obj: PdfObject, graph: PdfGraph) -> bool:
+    source_end = min(graph.data_length, len(graph.source))
+    if not (
+        0 <= obj.offset < obj.end_offset <= source_end
+        and obj.offset <= obj.body_offset <= obj.body_end_offset <= obj.end_offset
+    ):
+        return False
+    if obj.stream is None:
+        return True
+    return (
+        obj.stream.valid
+        and obj.body_offset <= obj.stream.marker_offset < obj.stream.data_offset
+        <= obj.stream.data_end_offset <= obj.stream.end_marker_offset
+        <= obj.body_end_offset
+    )
+
+
+def _matching_xref_locations(graph: PdfGraph) -> set[tuple[int, int, int]]:
+    return {
+        (entry.number, entry.generation, entry.offset)
+        for entry in graph.xref_entries
+        if entry.in_use and not entry.compressed and entry.matches_object is True
+    }
+
+
+def _preferred_objects_by_number(
+    graph: PdfGraph,
+    objects: tuple[PdfObject, ...],
+) -> dict[int, PdfObject]:
+    candidates: dict[int, list[PdfObject]] = {}
+    for obj in objects:
+        candidates.setdefault(obj.number, []).append(obj)
+    xref_locations = _matching_xref_locations(graph)
+    preferred: dict[int, PdfObject] = {}
+    for number, numbered in candidates.items():
+        matched = [
+            obj
+            for obj in numbered
+            if (obj.number, obj.generation, obj.offset) in xref_locations
+        ]
+        preferred[number] = max(matched or numbered, key=lambda item: (item.generation, item.offset))
+    return preferred
 
 
 def _trailer_reference(graph: PdfGraph, key: bytes) -> tuple[int, int] | None:
@@ -181,17 +228,27 @@ def _is_media_box(value: PdfValue | None) -> bool:
 def _dependency_closure(
     seeds: tuple[tuple[int, int], ...],
     physical: dict[tuple[int, int], PdfObject],
+    graph: PdfGraph,
 ) -> tuple[PdfObject, ...] | None:
     pending = list(seeds)
     selected: dict[tuple[int, int], PdfObject] = {}
+    selected_numbers: dict[int, int] = {}
+    duplicate_keys = set(graph.duplicate_object_keys)
     while pending and len(selected) < _MAX_DEPENDENCIES:
         key = pending.pop()
         if key in selected:
             continue
         obj = physical.get(key)
-        if obj is None or (obj.stream is not None and not obj.stream.valid):
+        if (
+            obj is None
+            or key in duplicate_keys
+            or not obj.standalone
+            or not _safe_object_range(obj, graph)
+            or (obj.number in selected_numbers and selected_numbers[obj.number] != obj.generation)
+        ):
             return None
         selected[key] = obj
+        selected_numbers[obj.number] = obj.generation
         for name, value in obj.dictionary:
             if obj.stream is not None and name == b"Length":
                 continue
@@ -636,7 +693,7 @@ def _page_candidate(
     if not has_rendering_content:
         return None
     resource_refs = _references(resources)
-    dependencies = _dependency_closure(content_refs + resource_refs, physical)
+    dependencies = _dependency_closure(content_refs + resource_refs, physical, graph)
     if dependencies is None:
         return None
     return media_box, resources, dependencies
@@ -686,20 +743,40 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
         candidate = _page_candidate(graph, page, physical)
         if candidate is not None:
             page_records.append((page, *candidate))
+    required = tuple(
+        obj
+        for page, _, _, dependencies in page_records
+        for obj in (page, *dependencies)
+    )
+    preferred = _preferred_objects_by_number(graph, required)
+    page_records = [
+        record
+        for record in page_records
+        if all(
+            preferred.get(obj.number) == obj
+            for obj in (record[0], *record[3])
+        )
+    ]
     if not page_records:
         return tuple(plans)
 
     maximum = max((obj.number for obj in graph.objects), default=0)
+    catalog_candidates = tuple(
+        obj for obj in physical.values() if _entry(obj, b"Type") == b"Catalog"
+    )
     catalogs = sorted(
-        (obj for obj in physical.values() if _entry(obj, b"Type") == b"Catalog"),
+        _preferred_objects_by_number(graph, catalog_candidates).values(),
         key=lambda item: (item.number, item.generation),
     )
     trailer_root = _trailer_reference(graph, b"Root")
     catalog = physical.get(trailer_root) if trailer_root is not None else None
     if catalog is None or _entry(catalog, b"Type") != b"Catalog":
         catalog = catalogs[0] if catalogs else None
+    pages_root_candidates = tuple(
+        obj for obj in physical.values() if _entry(obj, b"Type") == b"Pages"
+    )
     pages_roots = sorted(
-        (obj for obj in physical.values() if _entry(obj, b"Type") == b"Pages"),
+        _preferred_objects_by_number(graph, pages_root_candidates).values(),
         key=lambda item: (item.number, item.generation),
     )
     catalog_pages = _reference(_entry(catalog, b"Pages")) if catalog is not None else None
@@ -710,6 +787,17 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     catalog_number = catalog.number if catalog is not None else maximum + (2 if pages_root is None else 1)
     root_key = (catalog_number, catalog.generation if catalog is not None else 0)
     pages_key = (pages_number, pages_root.generation if pages_root is not None else 0)
+
+    page_records = [
+        record
+        for record in page_records
+        if all(
+            obj.number not in {catalog_number, pages_number}
+            for obj in (record[0], *record[3])
+        )
+    ]
+    if not page_records:
+        return tuple(plans)
 
     canonical: dict[int, CanonicalObject] = {}
     for page, media_box, resources, dependencies in page_records:
@@ -731,9 +819,24 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
         (),
         overrides={b"Type": b"Pages", b"Kids": page_refs, b"Count": len(page_records)},
     )
+    selected_physical = {
+        (obj.number, obj.generation, obj.offset): obj
+        for page, _, _, dependencies in page_records
+        for obj in (page, *dependencies)
+    }
+    orphan_object_count = sum(obj.orphan for obj in selected_physical.values())
+    resynchronized_page_count = sum(
+        page.orphan or any(dependency.orphan for dependency in dependencies)
+        for page, _, _, dependencies in page_records
+    )
     catalog_body = serialize_dictionary(
         (),
-        overrides={b"Type": b"Catalog", b"Pages": (*pages_key, b"R")},
+        overrides={
+            b"Type": b"Catalog",
+            b"Pages": (*pages_key, b"R"),
+            b"RecoverToolOrphanObjectCount": orphan_object_count,
+            b"RecoverToolResynchronizedPageCount": resynchronized_page_count,
+        },
     )
     canonical[pages_number] = CanonicalObject(
         pages_number,
@@ -753,6 +856,13 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     except ValueError:
         return tuple(plans)
     preservation = _source_preservation(graph, tuple(canonical.values()))
+    assumptions = [
+        "only standalone physical objects are serialized",
+        "stream payloads require an unambiguous parsed boundary",
+        "pages without resolvable content and MediaBox are excluded",
+    ]
+    if orphan_object_count:
+        assumptions.append("resynchronized orphan objects have independently verified source boundaries")
     plans.append(
         PatchPlan(
             "canonical_pdf_reconstruction",
@@ -765,11 +875,7 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
                     "replace damaged structure with parser-derived canonical PDF",
                 ),
             ),
-            (
-                "only standalone physical objects are serialized",
-                "stream payloads require an unambiguous parsed boundary",
-                "pages without resolvable content and MediaBox are excluded",
-            ),
+            tuple(assumptions),
             estimated_cost=1.0 - preservation,
             source_preservation=preservation,
         ),

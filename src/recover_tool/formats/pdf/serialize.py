@@ -78,10 +78,24 @@ def canonical_object_from_source(graph: PdfGraph, obj: PdfObject) -> CanonicalOb
         raise ValueError("container-backed objects cannot be serialized standalone")
     if not valid_classic_object_key(obj.number, obj.generation):
         raise ValueError("object number or generation exceeds classic xref range")
+    source_end = min(graph.data_length, len(graph.source))
+    if not (
+        0 <= obj.offset < obj.end_offset <= source_end
+        and obj.offset <= obj.body_offset <= obj.body_end_offset <= obj.end_offset
+    ):
+        raise ValueError("object range is outside source bytes")
     if obj.stream is not None:
         if not obj.stream.valid:
             raise ValueError("stream boundary is ambiguous")
+        if not (
+            obj.body_offset <= obj.stream.marker_offset < obj.stream.data_offset
+            <= obj.stream.data_end_offset <= obj.stream.end_marker_offset
+            <= obj.body_end_offset
+        ):
+            raise ValueError("stream range is outside source bytes")
         payload = graph.source[obj.stream.data_offset : obj.stream.data_end_offset]
+        if len(payload) != obj.stream.data_end_offset - obj.stream.data_offset:
+            raise ValueError("stream range is outside source bytes")
         dictionary = serialize_dictionary(
             obj.dictionary,
             overrides={b"Length": len(payload)},

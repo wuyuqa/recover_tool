@@ -5,6 +5,7 @@ import re
 import subprocess
 import time
 import zlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.pdf import validate as pdf_validate
 from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.repair import diagnose_pdf, generate_pdf_plans
-from recover_tool.formats.pdf.serialize import serialize_pdf
+from recover_tool.formats.pdf.serialize import canonical_object_from_source, serialize_pdf
 from recover_tool.formats.pdf.validate import validate_pdf
 from tests.builders.pdf import minimal_pdf, two_page_pdf
 
@@ -68,6 +69,77 @@ def _damaged_pdf_with_resources(
     return damaged + b"".join(extra_objects)
 
 
+def _orphan_dependency_pdf() -> tuple[bytes, bytes, bytes]:
+    content = b"BT /F1 12 Tf (Recovered) Tj ET"
+    form = b"0 0 12 12 re f"
+    source = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] "
+        b"/Contents 4 0 R /Resources 5 0 R >> endobj\n"
+        b"7 0 obj << /Length 999 >>\nstream\nunterminated\n"
+        b"4 0 obj << /Length "
+        + str(len(content)).encode("ascii")
+        + b" >>\nstream\n"
+        + content
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Font << /F1 6 0 R >> /XObject << /Fm0 8 0 R >> >> endobj\n"
+        b"6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+        b"8 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 12 12] "
+        b"/Resources << /Font << /F2 9 0 R >> >> /Length "
+        + str(len(form)).encode("ascii")
+        + b" >>\nstream\n"
+        + form
+        + b"\nendstream\nendobj\n"
+        b"9 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj\n"
+    )
+    return source, content, form
+
+
+def _orphan_generation_collision_pdf() -> bytes:
+    content = b"BT /F1 12 Tf (Recovered) Tj ET"
+    return (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >> endobj\n"
+        b"4 1 obj << /Type /Metadata /Subtype /XML /Length 4 >>\nstream\nold!\nendstream\nendobj\n"
+        b"7 0 obj << /Length 999 >>\nstream\nunterminated\n"
+        b"4 0 obj << /Length "
+        + str(len(content)).encode("ascii")
+        + b" >>\nstream\n"
+        + content
+        + b"\nendstream\nendobj\n"
+    )
+
+
+def _ambiguous_orphan_resource_pdf() -> bytes:
+    content = b"BT /F1 12 Tf (Recovered) Tj ET"
+    form = b"0 0 10 10 re f"
+    return (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] "
+        b"/Contents 4 0 R /Resources 5 0 R >> endobj\n"
+        b"7 0 obj << /Length 999 >>\nstream\nunterminated\n"
+        b"4 0 obj << /Length "
+        + str(len(content)).encode("ascii")
+        + b" >>\nstream\n"
+        + content
+        + b"\nendstream\nendobj\n"
+        b"5 0 obj << /Font << /F1 6 0 R >> /XObject << /Fm0 6 1 R >> >> endobj\n"
+        b"6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+        b"6 1 obj << /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length "
+        + str(len(form)).encode("ascii")
+        + b" >>\nstream\n"
+        + form
+        + b"\nendstream\nendobj\n"
+    )
+
+
 def test_missing_xref_is_rebuilt_without_changing_stream_payload(tmp_path: Path):
     clean = minimal_pdf(text="preserve this stream")
     damaged = clean[: clean.index(b"xref")]
@@ -87,6 +159,158 @@ def test_missing_xref_is_rebuilt_without_changing_stream_payload(tmp_path: Path)
     assert result.loadable is True
     assert result.metrics["rendered_pages"] == 1
     assert result.metrics["non_blank_pages"] == 1
+
+
+def test_orphan_contents_and_transitive_resources_reconstruct_and_render(tmp_path: Path) -> None:
+    source, content, form = _orphan_dependency_pdf()
+    graph = parse_pdf(source)
+
+    plan = next(
+        plan
+        for plan in generate_pdf_plans(source, graph)
+        if plan.name == "canonical_pdf_reconstruction"
+    )
+    repaired = apply_patch_plan(source, plan)
+    output = tmp_path / "orphan-recovered.pdf"
+    output.write_bytes(repaired)
+    result = validate_pdf(output)
+    rebuilt = parse_pdf(repaired)
+
+    assert result.loadable is True
+    assert result.metrics["rendered_nonblank_pages"] == 1
+    assert result.metrics["orphan_object_count"] == 5
+    assert result.metrics["resynchronized_page_count"] == 1
+    assert content in repaired and repaired.count(content) == 1
+    assert form in repaired and repaired.count(form) == 1
+    assert {obj.number for obj in rebuilt.objects} >= {4, 5, 6, 8, 9}
+    assert all(
+        repaired.count(f"{number} {generation} obj".encode("ascii")) == 1
+        for number, generation in ((4, 0), (5, 0), (6, 0), (8, 0), (9, 0))
+    )
+    content_object = next(obj for obj in rebuilt.objects if obj.number == 4)
+    assert dict(content_object.dictionary)[b"Length"] == len(content)
+    offsets = _xref_offsets(repaired)
+    assert all(
+        repaired[offsets[number] :].startswith(f"{number} 0 obj".encode("ascii"))
+        for number in offsets
+    )
+    root = next(value for key, value in rebuilt.trailer if key == b"Root")
+    assert root == (1, 0, b"R")
+    assert "resynchronized orphan objects have independently verified source boundaries" in plan.assumptions
+
+
+def test_orphan_reconstruction_planning_is_deterministic() -> None:
+    source, _, _ = _orphan_dependency_pdf()
+    graph = parse_pdf(source)
+
+    first = generate_pdf_plans(source, graph)
+    second = generate_pdf_plans(source, graph)
+
+    assert first == second
+
+
+def test_page_is_excluded_when_orphan_dependencies_require_two_generations() -> None:
+    source = _ambiguous_orphan_resource_pdf()
+    graph = parse_pdf(source)
+
+    assert {obj.generation for obj in graph.orphan_objects if obj.number == 6} == {0, 1}
+    assert not any(
+        plan.name == "canonical_pdf_reconstruction"
+        for plan in generate_pdf_plans(source, graph)
+    )
+
+
+def test_normal_and_orphan_generations_share_a_number_without_hiding_required_orphan() -> None:
+    source = _orphan_generation_collision_pdf()
+    graph = parse_pdf(source)
+
+    plan = next(
+        plan
+        for plan in generate_pdf_plans(source, graph)
+        if plan.name == "canonical_pdf_reconstruction"
+    )
+    repaired = apply_patch_plan(source, plan)
+    rebuilt = parse_pdf(repaired)
+
+    assert any(obj.number == 4 and obj.generation == 0 and obj.orphan for obj in graph.objects)
+    assert [(obj.number, obj.generation) for obj in rebuilt.objects if obj.number == 4] == [(4, 0)]
+    assert b"(Recovered)" in repaired
+
+
+def test_matching_xref_generation_wins_over_higher_orphan_generation() -> None:
+    normal = minimal_pdf(text="normal generation")
+    orphan_content = b"BT /F1 12 Tf (orphan generation) Tj ET"
+    source = (
+        normal
+        + b"7 0 obj << /Length 999 >>\nstream\nunterminated\n"
+        b"3 1 obj << /Type /Page /MediaBox [0 0 72 72] /Contents 4 1 R "
+        b"/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >> endobj\n"
+        b"4 1 obj << /Length "
+        + str(len(orphan_content)).encode("ascii")
+        + b" >>\nstream\n"
+        + orphan_content
+        + b"\nendstream\nendobj\n"
+    )
+    graph = parse_pdf(source)
+
+    repaired = apply_patch_plan(source, generate_pdf_plans(source, graph)[0])
+    rebuilt = parse_pdf(repaired)
+
+    assert {obj.generation for obj in graph.objects if obj.number == 4} == {0, 1}
+    assert [(obj.number, obj.generation) for obj in rebuilt.objects if obj.number == 4] == [(4, 0)]
+    assert b"normal generation" in repaired
+    assert b"orphan generation" not in repaired
+
+
+def test_duplicate_physical_dependency_generation_excludes_page() -> None:
+    first = b"0 0 10 10 re f"
+    second = b"0 0 20 20 re f"
+    source = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] /Contents 4 0 R >> endobj\n"
+        b"4 0 obj << /Length "
+        + str(len(first)).encode("ascii")
+        + b" >>\nstream\n"
+        + first
+        + b"\nendstream\nendobj\n"
+        b"4 0 obj << /Length "
+        + str(len(second)).encode("ascii")
+        + b" >>\nstream\n"
+        + second
+        + b"\nendstream\nendobj\n"
+    )
+    graph = parse_pdf(source)
+
+    assert (4, 0) in graph.duplicate_object_keys
+    assert not any(
+        plan.name == "canonical_pdf_reconstruction"
+        for plan in generate_pdf_plans(source, graph)
+    )
+
+
+@pytest.mark.parametrize(
+    ("data_offset", "data_end_delta"),
+    [(-1, 0), (0, 1)],
+    ids=["negative-start", "past-source-end"],
+)
+def test_canonical_stream_serialization_rejects_out_of_source_ranges(
+    data_offset: int,
+    data_end_delta: int,
+) -> None:
+    source = minimal_pdf()
+    graph = parse_pdf(source)
+    obj = next(obj for obj in graph.objects if obj.stream is not None)
+    assert obj.stream is not None
+    stream = replace(
+        obj.stream,
+        data_offset=data_offset if data_offset < 0 else obj.stream.data_offset,
+        data_end_offset=(len(source) + data_end_delta) if data_end_delta else obj.stream.data_end_offset,
+    )
+
+    with pytest.raises(ValueError, match="stream.*source"):
+        canonical_object_from_source(graph, replace(obj, stream=stream))
 
 
 def test_missing_reportlab_pdf_header_is_restored_without_rewriting_objects(tmp_path: Path):

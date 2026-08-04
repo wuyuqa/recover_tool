@@ -7,12 +7,14 @@ from pathlib import Path
 from typing import Any
 
 from recover_tool.core.model import ValidationResult
+from recover_tool.formats.pdf.parse import parse_pdf
 
 _CHILD_TIMEOUT_SECONDS = 20
 _MAX_RENDER_PAGES = 256
 _MAX_RENDER_DIMENSION = 8192
 _MAX_RENDER_PIXELS_PER_PAGE = 32_000_000
 _MAX_RENDER_TOTAL_PIXELS = 128_000_000
+_MAX_ORPHAN_OBJECTS = 256
 
 _PIKEPDF_SCRIPT = r"""
 import json, sys, warnings
@@ -162,6 +164,34 @@ def _run_child(script: str, path: Path, name: str) -> tuple[dict[str, Any], tupl
     return result, warnings + child_warnings
 
 
+def _reconstruction_metrics(path: Path) -> tuple[int, int]:
+    try:
+        graph = parse_pdf(path.read_bytes())
+    except (OSError, ValueError):
+        return 0, 0
+    catalog = next(
+        (
+            obj
+            for obj in graph.objects
+            if obj.standalone and dict(obj.dictionary).get(b"Type") == b"Catalog"
+        ),
+        None,
+    )
+    if catalog is None:
+        return 0, 0
+    entries = dict(catalog.dictionary)
+    orphan_count = entries.get(b"RecoverToolOrphanObjectCount", 0)
+    page_count = entries.get(b"RecoverToolResynchronizedPageCount", 0)
+    if not isinstance(orphan_count, int) or isinstance(orphan_count, bool):
+        orphan_count = 0
+    if not isinstance(page_count, int) or isinstance(page_count, bool):
+        page_count = 0
+    return (
+        min(_MAX_ORPHAN_OBJECTS, max(0, orphan_count)),
+        min(_MAX_RENDER_PAGES, max(0, page_count)),
+    )
+
+
 def validate_pdf(path: Path) -> ValidationResult:
     metrics: dict[str, float | int | str | bool] = {
         "page_count": 0,
@@ -170,18 +200,25 @@ def validate_pdf(path: Path) -> ValidationResult:
         "object_count": 0,
         "dangling_refs": 0,
         "warning_count": 0,
+        "orphan_object_count": 0,
+        "resynchronized_page_count": 0,
+        "rendered_nonblank_pages": 0,
     }
     pike, pike_warnings = _run_child(_PIKEPDF_SCRIPT, path, "pikepdf")
     pypdf, pypdf_warnings = _run_child(_PYPDF_SCRIPT, path, "pypdf")
     rendered, render_warnings = _run_child(_PDFIUM_SCRIPT, path, "pypdfium2")
+    orphan_object_count, resynchronized_page_count = _reconstruction_metrics(path)
     warning_messages = tuple(sorted(pike_warnings + pypdf_warnings + render_warnings))
     metrics.update(
         page_count=min(int(pike.get("page_count", 0)), int(pypdf.get("page_count", 0))),
         rendered_pages=int(rendered.get("rendered_pages", 0)),
         non_blank_pages=int(rendered.get("non_blank_pages", 0)),
+        rendered_nonblank_pages=int(rendered.get("non_blank_pages", 0)),
         object_count=int(pike.get("object_count", 0)),
         dangling_refs=int(pypdf.get("dangling_refs", 0)),
         warning_count=len(warning_messages),
+        orphan_object_count=orphan_object_count,
+        resynchronized_page_count=resynchronized_page_count,
     )
     parsers_completed = all(
         bool(result.get("opened")) and bool(result.get("completed", not result.get("error"))) and not result.get("error")
