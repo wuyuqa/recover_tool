@@ -696,6 +696,8 @@ def _audit_payload(
     warnings: tuple[str, ...],
     artifacts: tuple[dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
+    candidates = tuple(_audit_candidate(candidate) for candidate in candidates)
+    selected = _audit_candidate(selected) if selected is not None else None
     return {
         "schema_version": 1,
         "source_path": source_path,
@@ -711,6 +713,27 @@ def _audit_payload(
         "artifacts": artifacts,
         "warnings": warnings,
     }
+
+
+def _audit_plan_assumptions(assumptions: tuple[str, ...]) -> tuple[str, ...]:
+    """Add stable audit labels for source-derived JPEG topology evidence."""
+    summaries: list[str] = []
+    for assumption in assumptions:
+        if assumption.startswith("dimension source: "):
+            summaries.append(f"dimension_source={assumption.removeprefix('dimension source: ')}")
+        elif assumption.startswith("entropy region: "):
+            summaries.append(f"entropy_region={assumption.removeprefix('entropy region: ')}")
+    return tuple(dict.fromkeys((*assumptions, *summaries)))
+
+
+def _audit_candidate(candidate: CandidateResult) -> CandidateResult:
+    return replace(
+        candidate,
+        plan=replace(
+            candidate.plan,
+            assumptions=_audit_plan_assumptions(candidate.plan.assumptions),
+        ),
+    )
 
 
 def _base_failure_payload(source: Path, warning: str) -> dict[str, Any]:

@@ -928,6 +928,45 @@ def test_audit_uses_stable_candidate_names_not_random_temporary_paths(tmp_path: 
     assert "recover-tool-" not in audit_text
     assert '"output_path":"candidate-0.jpg"' in audit_text
 
+def test_jpeg_topology_audit_records_plan_evidence(tmp_path: Path):
+    from tests.evaluation.test_runtime_isolation import _delete_segments, _with_exif_dimensions
+
+    source = tmp_path / "renamed-input.bin"
+    source.write_bytes(
+        _delete_segments(
+            _with_exif_dimensions(
+                baseline_jpeg(size=(64, 32)),
+                width=64,
+                height=32,
+                thumbnail=baseline_jpeg(size=(16, 8)),
+            ),
+            markers=(0xC0, 0xDA),
+        )
+    )
+
+    outcome = recover_one(source, tmp_path / "out", RecoveryConfig(per_file_seconds=30))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+    topology_candidates = [
+        candidate
+        for candidate in audit["candidates"]
+        if candidate["plan"]["name"] == "jpeg.header_topology_recovery"
+    ]
+
+    assert topology_candidates
+    assert all("reference" not in json.dumps(candidate).lower() for candidate in topology_candidates)
+    assert any(
+        assumption.startswith("dimension_source=")
+        for candidate in topology_candidates
+        for assumption in candidate["plan"]["assumptions"]
+    )
+    assert any(
+        assumption.startswith("entropy_region=")
+        for candidate in topology_candidates
+        for assumption in candidate["plan"]["assumptions"]
+    )
+    assert audit["selected"]["plan"]["assumptions"] == topology_candidates[0]["plan"]["assumptions"]
+
+
 
 def test_temporary_cleanup_failure_is_retained_as_an_audit_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
