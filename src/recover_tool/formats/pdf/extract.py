@@ -1,0 +1,323 @@
+from __future__ import annotations
+
+from hashlib import sha256
+
+from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, RecoveredText
+from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
+from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfToken, PdfValue
+from recover_tool.formats.pdf.repair import (
+    _entry,
+    _inherited,
+    _page_candidate,
+    _physical_objects,
+    _references,
+    _tokenize_content,
+    _usable_resource_names,
+)
+
+_MAX_IMAGES = 16
+_MAX_IMAGE_BYTES = 64 * 1024 * 1024
+_MAX_TEXT_BYTES = 4 * 1024 * 1024
+_MAX_CONTENT_NESTING = 64
+
+
+def _eligible_pages(
+    graph: PdfGraph,
+    physical: dict[tuple[int, int], PdfObject],
+) -> tuple[tuple[PdfObject, PdfValue | None, tuple[PdfObject, ...]], ...]:
+    pages: list[tuple[PdfObject, PdfValue | None, tuple[PdfObject, ...]]] = []
+    for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
+        if _entry(page, b"Type") != b"Page":
+            continue
+        candidate = _page_candidate(graph, page, physical)
+        if candidate is not None:
+            _, resources, dependencies = candidate
+            pages.append((page, resources, dependencies))
+    return tuple(pages)
+
+
+def _decode_literal(value: bytes) -> bytes | None:
+    if len(value) < 2 or value[:1] != b"(" or value[-1:] != b")":
+        return None
+    decoded = bytearray()
+    cursor = 1
+    stop = len(value) - 1
+    while cursor < stop:
+        byte = value[cursor]
+        if byte != 0x5C:
+            decoded.append(byte)
+            cursor += 1
+            continue
+        cursor += 1
+        if cursor >= stop:
+            return None
+        escaped = value[cursor]
+        replacements = {
+            ord("n"): 0x0A,
+            ord("r"): 0x0D,
+            ord("t"): 0x09,
+            ord("b"): 0x08,
+            ord("f"): 0x0C,
+        }
+        if escaped in replacements:
+            decoded.append(replacements[escaped])
+            cursor += 1
+        elif escaped in b"()\\":
+            decoded.append(escaped)
+            cursor += 1
+        elif escaped == 0x0D:
+            cursor += 2 if cursor + 1 < stop and value[cursor + 1] == 0x0A else 1
+        elif escaped == 0x0A:
+            cursor += 1
+        elif escaped in b"01234567":
+            end = cursor + 1
+            while end < min(cursor + 3, stop) and value[end] in b"01234567":
+                end += 1
+            octet = int(value[cursor:end], 8)
+            if octet > 0xFF:
+                return None
+            decoded.append(octet)
+            cursor = end
+        else:
+            decoded.append(escaped)
+            cursor += 1
+    return bytes(decoded)
+
+
+def _decode_hex(value: bytes) -> bytes | None:
+    if len(value) < 2 or value[:1] != b"<" or value[-1:] != b">":
+        return None
+    digits = bytes(byte for byte in value[1:-1] if byte not in b"\x00\x09\x0a\x0c\x0d\x20")
+    if len(digits) % 2:
+        digits += b"0"
+    try:
+        return bytes.fromhex(digits.decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _decode_text_token(token: PdfToken) -> bytes | None:
+    if token.kind == "STRING":
+        return _decode_literal(token.value)
+    if token.kind == "HEX_STRING":
+        return _decode_hex(token.value)
+    return None
+
+
+def _text_from_tokens(tokens: tuple[PdfToken, ...], fonts: frozenset[bytes]) -> bytes | None:
+    in_text = False
+    active_font: bytes | None = None
+    operands: list[tuple[str, object]] = []
+    arrays: list[list[tuple[str, object]]] = []
+    output = bytearray()
+    for token in tokens:
+        if token.kind == "INLINE_IMAGE":
+            if in_text or arrays:
+                return None
+            operands.clear()
+            continue
+        if token.kind == "ARRAY_START":
+            if len(arrays) >= _MAX_CONTENT_NESTING:
+                return None
+            arrays.append([])
+            continue
+        if token.kind == "ARRAY_END":
+            if not arrays:
+                return None
+            value = ("ARRAY", tuple(arrays.pop()))
+            if arrays:
+                arrays[-1].append(value)
+            else:
+                operands.append(value)
+            continue
+        if token.kind in {"STRING", "HEX_STRING"}:
+            decoded = _decode_text_token(token)
+            if decoded is None:
+                return None
+            operand = ("TEXT", decoded)
+        elif token.kind == "NAME":
+            operand = ("NAME", token.value)
+        elif token.kind == "NUMBER":
+            operand = ("NUMBER", token.value)
+        elif token.kind == "KEYWORD":
+            if arrays:
+                return None
+            operator = token.value
+            if operator == b"BT":
+                if in_text:
+                    return None
+                in_text = True
+                active_font = None
+            elif operator == b"ET":
+                if not in_text:
+                    return None
+                in_text = False
+                active_font = None
+            elif in_text and operator == b"Tf":
+                active_font = None
+                if (
+                    len(operands) >= 2
+                    and operands[-2][0] == "NAME"
+                    and operands[-1][0] == "NUMBER"
+                    and operands[-2][1] in fonts
+                ):
+                    try:
+                        if float(operands[-1][1]) > 0:  # type: ignore[arg-type]
+                            active_font = operands[-2][1]  # type: ignore[assignment]
+                    except (TypeError, ValueError):
+                        pass
+            elif in_text and active_font is not None:
+                if operator in {b"Tj", b"'"} and operands and operands[-1][0] == "TEXT":
+                    output.extend(operands[-1][1])  # type: ignore[arg-type]
+                elif operator == b'"' and len(operands) >= 3:
+                    if operands[-3][0] == operands[-2][0] == "NUMBER" and operands[-1][0] == "TEXT":
+                        output.extend(operands[-1][1])  # type: ignore[arg-type]
+                elif operator == b"TJ" and operands and operands[-1][0] == "ARRAY":
+                    for kind, value in operands[-1][1]:  # type: ignore[union-attr]
+                        if kind == "TEXT":
+                            output.extend(value)  # type: ignore[arg-type]
+            operands.clear()
+            continue
+        else:
+            return None
+        if arrays:
+            arrays[-1].append(operand)
+        else:
+            operands.append(operand)
+    if in_text or arrays:
+        return None
+    return bytes(output)
+
+
+def _text_to_string(payload: bytes) -> str:
+    if payload.startswith(b"\xfe\xff"):
+        return payload[2:].decode("utf-16-be", errors="replace")
+    return payload.decode("latin-1", errors="replace")
+
+
+def _extract_text(
+    pages: tuple[tuple[PdfObject, PdfValue | None, tuple[PdfObject, ...]], ...],
+    physical: dict[tuple[int, int], PdfObject],
+    warnings: list[str],
+) -> tuple[str, tuple[tuple[int, int], ...], tuple[RecoveredText, ...]]:
+    chunks: list[RecoveredText] = []
+    total = 0
+    for page, resources, _ in pages:
+        fonts = _usable_resource_names(resources, b"Font", physical)
+        for reference in _references(_entry(page, b"Contents")):
+            content = physical.get(reference)
+            stream = content.stream if content is not None else None
+            if stream is None or not stream.valid:
+                warnings.append("unverified_content_stream")
+                continue
+            if stream.decoded is None:
+                warnings.append("unsupported_content_filter")
+                continue
+            tokens = _tokenize_content(stream.decoded)
+            extracted = _text_from_tokens(tokens, fonts) if tokens is not None else None
+            if extracted is None:
+                warnings.append("invalid_content_stream")
+                continue
+            if not extracted:
+                continue
+            remaining = _MAX_TEXT_BYTES - total
+            if remaining <= 0:
+                warnings.append("text_limit")
+                continue
+            selected = extracted[:remaining]
+            text = _text_to_string(selected)
+            source_range = (stream.data_offset, stream.data_end_offset)
+            chunks.append(RecoveredText(text, (source_range,)))
+            total += len(selected)
+            if len(selected) < len(extracted):
+                warnings.append("text_limit")
+    text = "".join(chunk.text for chunk in chunks)
+    ranges = tuple(source_range for chunk in chunks for source_range in chunk.source_ranges)
+    return text, ranges, tuple(chunks)
+
+
+def _positive_integer(value: PdfValue | None) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _extract_images(
+    pages: tuple[tuple[PdfObject, PdfValue | None, tuple[PdfObject, ...]], ...],
+    data: bytes,
+    warnings: list[str],
+) -> tuple[RecoveredArtifact, ...]:
+    candidates = sorted(
+        {
+            (obj.number, obj.generation): obj
+            for _, _, dependencies in pages
+            for obj in dependencies
+            if _entry(obj, b"Subtype") == b"Image"
+        }.values(),
+        key=lambda item: (item.number, item.generation),
+    )
+    images: list[RecoveredArtifact] = []
+    digests: set[bytes] = set()
+    total = 0
+    for image in candidates:
+        stream = image.stream
+        if (
+            _entry(image, b"Type") != b"XObject"
+            or stream is None
+            or not stream.valid
+            or not _positive_integer(_entry(image, b"Width"))
+            or not _positive_integer(_entry(image, b"Height"))
+            or not (0 <= stream.data_offset < stream.data_end_offset <= len(data))
+        ):
+            warnings.append("ambiguous_image_stream")
+            continue
+        if stream.filters not in {(), (b"DCTDecode",)}:
+            warnings.append("unsupported_image_filter")
+            continue
+        payload = data[stream.data_offset : stream.data_end_offset]
+        if not (payload.startswith(b"\xff\xd8") and payload.endswith(b"\xff\xd9")):
+            warnings.append("invalid_jpeg_stream")
+            continue
+        if not validate_jpeg_bytes(payload).loadable:
+            warnings.append("invalid_jpeg_stream")
+            continue
+        digest = sha256(payload).digest()
+        if digest in digests:
+            continue
+        if len(images) >= _MAX_IMAGES:
+            warnings.append("image_limit")
+            continue
+        if len(payload) > _MAX_IMAGE_BYTES - total:
+            warnings.append("image_bytes_limit")
+            continue
+        digests.add(digest)
+        total += len(payload)
+        images.append(
+            RecoveredArtifact(
+                "image",
+                payload,
+                "image/jpeg",
+                ((stream.data_offset, stream.data_end_offset),),
+            )
+        )
+    return tuple(images)
+
+
+def _deduplicate(values: list[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(values))
+
+
+def extract_pdf_artifacts(data: bytes, graph: PdfGraph) -> RecoveredArtifacts:
+    """Extract independently verifiable text and JPEGs from original PDF bytes."""
+    if len(data) != graph.data_length or data != graph.source:
+        return RecoveredArtifacts("", (), ("source_mismatch",))
+    physical = _physical_objects(graph)
+    pages = _eligible_pages(graph, physical)
+    warnings: list[str] = []
+    text, text_ranges, text_chunks = _extract_text(pages, physical, warnings)
+    images = _extract_images(pages, data, warnings)
+    return RecoveredArtifacts(
+        text,
+        images,
+        _deduplicate(warnings),
+        text_ranges,
+        text_chunks,
+    )

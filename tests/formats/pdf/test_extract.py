@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+from recover_tool.formats.pdf.extract import extract_pdf_artifacts
+from recover_tool.formats.pdf.parse import parse_pdf
+from tests.builders.jpeg import baseline_jpeg
+
+
+def _pdf_with_resources(
+    content: bytes,
+    resources: bytes,
+    *extra_objects: bytes,
+) -> bytes:
+    objects = (
+        b"1 0 obj << /Type /Page /MediaBox [0 0 72 72] /Contents 2 0 R "
+        b"/Resources "
+        + resources
+        + b" >> endobj\n",
+        b"2 0 obj << /Length "
+        + str(len(content)).encode("ascii")
+        + b" >>\nstream\n"
+        + content
+        + b"\nendstream\nendobj\n",
+        *extra_objects,
+    )
+    return b"%PDF-1.7\n" + b"".join(objects)
+
+
+def _pdf_with_image(jpeg: bytes, image_filter: bytes | None) -> bytes:
+    filter_entry = b"" if image_filter is None else b" /Filter " + image_filter
+    image = (
+        b"3 0 obj << /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+        b"/ColorSpace /DeviceRGB /BitsPerComponent 8"
+        + filter_entry
+        + b" /Length "
+        + str(len(jpeg)).encode("ascii")
+        + b" >>\nstream\n"
+        + jpeg
+        + b"\nendstream\nendobj\n"
+    )
+    return _pdf_with_resources(
+        b"/Im0 Do",
+        b"<< /XObject << /Im0 3 0 R >> >>",
+        image,
+    )
+
+
+def test_extract_pdf_text_from_verified_page_content() -> None:
+    content = b"BT /F1 12 Tf (Hello\\040) Tj [<576f> 20 (rld)] TJ ET"
+    source = _pdf_with_resources(
+        content,
+        b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert "Hello" in artifacts.text
+    assert "World" in artifacts.text
+    assert artifacts.text_source_ranges
+    assert all(source[start:end] == content for start, end in artifacts.text_source_ranges)
+
+
+def test_extract_pdf_jpeg_xobject_without_publishable_container() -> None:
+    jpeg = baseline_jpeg()
+    source = _pdf_with_image(jpeg, b"/DCTDecode")
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert len(artifacts.images) == 1
+    assert artifacts.images[0].data == jpeg
+    assert artifacts.images[0].data.startswith(b"\xff\xd8")
+    assert artifacts.images[0].data.endswith(b"\xff\xd9")
+    assert artifacts.images[0].source_ranges
+    start, end = artifacts.images[0].source_ranges[0]
+    assert source[start:end] == jpeg
+
+
+def test_unfiltered_verified_jpeg_xobject_is_losslessly_passed_through() -> None:
+    jpeg = baseline_jpeg(color=(60, 70, 80))
+    source = _pdf_with_image(jpeg, None)
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert [image.data for image in artifacts.images] == [jpeg]
+
+
+def test_unknown_filter_or_ambiguous_stream_is_skipped_not_guessed() -> None:
+    source = _pdf_with_image(baseline_jpeg(), b"/UnknownDecode")
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert any("unsupported_image_filter" in warning for warning in artifacts.warnings)
+
+
+def test_dct_stream_with_trailing_bytes_fails_strict_buffer_check() -> None:
+    source = _pdf_with_image(baseline_jpeg() + b"trailing", b"/DCTDecode")
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert "invalid_jpeg_stream" in artifacts.warnings
+
+
+def test_text_without_active_usable_font_is_not_extracted() -> None:
+    source = _pdf_with_resources(b"BT (untrusted) Tj ET", b"<<>>")
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.text == ""
+
+
+def test_out_of_range_octal_escape_is_skipped_not_raised() -> None:
+    source = _pdf_with_resources(
+        b"BT /F1 12 Tf (bad\\777escape) Tj ET",
+        b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.text == ""
+    assert "invalid_content_stream" in artifacts.warnings

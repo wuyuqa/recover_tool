@@ -7,7 +7,11 @@ import pytest
 
 from recover_tool.formats.eml.extract import extract_eml_artifacts
 from recover_tool.formats.eml.parse import parse_eml
+from recover_tool.formats.pdf.extract import extract_pdf_artifacts
+from recover_tool.formats.pdf.parse import parse_pdf
+from recover_tool.formats.pdf.repair import generate_pdf_plans
 from tests.builders.eml import multipart_eml
+from tests.builders.pdf import minimal_pdf
 
 
 def find_evaluation_imports(path: Path, source_root: Path) -> bool:
@@ -102,3 +106,24 @@ def test_runtime_artifact_generation_cannot_read_reference(
     artifacts = extract_eml_artifacts(source, parse_eml(source))
 
     assert artifacts.text
+
+
+def test_pdf_runtime_cannot_read_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    original_read_bytes = Path.read_bytes
+
+    def deny_reference_reads(path: Path) -> bytes:
+        if path.is_relative_to(reference):
+            raise AssertionError("PDF runtime read reference data")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", deny_reference_reads)
+    source = minimal_pdf(stream_payload=b"0 0 10 10 re f")
+    graph = parse_pdf(source)
+
+    assert graph.objects
+    assert generate_pdf_plans(source, graph)
+    assert extract_pdf_artifacts(source, graph).text == ""
