@@ -7,7 +7,7 @@ from collections import Counter
 
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType
 from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReal, PdfReference, PdfStream, PdfToken, PdfValue, PdfXrefEntry
-from recover_tool.formats.pdf.tokenize import tokenize_pdf
+from recover_tool.formats.pdf.tokenize import _tokenize_pdf_window, tokenize_pdf
 
 _MAX_ISSUES = 64
 _MAX_FLATE_OUTPUT = 16 * 1024 * 1024
@@ -18,7 +18,14 @@ _MAX_STRING_SCAN = 1_048_576
 _MAX_NUMERIC_LEXEME = 64
 _MAX_XREF_WORK = 4096
 _MAX_XREF_FIELD_WIDTH = 8
+_MAX_RESYNC_SCAN = 16 * 1024 * 1024
+_MAX_RESYNC_CANDIDATES = 512
+_MAX_ORPHAN_OBJECTS = 256
+_MAX_RESYNC_OBJECT_BYTES = 1 * 1024 * 1024
 _LINE_END = rb"(?:\r\n|\r|\n)"
+_PDF_WHITESPACE = b"\x00\x09\x0a\x0c\x0d\x20"
+_PDF_DELIMITERS = b"()<>[]{}/%"
+_RESYNC_ANCHOR = re.compile(rb"(\d{1,6})[\x00\x09\x0a\x0c\x0d\x20]+(\d{1,5})[\x00\x09\x0a\x0c\x0d\x20]+obj")
 
 
 def _issue(category: str, offset: int, end_offset: int, detail: str) -> DamageIssue:
@@ -131,6 +138,387 @@ def _decode_stream_filters(raw: bytes, filters: tuple[bytes, ...]) -> bytes:
     return decoded
 
 
+def _stream_data_is_confirmed(tokens: tuple[PdfToken, ...], index: int) -> bool:
+    token = tokens[index]
+    if index == 0 or index + 1 >= len(tokens) or tokens[index - 1].value != b"stream" or tokens[index + 1].value != b"endstream":
+        return False
+    object_start = index - 2
+    while object_start >= 0 and tokens[object_start].value not in {b"obj", b"endobj"}:
+        object_start -= 1
+    object_tokens = tuple(token for token in tokens[object_start + 1 : index - 1] if token.kind != "COMMENT")
+    dictionary = _dictionary_for(object_tokens, 0, len(object_tokens)) if object_start >= 0 and tokens[object_start].value == b"obj" else ()
+    declared_length = _entry(dictionary, b"Length")
+    if isinstance(declared_length, int):
+        return declared_length >= 0 and token.end_offset - token.offset == declared_length
+    return True
+
+
+def _literal_string_is_confirmed(token: PdfToken) -> bool:
+    if not token.value.startswith(b"(") or not token.value.endswith(b")"):
+        return False
+    depth = 1
+    cursor = 1
+    while cursor < len(token.value):
+        byte = token.value[cursor]
+        if byte == 0x5C:
+            cursor += 2
+            continue
+        if byte == 0x28:
+            depth += 1
+        elif byte == 0x29:
+            depth -= 1
+            if depth == 0:
+                return cursor == len(token.value) - 1
+        cursor += 1
+    return False
+
+
+def _hex_string_is_confirmed(token: PdfToken) -> bool:
+    return token.value.endswith(b">") and all(
+        byte in b"0123456789abcdefABCDEF" + _PDF_WHITESPACE for byte in token.value[1:-1]
+    )
+
+
+def _confirmed_opaque_ranges(tokens: tuple[PdfToken, ...]) -> tuple[tuple[int, int], ...]:
+    """Return lexical regions whose contents cannot contain object anchors."""
+    ranges: list[tuple[int, int]] = []
+    for index, token in enumerate(tokens):
+        if token.kind == "STRING" and _literal_string_is_confirmed(token):
+            ranges.append((token.offset, token.end_offset))
+        elif token.kind == "HEX_STRING" and _hex_string_is_confirmed(token):
+            ranges.append((token.offset, token.end_offset))
+        elif token.kind == "STREAM_DATA" and _stream_data_is_confirmed(tokens, index):
+            ranges.append((token.offset, token.end_offset))
+    return tuple(ranges)
+
+
+def _merge_ranges(ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[int, int], ...]:
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def _immediately_follows_control_line(data: bytes, start: int, offset: int, keyword: bytes) -> bool:
+    cursor = offset
+    while cursor > start and data[cursor - 1] in _PDF_WHITESPACE:
+        cursor -= 1
+    line_start = max(data.rfind(b"\n", start, cursor), data.rfind(b"\r", start, cursor)) + 1
+    return data[line_start:cursor].strip(_PDF_WHITESPACE) == keyword
+
+
+def _resync_candidate_offsets(
+    data: bytes,
+    *,
+    start: int,
+    stop: int,
+    excluded: tuple[tuple[int, int], ...],
+    issues: list[DamageIssue],
+) -> tuple[int, ...]:
+    start = max(0, min(len(data), start))
+    stop = max(start, min(len(data), stop))
+    excluded = _merge_ranges(excluded)
+    candidates: list[int] = []
+    gaps: list[tuple[int, int]] = []
+    cursor = start
+    for range_start, range_end in excluded:
+        if range_end <= cursor or range_start >= stop:
+            continue
+        if cursor < range_start:
+            gaps.append((cursor, min(range_start, stop)))
+        cursor = max(cursor, range_end)
+    if cursor < stop:
+        gaps.append((cursor, stop))
+    for gap_start, gap_end in gaps:
+        for match in _RESYNC_ANCHOR.finditer(data, gap_start, gap_end):
+            offset = match.start(1)
+            marker_end = match.end()
+            if offset > 0 and data[offset - 1] not in _PDF_WHITESPACE + _PDF_DELIMITERS:
+                continue
+            if marker_end < len(data) and data[marker_end] not in _PDF_WHITESPACE + _PDF_DELIMITERS:
+                continue
+            if _immediately_follows_control_line(data, start, offset, b"xref"):
+                continue
+            number = int(match.group(1))
+            generation = int(match.group(2))
+            if not 1 <= number <= 100_000 or not 0 <= generation <= 65_534:
+                continue
+            if len(candidates) >= _MAX_RESYNC_CANDIDATES:
+                _add_issue(issues, _issue("orphan_candidate_bound", offset, offset, "orphan candidate count exceeded bound"))
+                return tuple(candidates)
+            candidates.append(offset)
+    return tuple(candidates)
+
+
+def _closed_value_end(tokens: tuple[PdfToken, ...], index: int, stop: int, depth: int = 0) -> int | None:
+    if index >= stop or depth >= _MAX_NESTING:
+        return None
+    token = tokens[index]
+    if token.kind == "STRING":
+        return index + 1 if _literal_string_is_confirmed(token) else None
+    if token.kind == "HEX_STRING":
+        return index + 1 if _hex_string_is_confirmed(token) else None
+    if token.kind == "KEYWORD":
+        return index + 1 if token.value in {b"true", b"false", b"null"} else None
+    if token.kind in {"INTEGER", "REAL", "NAME"}:
+        if index + 2 < stop and token.kind == tokens[index + 1].kind == "INTEGER" and tokens[index + 2].value == b"R":
+            return index + 3
+        return index + 1
+    if token.kind == "ARRAY_START":
+        cursor = index + 1
+        while cursor < stop and tokens[cursor].kind != "ARRAY_END":
+            cursor = _closed_value_end(tokens, cursor, stop, depth + 1)
+            if cursor is None:
+                return None
+        return cursor + 1 if cursor < stop else None
+    if token.kind == "DICT_START":
+        cursor = index + 1
+        while cursor < stop and tokens[cursor].kind != "DICT_END":
+            if tokens[cursor].kind != "NAME":
+                return None
+            cursor = _closed_value_end(tokens, cursor + 1, stop, depth + 1)
+            if cursor is None:
+                return None
+        return cursor + 1 if cursor < stop else None
+    return None
+
+
+def _skip_source_space_and_comments(data: bytes, offset: int, stop: int) -> int:
+    while offset < stop:
+        if data[offset] in _PDF_WHITESPACE:
+            offset += 1
+            continue
+        if data[offset] != 0x25:
+            break
+        while offset < stop and data[offset] not in (0x0A, 0x0D):
+            offset += 1
+    return offset
+
+
+def _stream_payload_source_start(data: bytes, marker_end: int, stop: int) -> int | None:
+    if marker_end + 2 <= stop and data.startswith(b"\r\n", marker_end):
+        return marker_end + 2
+    if marker_end < stop and data[marker_end] in (0x0A, 0x0D):
+        return marker_end + 1
+    return None
+
+
+def _direct_endstream_offset(data: bytes, payload_end: int, stop: int) -> int | None:
+    marker = payload_end
+    if marker + 2 <= stop and data.startswith(b"\r\n", marker):
+        marker += 2
+    elif marker < stop and data[marker] in (0x0A, 0x0D):
+        marker += 1
+    if data.startswith(b"endstream", marker) and marker + 9 <= stop and (
+        marker + 9 == len(data) or data[marker + 9] in _PDF_WHITESPACE + _PDF_DELIMITERS
+    ):
+        return marker
+    return None
+
+
+def _bounded_stream_boundaries(data: bytes, payload_start: int, stop: int) -> tuple[tuple[int, int], ...]:
+    boundaries: list[tuple[int, int]] = []
+    cursor = payload_start
+    while len(boundaries) <= 1:
+        marker = data.find(b"endstream", cursor, stop)
+        if marker < 0:
+            break
+        marker_end = marker + 9
+        cursor = marker_end
+        if marker <= payload_start or data[marker - 1] not in (0x0A, 0x0D):
+            continue
+        if marker_end < len(data) and data[marker_end] not in _PDF_WHITESPACE + _PDF_DELIMITERS:
+            continue
+        endobj = _skip_source_space_and_comments(data, marker_end, stop)
+        if data.startswith(b"endobj", endobj) and endobj + 6 <= stop and (
+            endobj + 6 == len(data) or data[endobj + 6] in _PDF_WHITESPACE + _PDF_DELIMITERS
+        ):
+            boundaries.append((marker, endobj))
+    return tuple(boundaries)
+
+
+def _parse_resynchronized_object(
+    data: bytes,
+    offset: int,
+    *,
+    stop: int,
+    issues: list[DamageIssue],
+) -> PdfObject | None:
+    window_stop = min(len(data), stop, offset + _MAX_RESYNC_OBJECT_BYTES)
+    tokens = tuple(token for token in _tokenize_pdf_window(data, offset, window_stop) if token.kind != "COMMENT")
+    if len(tokens) < 5 or tokens[0].offset != offset:
+        return None
+    if tokens[0].kind != "INTEGER" or tokens[1].kind != "INTEGER" or tokens[2].value != b"obj":
+        return None
+    number = int(tokens[0].value)
+    generation = int(tokens[1].value)
+    if not 1 <= number <= 100_000 or not 0 <= generation <= 65_534:
+        return None
+    value_end = _closed_value_end(tokens, 3, len(tokens))
+    if value_end is None or value_end >= len(tokens):
+        if window_stop < min(len(data), stop):
+            _add_issue(issues, _issue("orphan_object_size_bound", offset, window_stop, "orphan object exceeded byte bound"))
+        return None
+
+    dictionary = _dictionary_for(tokens, 3, value_end)
+    endobj_index: int
+    stream: PdfStream | None = None
+    if tokens[value_end].value == b"endobj":
+        endobj_index = value_end
+    elif tokens[value_end].value == b"stream":
+        stream_index = value_end
+        if tokens[3].kind != "DICT_START" or stream_index + 3 >= len(tokens):
+            return None
+        payload = tokens[stream_index + 1]
+        endstream = tokens[stream_index + 2]
+        endobj = tokens[stream_index + 3]
+        if payload.kind != "STREAM_DATA" or endstream.value != b"endstream" or endobj.value != b"endobj":
+            return None
+        payload_start = _stream_payload_source_start(data, tokens[stream_index].end_offset, window_stop)
+        if payload_start is None or payload.offset != payload_start:
+            return None
+        declared_length = _entry(dictionary, b"Length")
+        direct_marker = None
+        if isinstance(declared_length, int) and declared_length >= 0 and payload_start + declared_length <= window_stop:
+            direct_marker = _direct_endstream_offset(data, payload_start + declared_length, window_stop)
+        if direct_marker != endstream.offset:
+            boundaries = _bounded_stream_boundaries(data, payload_start, window_stop)
+            if len(boundaries) != 1 or boundaries[0] != (endstream.offset, endobj.offset):
+                return None
+        endobj_index = stream_index + 3
+        stream = _stream_for(tokens, 3, endobj_index, dictionary)
+        if stream is None or not stream.valid:
+            return None
+        raw = data[stream.data_offset : stream.data_end_offset]
+        try:
+            decoded = _decode_stream_filters(raw, stream.filters) if stream.filters else raw
+        except ValueError as error:
+            category = "flate_expansion_bound" if "bound" in str(error) else "flate_decode"
+            _add_issue(issues, _issue(category, stream.data_offset, stream.data_end_offset, str(error)))
+            decoded = None
+        except (NotImplementedError, zlib.error):
+            decoded = None
+        stream = PdfStream(
+            stream.marker_offset,
+            stream.end_marker_offset,
+            stream.data_offset,
+            stream.data_end_offset,
+            stream.declared_length,
+            stream.valid,
+            stream.filters,
+            decoded,
+        )
+    else:
+        return None
+
+    references = _references_for(tokens, 3, endobj_index)
+    endobj = tokens[endobj_index]
+    return PdfObject(
+        number,
+        generation,
+        offset,
+        endobj.end_offset,
+        tokens[2].end_offset,
+        endobj.offset,
+        dictionary,
+        references,
+        stream,
+        orphan=True,
+    )
+
+
+def _ranges_overlap(left: tuple[int, int], right: tuple[int, int]) -> bool:
+    return left[0] < right[1] and right[0] < left[1]
+
+
+def _add_resync_limit_issue(issues: list[DamageIssue], issue: DamageIssue) -> None:
+    if len(issues) < _MAX_ISSUES:
+        issues.append(issue)
+        return
+    for index in range(len(issues) - 1, -1, -1):
+        if issues[index].category == "orphan_resynchronized":
+            issues[index] = issue
+            return
+
+
+def _is_confirmed_physical_object(obj: PdfObject) -> bool:
+    if not obj.standalone or obj.orphan:
+        return False
+    if obj.stream is None:
+        return True
+    if not obj.stream.valid:
+        return False
+    declared_length = _entry(obj.dictionary, b"Length")
+    if isinstance(declared_length, int):
+        return declared_length >= 0 and obj.stream.data_end_offset - obj.stream.data_offset == declared_length
+    return True
+
+
+def _resynchronize_orphan_objects(
+    data: bytes,
+    tokens: tuple[PdfToken, ...],
+    known: tuple[PdfObject, ...],
+    issues: list[DamageIssue],
+) -> tuple[PdfObject, ...]:
+    damage_offsets: list[int] = []
+    for index, token in enumerate(tokens):
+        if token.kind == "STREAM_DATA" and not _stream_data_is_confirmed(tokens, index):
+            damage_offsets.append(token.offset)
+        elif token.value == b"stream" and (index + 1 >= len(tokens) or tokens[index + 1].kind != "STREAM_DATA"):
+            damage_offsets.append(token.end_offset)
+    damage_offsets.extend(
+        issue.offset
+        for issue in issues
+        if issue.category in {"impossible_object", "token_bound", "unmatched_stream", "hex_string_syntax"}
+    )
+    if not damage_offsets:
+        return ()
+
+    start = min(damage_offsets)
+    stop = min(len(data), start + _MAX_RESYNC_SCAN)
+    physical_ranges = tuple((obj.offset, obj.end_offset) for obj in known if _is_confirmed_physical_object(obj))
+    excluded = _merge_ranges(_confirmed_opaque_ranges(tokens) + physical_ranges)
+    if stop < len(data):
+        _add_issue(issues, _issue("orphan_scan_bound", stop, stop, "orphan resynchronization scan exceeded byte bound"))
+    candidates = _resync_candidate_offsets(data, start=start, stop=stop, excluded=excluded, issues=issues)
+    known_keys = {(obj.number, obj.generation) for obj in known}
+    rejected_anchors = {issue.offset for issue in issues if issue.category == "impossible_object"}
+    accepted: list[PdfObject] = []
+    accepted_ranges: list[tuple[int, int]] = []
+    for offset in candidates:
+        if offset in rejected_anchors:
+            continue
+        if any(begin <= offset < end for begin, end in accepted_ranges):
+            continue
+        if len(accepted) >= _MAX_ORPHAN_OBJECTS:
+            _add_resync_limit_issue(
+                issues,
+                _issue("orphan_object_bound", offset, offset, "orphan object count exceeded bound"),
+            )
+            break
+        obj = _parse_resynchronized_object(data, offset, stop=stop, issues=issues)
+        if obj is None or (obj.number, obj.generation) in known_keys:
+            continue
+        obj_range = (obj.offset, obj.end_offset)
+        if any(_ranges_overlap(obj_range, normal_range) for normal_range in physical_ranges):
+            continue
+        if any(_ranges_overlap(obj_range, accepted_range) for accepted_range in accepted_ranges):
+            continue
+        accepted.append(obj)
+        accepted_ranges.append(obj_range)
+        known_keys.add((obj.number, obj.generation))
+        _add_issue(
+            issues,
+            _issue("orphan_resynchronized", obj.offset, obj.offset, "orphan object boundaries were independently verified"),
+        )
+    return tuple(accepted)
+
+
 def parse_pdf(data: bytes) -> PdfGraph:
     """Build a source-ranged object graph without relying on xref."""
     tokens = tokenize_pdf(data)
@@ -150,6 +538,8 @@ def parse_pdf(data: bytes) -> PdfGraph:
             depth = max(0, depth - 1)
         if token.kind == "STRING" and token.end_offset - token.offset >= _MAX_STRING_SCAN and not token.value.endswith(b")"):
             _add_issue(issues, _issue("string_scan_bound", token.offset, token.end_offset, "literal string scan exceeded bound"))
+        if token.kind == "HEX_STRING" and not _hex_string_is_confirmed(token):
+            _add_issue(issues, _issue("hex_string_syntax", token.offset, token.end_offset, "hex string is not lexically valid"))
         if token.kind == "KEYWORD" and len(token.value) > _MAX_NUMERIC_LEXEME and token.value.lstrip(b"+-").isdigit():
             _add_issue(issues, _issue("numeric_lexeme_bound", token.offset, token.end_offset, "numeric lexeme exceeded bound"))
     index = 0
@@ -163,6 +553,37 @@ def parse_pdf(data: bytes) -> PdfGraph:
         if end >= len(tokens):
             _add_issue(issues, _issue("impossible_object", tokens[index].offset, len(data), "object declaration has no endobj"))
             index += 3
+            continue
+        nested_object = next(
+            (
+                candidate
+                for candidate in range(index + 3, end - 1)
+                if tokens[candidate].kind == tokens[candidate + 1].kind == "INTEGER" and tokens[candidate + 2].value == b"obj"
+            ),
+            None,
+        )
+        if nested_object is not None:
+            _add_issue(
+                issues,
+                _issue("impossible_object", tokens[index].offset, tokens[nested_object].offset, "object declaration is interrupted by another object"),
+            )
+            index = end + 1
+            continue
+        unconfirmed_lexical = next(
+            (
+                token
+                for token in tokens[index + 3 : end]
+                if (token.kind == "STRING" and not _literal_string_is_confirmed(token))
+                or (token.kind == "HEX_STRING" and not _hex_string_is_confirmed(token))
+            ),
+            None,
+        )
+        if unconfirmed_lexical is not None:
+            _add_issue(
+                issues,
+                _issue("impossible_object", tokens[index].offset, unconfirmed_lexical.end_offset, "object contains an unconfirmed lexical region"),
+            )
+            index = end + 1
             continue
         number = _bounded_decimal(tokens[index].value, issues, tokens[index].offset)
         generation = _bounded_decimal(tokens[index + 1].value, issues, tokens[index + 1].offset)
@@ -207,7 +628,21 @@ def parse_pdf(data: bytes) -> PdfGraph:
     stream_markers = sum(1 for token in tokens if token.value == b"stream")
     endstream_markers = sum(1 for token in tokens if token.value == b"endstream")
     if stream_markers > endstream_markers:
-        _add_issue(issues, _issue("unmatched_stream", 0, len(data), "stream delimiter is unmatched"))
+        unmatched_marker = next(
+            (
+                token
+                for marker_index, token in enumerate(tokens)
+                if token.value == b"stream"
+                and (
+                    marker_index + 2 >= len(tokens)
+                    or tokens[marker_index + 1].kind != "STREAM_DATA"
+                    or tokens[marker_index + 2].value != b"endstream"
+                )
+            ),
+            None,
+        )
+        issue_offset = unmatched_marker.offset if unmatched_marker is not None else 0
+        _add_issue(issues, _issue("unmatched_stream", issue_offset, issue_offset, "stream delimiter is unmatched"))
     for obj in tuple(objects):
         if _entry(obj.dictionary, b"Type") != b"ObjStm" or obj.stream is None or obj.stream.decoded is None:
             continue
@@ -259,6 +694,8 @@ def parse_pdf(data: bytes) -> PdfGraph:
             if len(dictionary) != len({name for name, _ in dictionary}):
                 _add_issue(issues, _issue("duplicate_key", obj.offset, obj.end_offset, "duplicate embedded dictionary key"))
             objects.append(PdfObject(number, 0, obj.offset, obj.end_offset, obj.body_offset, obj.body_end_offset, dictionary, refs, None, obj.number, False, body_start, body_end, member_index))
+    orphan_objects = _resynchronize_orphan_objects(data, tokens, tuple(objects), issues)
+    objects.extend(orphan_objects)
     xref_entries, trailer, startxref, startxref_valid = _parse_xref(data, objects, issues)
     references = tuple(reference for obj in objects for reference in obj.references)
     object_counts = Counter((obj.number, obj.generation) for obj in objects)
@@ -268,7 +705,7 @@ def parse_pdf(data: bytes) -> PdfGraph:
     if duplicate_keys and not any(issue.category == "duplicate_object" for issue in issues):
         _add_issue(issues, _issue("duplicate_object", 0, len(data), "duplicate indirect object declaration"))
     streams = tuple(obj.stream for obj in objects if obj.stream is not None)
-    return PdfGraph(data, len(data), tokens, tuple(objects), streams, references, xref_entries, trailer, startxref, startxref_valid, dangling, duplicate_keys, tuple(issues), tuple(token.offset for token in tokens if token.kind == "COMMENT" and token.value.startswith(b"%PDF-")), tuple(token.offset for token in tokens if token.kind == "COMMENT" and token.value == b"%%EOF"))
+    return PdfGraph(data, len(data), tokens, tuple(objects), streams, references, xref_entries, trailer, startxref, startxref_valid, dangling, duplicate_keys, tuple(issues), tuple(token.offset for token in tokens if token.kind == "COMMENT" and token.value.startswith(b"%PDF-")), tuple(token.offset for token in tokens if token.kind == "COMMENT" and token.value == b"%%EOF"), orphan_objects)
 
 
 def _entry(dictionary: tuple[tuple[bytes, PdfValue], ...], key: bytes) -> PdfValue | None:

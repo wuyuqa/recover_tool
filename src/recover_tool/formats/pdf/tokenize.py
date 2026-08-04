@@ -266,3 +266,13 @@ def _tokenize_pdf(data: bytes, continuation_depth: int) -> tuple[PdfToken, ...]:
 def tokenize_pdf(data: bytes) -> tuple[PdfToken, ...]:
     """Tokenize PDF syntax while treating stream payloads as opaque bytes."""
     return _tokenize_pdf(data, 0)
+
+
+def _tokenize_pdf_window(data: bytes, start: int, end: int) -> tuple[PdfToken, ...]:
+    """Tokenize only a bounded source slice and retain source offsets."""
+    start = max(0, min(len(data), start))
+    end = max(start, min(len(data), end))
+    return tuple(
+        PdfToken(token.kind, token.value, start + token.offset, start + token.end_offset)
+        for token in _tokenize_pdf(data[start:end], 0)
+    )

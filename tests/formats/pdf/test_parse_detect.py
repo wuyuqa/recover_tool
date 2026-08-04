@@ -1,7 +1,7 @@
 from recover_tool.core.model import FileType
 from recover_tool.formats.pdf.detect import detect_pdf
 from recover_tool.formats.pdf.parse import parse_pdf
-from recover_tool.formats.pdf.tokenize import tokenize_pdf
+from recover_tool.formats.pdf.tokenize import _tokenize_pdf_window, tokenize_pdf
 from tests.builders.pdf import minimal_pdf
 
 import pytest
@@ -51,6 +51,15 @@ def test_tokenizer_recognizes_nested_literal_hex_array_dictionary_and_reference(
         "INTEGER", "ARRAY_END", "NAME", "INTEGER", "INTEGER", "KEYWORD",
         "DICT_END", "KEYWORD",
     ]
+
+
+def test_window_tokenizer_rebases_offsets_without_scanning_outside_window() -> None:
+    data = b"prefix 4 0 obj << /Type /X >> endobj suffix"
+
+    tokens = _tokenize_pdf_window(data, 7, len(data) - 7)
+
+    assert tokens[0].offset == 7
+    assert all(7 <= token.offset < token.end_offset <= len(data) - 7 for token in tokens)
 
 
 def test_direct_stream_length_preserves_payload_tokens_as_opaque():
@@ -166,6 +175,68 @@ def test_resync_rejects_unclosed_or_uncertain_candidates(suffix: bytes) -> None:
     graph = parse_pdf(b"1 0 obj << /Length 999 >>\nstream\nunterminated\n" + suffix)
 
     assert not any(obj.orphan and obj.number == 4 for obj in graph.objects)
+
+
+def test_resync_recovers_object_after_interrupted_unclosed_object() -> None:
+    source = b"1 0 obj << /A 1 >>\n4 0 obj << /Type /Page >> endobj\n"
+
+    graph = parse_pdf(source)
+
+    recovered = next(obj for obj in graph.orphan_objects if obj.number == 4)
+    assert recovered.orphan
+    assert not any(obj.number == 1 for obj in graph.objects)
+
+
+def test_resync_uses_unmatched_stream_marker_without_stream_data_token() -> None:
+    source = b"1 0 obj << /A 1 >> stream 4 0 obj << /Type /Page >> endobj\n"
+
+    graph = parse_pdf(source)
+
+    assert any(obj.orphan and obj.number == 4 for obj in graph.objects)
+    assert any(issue.category == "unmatched_stream" for issue in graph.issues)
+
+
+@pytest.mark.parametrize("broken_prefix", [b"(broken\n", b"<not-hex\n"])
+def test_resync_does_not_exclude_unconfirmed_string_or_hex_tail(broken_prefix: bytes) -> None:
+    source = b"1 0 obj << /A " + broken_prefix + b"4 0 obj << /Type /Page >> endobj\n"
+
+    graph = parse_pdf(source)
+
+    assert any(obj.orphan and obj.number == 4 for obj in graph.objects)
+
+
+def test_resync_scans_from_earliest_mixed_damage_trigger() -> None:
+    source = b"1 0 obj <<>>\n4 0 obj << /Type /Page >> endobj\nstream "
+
+    graph = parse_pdf(source)
+
+    assert any(obj.orphan and obj.number == 4 for obj in graph.objects)
+
+
+def test_unmatched_stream_uses_tail_marker_not_file_start_for_scan_cap() -> None:
+    prefix = b"%" + b"A" * (17 * 1024 * 1024) + b"\n"
+    source = prefix + b"1 0 obj <<>> stream 4 0 obj << /Type /Page >> endobj\n"
+
+    graph = parse_pdf(source)
+
+    assert any(obj.orphan and obj.number == 4 for obj in graph.objects)
+
+
+def test_resync_rejects_invalid_hex_scalar_object() -> None:
+    source = b"1 0 obj << /Length 999 >>\nstream\nunterminated\n4 0 obj <nothex> endobj\n"
+
+    graph = parse_pdf(source)
+
+    assert not any(obj.orphan and obj.number == 4 for obj in graph.objects)
+
+
+def test_literal_closing_exactly_at_scan_cap_remains_a_normal_object() -> None:
+    literal = b"(" + b"A" * (1_048_576 - 2) + b")"
+
+    graph = parse_pdf(b"1 0 obj " + literal + b" endobj")
+
+    assert len(graph.objects) == 1
+    assert graph.objects[0].number == 1 and not graph.objects[0].orphan
 
 
 def test_stream_fallback_candidate_bound_exhaustion_keeps_payload_opaque():
