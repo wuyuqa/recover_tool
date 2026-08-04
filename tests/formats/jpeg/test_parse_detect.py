@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from hypothesis import given, strategies as st
+import pytest
 
 from recover_tool.core.model import FileType
 from recover_tool.formats.jpeg.detect import detect_jpeg
 from recover_tool.formats.jpeg.entropy import iter_entropy_events
+import recover_tool.formats.jpeg.parse as jpeg_parse
+from recover_tool.formats.jpeg.model import JpegEntropyRegion
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from tests.builders.jpeg import baseline_jpeg
 
@@ -53,6 +56,19 @@ def test_entropy_fill_is_followed_by_eoi_and_dangling_ff_is_ignored():
         ("end", 1, 0xD9),
     ]
     assert list(iter_entropy_events(b"\x11\xff", 0)) == []
+
+
+def test_find_entropy_regions_accepts_stuffing_rst_and_eoi_only() -> None:
+    data = b"prefix\x11\xff\x00\x22\xff\xd0\x33\xff\xd9tail"
+
+    regions = jpeg_parse.find_entropy_regions(data, start=6)
+
+    assert regions == (JpegEntropyRegion(6, 13, (10,), 0xD9),)
+
+
+@pytest.mark.parametrize("data", [b"\xff\x11random", b"\xff\xe1metadata", b"\xff\xc4table"])
+def test_find_entropy_regions_rejects_arbitrary_ffxx_as_entropy(data: bytes) -> None:
+    assert jpeg_parse.find_entropy_regions(data) == ()
 
 
 def test_single_jfif_word_does_not_identify_random_data():

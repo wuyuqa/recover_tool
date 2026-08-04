@@ -13,6 +13,14 @@ class EntropyEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class JpegEntropyRegion:
+    start: int
+    end: int
+    restart_markers: tuple[int, ...]
+    terminal_marker: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class JpegSegment:
     marker: int
     offset: int
@@ -81,6 +89,24 @@ class JpegScan:
     @property
     def successive_approximation(self) -> int:
         return (self.successive_high << 4) | self.successive_low
+
+
+@dataclass(frozen=True, slots=True)
+class JpegDimensionEvidence:
+    width: int
+    height: int
+    source: str
+    mcu_count: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class JpegHeaderTopology:
+    insertion_offset: int
+    frame: JpegFrame
+    scan: JpegScan
+    entropy: JpegEntropyRegion
+    dimensions: JpegDimensionEvidence
+    assumptions: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)

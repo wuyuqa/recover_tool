@@ -14,6 +14,7 @@ from recover_tool.formats.jpeg.coefficients import (
     parse_huffman_tables,
 )
 from recover_tool.formats.jpeg.model import (
+    JpegEntropyRegion,
     JpegFrame,
     JpegFrameComponent,
     JpegScan,
@@ -101,6 +102,14 @@ def _pattern_jpeg(*, progressive: bool, size: tuple[int, int] = (31, 19), **save
     output = BytesIO()
     image.save(output, format="JPEG", quality=87, progressive=progressive, **save_options)
     return output.getvalue()
+
+
+def _delete_segments(source: bytes, *, markers: tuple[int, ...]) -> bytes:
+    damaged = source
+    for segment in reversed(parse_jpeg(source).segments):
+        if segment.marker in markers:
+            damaged = damaged[: segment.offset] + damaged[segment.end_offset :]
+    return damaged
 
 
 def test_exact_exif_dimensions_beat_ratio_search():
@@ -735,3 +744,126 @@ def test_dht_invention_emits_no_candidate_when_every_combination_fails():
     plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
 
     assert all(plan.name != "jpeg.coefficient_recovery" for plan in plans)
+
+
+def _with_exif_dimensions(source: bytes, *, width: int, height: int) -> bytes:
+    payload = _ifd0_exif_payload(endian="II", width=width, height=height, orientation=1)
+    app1 = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    return source[:2] + app1 + source[2:]
+
+
+def test_missing_sof_dht_sos_has_a_bounded_reparsed_topology() -> None:
+    clean = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=32, height=16)
+    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert 1 <= len(plans) <= 3
+    repaired = apply_patch_plan(damaged, plans[0])
+    reparsed = parse_jpeg(repaired)
+    assert any(frame.valid for frame in reparsed.frames)
+    assert any(scan.valid for scan in reparsed.scans)
+
+
+def test_exact_exif_dimensions_outrank_bounded_mcu_candidates() -> None:
+    source = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=32, height=16)
+    structure = parse_jpeg(source)
+    scan = structure.scans[0]
+    entropy = JpegEntropyRegion(scan.entropy_start, scan.entropy_end, (), 0xD9)
+
+    evidence = jpeg_repair.recover_dimension_evidence(source, structure, entropy, limit=99)
+
+    assert len(evidence) <= 3
+    assert evidence[0].source == "exif_exact"
+    assert (evidence[0].width, evidence[0].height) == (32, 16)
+
+
+def test_topology_planning_stays_bounded_and_deterministic_for_large_limit() -> None:
+    clean = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=32, height=16)
+    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+
+    first = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=99)
+    second = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=99)
+
+    assert 1 <= len(first) <= 3
+    assert first == second
+
+
+def test_topology_rejects_exif_dimensions_incompatible_with_entropy_mcus() -> None:
+    clean = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=64, height=16)
+    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+
+    topologies = jpeg_repair.recover_header_topologies(damaged, parse_jpeg(damaged), limit=99)
+
+    assert topologies == ()
+
+
+def test_same_selector_dht_survivor_precedes_compatible_selector() -> None:
+    clean = baseline_jpeg(size=(32, 16))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    same_selector = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if (table.table_class, table.table_id) == (0, scan.components[0].dc_table_id)
+    )
+
+    configurations = jpeg_repair.select_huffman_configurations(structure, scan, frame)
+
+    assert configurations[0][(0, scan.components[0].dc_table_id)] == same_selector
+
+
+def test_topology_planning_never_uses_pillow(monkeypatch) -> None:
+    clean = _with_exif_dimensions(baseline_jpeg(size=(32, 16)), width=32, height=16)
+    damaged = _delete_segments(clean, markers=(0xC0, 0xC4, 0xDA))
+
+    import PIL.Image
+
+    monkeypatch.setattr(
+        PIL.Image,
+        "open",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Pillow must not run")),
+    )
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert plans
+
+
+def test_restart_recovery_retains_a_later_verified_interval_without_synthesis() -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 32), restart_marker_blocks=2)
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        if segment.offset < scan.offset
+        for table in parse_huffman_tables(segment.payload)
+    }
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    first_boundary = entropy.index(b"\xff\xd0")
+    second_boundary = entropy.index(b"\xff\xd1")
+    damaged_entropy = entropy[: first_boundary + 2] + entropy[second_boundary:]
+
+    grid = decode_scan_coefficients(damaged_entropy, frame, scan, tables, structure.restart_interval)
+    outcome = grid.scan_outcomes[-1]
+
+    assert outcome.intervals[-1].disposition == "preserved"
+    assert outcome.synthetic_mcus == 0
+
+
+def test_no_restart_entropy_deletion_never_claims_a_synthetic_trailing_suffix() -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    scan = parse_jpeg(clean).scans[0]
+    start = scan.entropy_start + (scan.entropy_end - scan.entropy_start) // 3
+    damaged = clean[:start] + clean[start + 8 :]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert plans
+    assert all(
+        not any("synthetic neutral MCU contributions" in assumption for assumption in plan.assumptions)
+        for plan in plans
+    )

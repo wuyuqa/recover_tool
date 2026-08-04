@@ -20,6 +20,15 @@ from recover_tool.core.model import (
     RecoveredArtifact,
     RecoveredArtifacts,
 )
+from recover_tool.formats.jpeg.model import (
+    JpegDimensionEvidence,
+    JpegEntropyRegion,
+    JpegFrame,
+    JpegFrameComponent,
+    JpegHeaderTopology,
+    JpegScan,
+    JpegScanComponent,
+)
 from recover_tool.formats.pdf.model import PdfGraph, PdfObject
 from tests.builders.jpeg import baseline_jpeg
 
@@ -31,6 +40,44 @@ def test_contracts_are_immutable_and_type_names_are_stable():
     assert DecisionState.UNKNOWN_CANDIDATE.value == "unknown_candidate"
     with pytest.raises(FrozenInstanceError):
         evidence.weight = 1.0
+
+
+def test_jpeg_topology_evidence_records_are_immutable_and_separate_from_parse_state() -> None:
+    frame = JpegFrame(
+        0xC0,
+        0,
+        8,
+        32,
+        16,
+        (JpegFrameComponent(1, 2, 2, 0),),
+        True,
+    )
+    scan = JpegScan(
+        0,
+        0,
+        0,
+        0,
+        (JpegScanComponent(1, 0, 0),),
+        0,
+        63,
+        0,
+        0,
+        0xC0,
+        (1,),
+        True,
+    )
+    topology = JpegHeaderTopology(
+        4,
+        frame,
+        scan,
+        JpegEntropyRegion(4, 8, (6,), 0xD9),
+        JpegDimensionEvidence(32, 16, "exif_exact", 2),
+        ("source-derived dimensions",),
+    )
+
+    assert topology.entropy.restart_markers == (6,)
+    with pytest.raises(FrozenInstanceError):
+        topology.insertion_offset = 5
 
 
 def test_pdf_provenance_defaults_preserve_existing_constructor_shapes() -> None:
