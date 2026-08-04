@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from io import BytesIO
 
 import recover_tool.formats.jpeg.repair as jpeg_repair
@@ -197,15 +198,37 @@ def test_loadable_basic_marker_repair_skips_coefficient_recovery(monkeypatch):
     damaged = clean[2:-2]
 
     import recover_tool.formats.jpeg.coefficients as coefficients
+    import recover_tool.formats.jpeg.validate as jpeg_validate
 
     def unexpected_decode(*args, **kwargs):
         raise AssertionError("loadable basic marker repair should not enter coefficient recovery")
 
     monkeypatch.setattr(coefficients, "decode_scan_coefficients", unexpected_decode)
+    monkeypatch.setattr(
+        jpeg_validate,
+        "validate_jpeg_bytes",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("hard planning must not invoke Pillow-backed validation")
+        ),
+    )
 
     plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
 
     assert [plan.name for plan in plans] == ["jpeg.exact_marker_repair"]
+
+
+def test_hard_planning_skips_pillow_dependent_missing_segment_search(monkeypatch):
+    clean = baseline_jpeg(size=(31, 19), color=(22, 85, 143))
+
+    monkeypatch.setattr(
+        jpeg_repair,
+        "_missing_segment_insertion_plans",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("hard planning must defer Pillow-dependent missing-segment search")
+        ),
+    )
+
+    generate_hard_jpeg_plans(clean, parse_jpeg(clean))
 
 
 def _ifd_entry(tag: int, field_type: int, value: int, *, endian: str) -> bytes:
@@ -727,7 +750,7 @@ def test_clean_annex_k_candidate_beats_partial_same_key_survivor(tmp_path):
     assert any("Annex K" in assumption for assumption in hard.assumptions)
 
 
-def test_dht_candidate_provenance_order_is_deterministic():
+def test_future_same_key_dht_cannot_outrank_deterministic_annex_k_fallback():
     clean = baseline_jpeg(size=(32, 24), color=(31, 97, 151))
     structure = parse_jpeg(clean)
     source_tables = tuple(
@@ -762,7 +785,8 @@ def test_dht_candidate_provenance_order_is_deterministic():
     second_hard = next(plan for plan in second if plan.name == "jpeg.coefficient_recovery")
 
     assert first_hard == second_hard
-    assert any("same-key" in assumption for assumption in first_hard.assumptions)
+    assert any("Annex K" in assumption for assumption in first_hard.assumptions)
+    assert all("same-key" not in assumption for assumption in first_hard.assumptions)
 
 
 def test_dht_invention_emits_no_candidate_when_every_combination_fails():
@@ -1026,6 +1050,96 @@ def test_same_selector_dht_survivor_precedes_compatible_selector() -> None:
 
     assert compatible_selector != same_selector
     assert configurations[0][(0, scan.components[0].dc_table_id)] == same_selector
+
+
+def test_superseded_exact_dht_definition_is_not_a_recovery_candidate() -> None:
+    clean = baseline_jpeg(size=(32, 16))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    bad_definition = b"\x00\x01" + b"\x00" * 15 + b"\x00"
+    bad_segment = b"\xff\xc4\x00\x14" + bad_definition
+    source = clean[: scan.offset] + bad_segment + clean[scan.offset :]
+    damaged_structure = parse_jpeg(source)
+    trial_frame = replace(damaged_structure.frames[0], marker=0xC1)
+    trial_scan = replace(damaged_structure.scans[0], frame_marker=0xC1)
+
+    configurations = jpeg_repair.select_huffman_configurations(
+        damaged_structure,
+        trial_scan,
+        trial_frame,
+    )
+
+    assert configurations == ()
+
+
+def test_future_exact_dht_definition_is_not_a_recovery_candidate() -> None:
+    clean = baseline_jpeg(size=(32, 16))
+    structure = parse_jpeg(clean)
+    dht_bytes = b"".join(
+        clean[segment.offset : segment.end_offset]
+        for segment in structure.huffman_segments
+    )
+    source = clean
+    for segment in reversed(structure.huffman_segments):
+        source = source[: segment.offset] + source[segment.end_offset :]
+    source = source[:-2] + dht_bytes + source[-2:]
+    damaged_structure = parse_jpeg(source)
+    trial_frame = replace(damaged_structure.frames[0], marker=0xC1)
+    trial_scan = replace(damaged_structure.scans[0], frame_marker=0xC1)
+
+    configurations = jpeg_repair.select_huffman_configurations(
+        damaged_structure,
+        trial_scan,
+        trial_frame,
+    )
+
+    assert configurations == ()
+
+
+def test_compatible_selector_requires_prior_scan_mapping_evidence() -> None:
+    clean = baseline_jpeg(size=(32, 16))
+    structure = parse_jpeg(clean)
+    original_dht = structure.huffman_segments[0]
+    remapped_payload = b"".join(
+        bytes(((table.table_class << 4) | 2,))
+        + bytes(table.counts)
+        + bytes(table.symbols)
+        for table in parse_huffman_tables(original_dht.payload)
+    )
+    remapped_segment = (
+        b"\xff\xc4"
+        + (len(remapped_payload) + 2).to_bytes(2, "big")
+        + remapped_payload
+    )
+    source = clean[: original_dht.offset] + remapped_segment + clean[original_dht.end_offset :]
+    damaged_structure = parse_jpeg(source)
+    trial_frame = replace(damaged_structure.frames[0], marker=0xC1)
+    trial_scan = replace(damaged_structure.scans[0], frame_marker=0xC1)
+
+    assert jpeg_repair.select_huffman_configurations(
+        damaged_structure,
+        trial_scan,
+        trial_frame,
+    ) == ()
+
+    prior_component = replace(trial_scan.components[0], dc_table_id=2, ac_table_id=2)
+    prior_scan = replace(
+        trial_scan,
+        offset=trial_scan.offset - 1,
+        end_offset=trial_scan.offset - 1,
+        entropy_start=0,
+        entropy_end=0,
+        components=(prior_component,),
+    )
+    evidenced_structure = replace(damaged_structure, scans=(prior_scan, trial_scan))
+
+    configurations = jpeg_repair.select_huffman_configurations(
+        evidenced_structure,
+        trial_scan,
+        trial_frame,
+    )
+
+    assert configurations
 
 
 def test_topology_planning_never_uses_pillow(monkeypatch) -> None:

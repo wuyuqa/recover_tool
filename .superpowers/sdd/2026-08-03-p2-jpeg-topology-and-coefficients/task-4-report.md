@@ -54,3 +54,24 @@ MCUs. Task 4 intentionally does not implement that recovery.
 
 Bytecode compilation and `git diff --check` pass. Ruff is not installed in the
 `py310` environment (`No module named ruff`), so no Ruff result is claimed.
+
+## Review Round 1
+
+- Exact-key provenance now follows JPEG active-table semantics: only the last
+  valid definition before `scan.offset` is eligible. Superseded definitions and
+  DHT segments after SOS/entropy are never candidates.
+- Another selector is compatible only when its definition precedes the target
+  scan and a prior scan of the same process/component mapping actually selected
+  that active definition.
+- Added real-decode negative fixtures for a superseded exact definition and a
+  future exact definition, plus a positive/negative prior-mapping fixture for a
+  compatible selector.
+- Removed Pillow-backed validation from hard planning's exact-marker shortcut.
+  Exact marker plans are checked by patch application and bounded JPEG reparse.
+- Added a structural-only `generate_jpeg_plans` mode used by hard planning so
+  the indirect Pillow-dependent missing-segment inference branch is deferred.
+  Standalone easy-plan behavior retains its existing strict-validation default.
+
+Round 1 focused verification reports `5 passed, 39 deselected`. The broader
+Task 4 command reports `79 passed, 1 deselected`; the deselected assertion is
+the named Task 5 RST interval recovery test.

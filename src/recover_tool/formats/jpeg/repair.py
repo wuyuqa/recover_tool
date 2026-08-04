@@ -1328,7 +1328,13 @@ def _plan(
     )
 
 
-def generate_jpeg_plans(data: bytes, structure: JpegStructure, max_candidates: int = 3) -> tuple[PatchPlan, ...]:
+def generate_jpeg_plans(
+    data: bytes,
+    structure: JpegStructure,
+    max_candidates: int = 3,
+    *,
+    allow_pixel_validation: bool = True,
+) -> tuple[PatchPlan, ...]:
     """Return bounded offset patches, ordered with exact marker repairs before inference."""
     if max_candidates <= 0:
         return ()
@@ -1346,13 +1352,15 @@ def generate_jpeg_plans(data: bytes, structure: JpegStructure, max_candidates: i
     remaining_candidates = max_candidates - len(plans)
     if remaining_candidates <= 0:
         return tuple(plans)
-    missing_byte_plans = _missing_segment_insertion_plans(
-        source,
-        exact,
-        structure,
-        remaining_candidates,
-    )
-    plans.extend(missing_byte_plans)
+    if allow_pixel_validation:
+        plans.extend(
+            _missing_segment_insertion_plans(
+                source,
+                exact,
+                structure,
+                remaining_candidates,
+            )
+        )
     remaining_candidates = max_candidates - len(plans)
     if remaining_candidates <= 0:
         return tuple(plans)
@@ -2350,6 +2358,12 @@ def _select_huffman_configuration_candidates(
         and _is_baseline_sequential_scan(scan, frame)
     )
     choices: list[tuple[tuple[int, int], tuple[_HuffmanCandidate, ...]]] = []
+    active_definitions: dict[tuple[int, int], _SourceHuffmanDefinition] = {}
+    for definition in definitions:
+        if definition.offset >= scan.offset:
+            break
+        table = definition.table
+        active_definitions[(table.table_class, table.table_id)] = definition
     for target in targets:
         candidates: list[_HuffmanCandidate] = []
         if seed_tables is not None and target in seed_tables:
@@ -2358,24 +2372,14 @@ def _select_huffman_configuration_candidates(
                 _HuffmanCandidate(-1, (-1,), -1, seeded.table_id, seeded)
             )
 
-        same_selector = [
-            definition
-            for definition in definitions
-            if (definition.table.table_class, definition.table.table_id) == target
-        ]
-        same_selector.sort(
-            key=lambda definition: (
-                0 if definition.offset < scan.offset else 1,
-                -definition.offset if definition.offset < scan.offset else definition.offset,
-                -definition.order,
-            )
-        )
-        for exact_rank, definition in enumerate(same_selector):
+        active_definition = active_definitions.get(target)
+        if active_definition is not None:
+            definition = active_definition
             fingerprint = bytes(definition.table.counts) + bytes(definition.table.symbols)
             candidates.append(
                 _HuffmanCandidate(
                     0,
-                    (0, exact_rank, definition.offset, fingerprint),
+                    (0, definition.offset, fingerprint),
                     definition.offset,
                     definition.table.table_id,
                     definition.table,
@@ -2385,11 +2389,15 @@ def _select_huffman_configuration_candidates(
         compatible_definitions = []
         for definition in definitions:
             table = definition.table
-            if table.table_class != target[0] or table.table_id == target[1]:
+            if (
+                definition.offset >= scan.offset
+                or table.table_class != target[0]
+                or table.table_id == target[1]
+            ):
                 continue
             uses = definition_uses.get(definition.order, ())
             if not any(
-                source_scan_offset != scan.offset
+                source_scan_offset < scan.offset
                 and source_marker == scan.frame_marker
                 and component_id in target_components[target]
                 for source_scan_offset, source_marker, component_id in uses
@@ -2398,9 +2406,7 @@ def _select_huffman_configuration_candidates(
             compatible_definitions.append(definition)
         compatible_definitions.sort(
             key=lambda definition: (
-                0 if definition.offset < scan.offset else 1,
-                abs(scan.offset - definition.offset),
-                definition.offset,
+                -definition.offset,
                 definition.table.table_id,
             )
         )
@@ -2512,18 +2518,31 @@ def generate_hard_jpeg_plans(
     if max_candidates <= 0:
         return ()
     candidate_limit = min(max_candidates, 3)
-    plans = list(generate_jpeg_plans(data, structure, max_candidates=candidate_limit))
+    plans = list(
+        generate_jpeg_plans(
+            data,
+            structure,
+            max_candidates=candidate_limit,
+            allow_pixel_validation=False,
+        )
+    )
     if plans:
         from recover_tool.core.patches import apply_patch_plan
-        from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 
         for plan in plans:
             if plan.name != "jpeg.exact_marker_repair" or not plan.operations:
                 continue
             try:
-                if validate_jpeg_bytes(apply_patch_plan(data, plan)).loadable:
+                repaired = apply_patch_plan(data, plan)
+                repaired_structure = parse_jpeg(repaired)
+                if (
+                    repaired.startswith(b"\xff\xd8")
+                    and repaired.endswith(b"\xff\xd9")
+                    and any(frame.valid for frame in repaired_structure.frames)
+                    and any(scan.valid for scan in repaired_structure.scans)
+                ):
                     return (plan,)
-            except Exception:
+            except ValueError:
                 continue
 
     topology_plans: list[PatchPlan] = []
@@ -2590,6 +2609,7 @@ def generate_hard_jpeg_plans(
     selected_frame_assumptions: list[str] = []
     surviving_definitions = _source_huffman_definitions(structure)
     injected_tables: dict[tuple[int, int], HuffmanTable] = {}
+    injected_offsets: dict[tuple[int, int], int] = {}
     dht_insertions: dict[int, dict[tuple[int, int], HuffmanTable]] = {}
     dht_assumptions: list[str] = []
     coefficient_grid = None
@@ -2605,13 +2625,25 @@ def generate_hard_jpeg_plans(
             for assumption in active_frame_assumptions:
                 if assumption not in selected_frame_assumptions:
                     selected_frame_assumptions.append(assumption)
+            active_source_definitions: dict[tuple[int, int], _SourceHuffmanDefinition] = {}
+            for definition in surviving_definitions:
+                if definition.offset >= scan.offset:
+                    break
+                table = definition.table
+                active_source_definitions[(table.table_class, table.table_id)] = definition
+            active_injected_tables = {
+                target: table
+                for target, table in injected_tables.items()
+                if target not in active_source_definitions
+                or injected_offsets[target] > active_source_definitions[target].offset
+            }
             configurations = _select_huffman_configuration_candidates(
                 structure,
                 scan,
                 active_frame,
                 limit=64,
                 prior_grid=coefficient_grid,
-                seed_tables=injected_tables,
+                seed_tables=active_injected_tables,
             )
             if not configurations:
                 return tuple(plans)
@@ -2634,12 +2666,11 @@ def generate_hard_jpeg_plans(
                 or outcome.synthetic_mcus != 0
             ):
                 return tuple(plans)
-            active_tables = dict(injected_tables)
-            for definition in surviving_definitions:
-                if definition.offset >= scan.offset:
-                    break
-                table = definition.table
-                active_tables[(table.table_class, table.table_id)] = table
+            active_tables = {
+                target: definition.table
+                for target, definition in active_source_definitions.items()
+            }
+            active_tables.update(active_injected_tables)
             for target, selected_candidate in selected_configuration.selections:
                 source_offset = selected_candidate.source_offset
                 selected_table = selected_candidate.table
@@ -2651,6 +2682,7 @@ def generate_hard_jpeg_plans(
                 ):
                     continue
                 injected_tables[target] = selected_table
+                injected_offsets[target] = scan.offset
                 dht_insertions.setdefault(scan.offset, {})[target] = selected_table
                 if selected_candidate.provenance_tier < 0:
                     continue
