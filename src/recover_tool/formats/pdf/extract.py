@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from hashlib import sha256
 
 from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, RecoveredText
@@ -21,6 +22,7 @@ _MAX_IMAGES = 16
 _MAX_IMAGE_BYTES = 64 * 1024 * 1024
 _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _MAX_CONTENT_NESTING = 64
+_MAX_WARNING_XOBJECTS = 4096
 _SUPPORTED_CONTENT_FILTERS = frozenset({b"ASCII85Decode", b"FlateDecode"})
 
 
@@ -83,6 +85,73 @@ def _inspect_image_warning(
         warnings.append("unsupported_image_filter")
 
 
+def _verified_dictionary(
+    value: PdfValue | None,
+    duplicate_keys: frozenset[tuple[int, int]],
+    physical: dict[tuple[int, int], PdfObject],
+) -> tuple[tuple[bytes, PdfValue], ...] | None:
+    reference = _reference(value)
+    if reference is not None:
+        if reference in duplicate_keys:
+            return None
+        obj = physical.get(reference)
+        return obj.dictionary if obj is not None and obj.dictionary else None
+    return _as_dictionary(value, physical)
+
+
+def _xobject_references(
+    resources_value: PdfValue | None,
+    duplicate_keys: frozenset[tuple[int, int]],
+    physical: dict[tuple[int, int], PdfObject],
+) -> tuple[tuple[int, int], ...]:
+    resources = _verified_dictionary(resources_value, duplicate_keys, physical)
+    if resources is None:
+        return ()
+    xobject_value = next((value for name, value in resources if name == b"XObject"), None)
+    xobjects = _verified_dictionary(xobject_value, duplicate_keys, physical)
+    if xobjects is None:
+        return ()
+    return tuple(
+        reference
+        for _, value in xobjects
+        if (reference := _reference(value)) is not None
+    )
+
+
+def _inspect_xobject_warnings(
+    initial: tuple[tuple[int, int], ...],
+    duplicate_keys: frozenset[tuple[int, int]],
+    image_keys: frozenset[tuple[int, int]],
+    physical: dict[tuple[int, int], PdfObject],
+    warnings: list[str],
+) -> None:
+    pending = deque(initial)
+    visited: set[tuple[int, int]] = set()
+    while pending:
+        reference = pending.popleft()
+        if reference in visited:
+            continue
+        if len(visited) >= _MAX_WARNING_XOBJECTS:
+            warnings.append("xobject_warning_limit")
+            break
+        visited.add(reference)
+        _inspect_image_warning(reference, duplicate_keys, image_keys, physical, warnings)
+        if reference in duplicate_keys:
+            continue
+        resource = physical.get(reference)
+        if (
+            resource is None
+            or _entry(resource, b"Type") != b"XObject"
+            or _entry(resource, b"Subtype") != b"Form"
+            or resource.stream is None
+            or not resource.stream.valid
+        ):
+            continue
+        pending.extend(
+            _xobject_references(_entry(resource, b"Resources"), duplicate_keys, physical)
+        )
+
+
 def _inspect_page_stream_warnings(
     graph: PdfGraph,
     physical: dict[tuple[int, int], PdfObject],
@@ -99,17 +168,10 @@ def _inspect_page_stream_warnings(
             continue
         for reference in _references(_entry(page, b"Contents")):
             _inspect_content_warning(reference, duplicate_keys, physical, warnings)
-        resources = _as_dictionary(_inherited(page, b"Resources", physical), physical)
-        if resources is None:
-            continue
-        xobject_value = next((value for name, value in resources if name == b"XObject"), None)
-        xobjects = _as_dictionary(xobject_value, physical)
-        if xobjects is None:
-            continue
-        for _, value in xobjects:
-            reference = _reference(value)
-            if reference is not None:
-                _inspect_image_warning(reference, duplicate_keys, image_keys, physical, warnings)
+        initial = _xobject_references(
+            _inherited(page, b"Resources", physical), duplicate_keys, physical
+        )
+        _inspect_xobject_warnings(initial, duplicate_keys, image_keys, physical, warnings)
 
 
 def _decode_literal(value: bytes) -> bytes | None:

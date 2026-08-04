@@ -128,6 +128,65 @@ def test_undecodable_content_rejected_by_page_eligibility_warns() -> None:
     assert "undecodable_content_stream" in artifacts.warnings
 
 
+def _pdf_with_nested_image(
+    jpeg: bytes,
+    *,
+    image_filter: bytes,
+    duplicate_image: bool = False,
+) -> bytes:
+    form_payload = b"/Im0 Do"
+    form = (
+        b"3 0 obj << /Type /XObject /Subtype /Form "
+        b"/Resources << /XObject << /Self 3 0 R /Im0 4 0 R >> >> /Length "
+        + str(len(form_payload)).encode("ascii")
+        + b" >>\nstream\n"
+        + form_payload
+        + b"\nendstream\nendobj\n"
+    )
+    image = (
+        b"4 0 obj << /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+        b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter "
+        + image_filter
+        + b" /Length "
+        + str(len(jpeg)).encode("ascii")
+        + b" >>\nstream\n"
+        + jpeg
+        + b"\nendstream\nendobj\n"
+    )
+    images = (image, image) if duplicate_image else (image,)
+    return _pdf_with_resources(
+        b"/Fm0 Do",
+        b"<< /XObject << /Fm0 3 0 R >> >>",
+        form,
+        *images,
+    )
+
+
+def test_ambiguous_jpeg_nested_under_form_warns_without_artifact() -> None:
+    source = _pdf_with_nested_image(
+        baseline_jpeg(),
+        image_filter=b"/DCTDecode",
+        duplicate_image=True,
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert "ambiguous_image_stream" in artifacts.warnings
+
+
+def test_unsupported_jpeg_nested_under_ineligible_form_warns() -> None:
+    source = _pdf_with_nested_image(
+        baseline_jpeg(),
+        image_filter=b"/UnknownDecode",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert "unsupported_image_filter" in artifacts.warnings
+
+
 def test_dct_stream_with_trailing_bytes_fails_strict_buffer_check() -> None:
     source = _pdf_with_image(baseline_jpeg() + b"trailing", b"/DCTDecode")
 
