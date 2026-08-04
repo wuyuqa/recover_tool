@@ -1272,7 +1272,7 @@ def test_restart_row_crop_publishes_later_verified_intervals_without_pillow_plan
     plan = next(plan for plan in plans if plan.name == "jpeg.coefficient_recovery")
     repaired = apply_patch_plan(damaged, plan)
     monkeypatch.undo()
-    result = validate_jpeg_bytes(repaired)
+    result = validate_jpeg_bytes(repaired, recovery_plan=plan)
 
     assert result.loadable is True
     assert result.metrics["width"] == 64
@@ -1311,7 +1311,7 @@ def test_no_restart_prefix_crop_records_original_loss_and_strictly_loads(monkeyp
     )
     repaired = apply_patch_plan(damaged, plan)
     monkeypatch.undo()
-    result = validate_jpeg_bytes(repaired)
+    result = validate_jpeg_bytes(repaired, recovery_plan=plan)
 
     assert result.loadable is True
     assert result.metrics["height"] == 16
@@ -1320,3 +1320,52 @@ def test_no_restart_prefix_crop_records_original_loss_and_strictly_loads(monkeyp
     assert result.metrics["discarded_mcus"] == 4
     assert result.metrics["entropy_preservation"] == 0.5
     assert result.metrics["synthetic_mcus"] == 0
+
+
+def test_restart_prefix_crop_counts_verified_intervals_after_rst() -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 64), restart_marker_blocks=2)
+    scan = parse_jpeg(clean).scans[0]
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    before_interval = entropy.index(b"\xff\xd4") + 2
+    after_interval = entropy.index(b"\xff\xd5")
+    damaged = clean[: scan.entropy_start] + entropy[:before_interval] + entropy[after_interval:] + clean[scan.entropy_end :]
+
+    plan = next(
+        plan
+        for plan in generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+        if plan.name == "jpeg.coefficient_recovery"
+    )
+    result = validate_jpeg_bytes(apply_patch_plan(damaged, plan), recovery_plan=plan)
+
+    assert result.loadable is True
+    assert result.metrics["expected_mcus"] == 16
+    assert result.metrics["preserved_mcus"] == 8
+    assert result.metrics["verified_post_restart_mcus"] == 6
+    assert result.metrics["discarded_mcus"] == 8
+
+
+def test_forged_jpeg_comment_cannot_override_recovery_plan_metrics() -> None:
+    clean = _pattern_jpeg(progressive=False, size=(64, 32))
+    forged_payload = (
+        b"recover-tool-coeff:expected_mcus=999;decoded_mcus=999;preserved_mcus=999;"
+        b"verified_post_restart_mcus=999;discarded_mcus=0;entropy_preservation=1;synthetic_mcus=0"
+    )
+    forged = clean[:2] + b"\xff\xfe" + (len(forged_payload) + 2).to_bytes(2, "big") + forged_payload + clean[2:]
+    scan = parse_jpeg(forged).scans[0]
+    start = scan.entropy_start + (scan.entropy_end - scan.entropy_start) // 3
+    damaged = forged[:start] + forged[start + 8 :]
+
+    plan = next(
+        plan
+        for plan in generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+        if plan.name == "jpeg.coefficient_recovery"
+    )
+    repaired = apply_patch_plan(damaged, plan)
+
+    plain = validate_jpeg_bytes(repaired)
+    recovered = validate_jpeg_bytes(repaired, recovery_plan=plan)
+
+    assert plain.metrics["expected_mcus"] == 4
+    assert recovered.metrics["expected_mcus"] == 8
+    assert recovered.metrics["preserved_mcus"] == 4
+    assert recovered.metrics["discarded_mcus"] == 4

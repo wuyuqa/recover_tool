@@ -2509,9 +2509,6 @@ def select_huffman_configurations(
     return tuple(dict(configuration.tables) for configuration in configurations)
 
 
-_RECOVERY_METRICS_PREFIX = b"recover-tool-coeff:"
-
-
 def _crop_verified_mcu_rows(
     grid: CoefficientGrid,
     frame: JpegFrame,
@@ -2568,28 +2565,6 @@ def _active_scan_tables(
     except ValueError:
         return None
     return tables
-
-
-def _recovery_metrics_comment(
-    *,
-    expected_mcus: int,
-    preserved_mcus: int,
-    verified_post_restart_mcus: int,
-) -> bytes:
-    discarded_mcus = expected_mcus - preserved_mcus
-    entropy_preservation = preserved_mcus / expected_mcus if expected_mcus else 0.0
-    values = (
-        ("expected_mcus", expected_mcus),
-        ("decoded_mcus", preserved_mcus),
-        ("preserved_mcus", preserved_mcus),
-        ("verified_post_restart_mcus", verified_post_restart_mcus),
-        ("discarded_mcus", discarded_mcus),
-        ("entropy_preservation", f"{entropy_preservation:.12g}"),
-        ("synthetic_mcus", 0),
-    )
-    return _RECOVERY_METRICS_PREFIX + b";".join(
-        f"{key}={value}".encode("ascii") for key, value in values
-    )
 
 
 def _coefficient_crop_plan(
@@ -2685,28 +2660,24 @@ def _coefficient_crop_plan(
     payload_start = _payload_start(data, frame.offset)
     if payload_start is None:
         return None
+    crop_start_mcu = start_row * grid.mcu_columns
     preserved_mcus = grid.mcu_columns * crop_rows
-    verified_post_restart_mcus = (
-        preserved_mcus if structure.restart_interval and start_row > 0 else 0
-    )
-    metrics_comment = _recovery_metrics_comment(
-        expected_mcus=outcome.expected_mcus,
-        preserved_mcus=preserved_mcus,
-        verified_post_restart_mcus=verified_post_restart_mcus,
-    )
-    if len(metrics_comment) + 2 > 0xFFFF:
-        return None
-    serialized_metrics = _serialize_segment(0xFE, metrics_comment)
-    if serialized_metrics is None:
-        return None
-    operations = (
-        PatchOp(
-            PatchOpKind.INSERT,
-            frame.offset,
+    crop_end_mcu = crop_start_mcu + preserved_mcus
+    verified_post_restart_mcus = sum(
+        max(
             0,
-            serialized_metrics,
-            "record source MCU preservation metrics for coefficient crop audit",
-        ),
+            min(crop_end_mcu, interval.interval_index * structure.restart_interval + interval.decoded_mcus)
+            - max(crop_start_mcu, interval.interval_index * structure.restart_interval),
+        )
+        for interval in outcome.intervals
+        if (
+            structure.restart_interval
+            and interval.interval_index > 0
+            and interval.disposition == "preserved"
+            and interval.decoded_mcus == interval.expected_mcus
+        )
+    )
+    operations = (
         PatchOp(
             PatchOpKind.REPLACE,
             payload_start + 1,
@@ -2726,6 +2697,7 @@ def _coefficient_crop_plan(
         operations,
         (
             "coefficient_prefix_crop" if not structure.restart_interval else "coefficient_restart_row_crop",
+            f"expected_mcus={outcome.expected_mcus}",
             f"preserved_mcus={preserved_mcus}",
             f"discarded_mcus={outcome.expected_mcus - preserved_mcus}",
             f"verified_post_restart_mcus={verified_post_restart_mcus}",

@@ -6,20 +6,8 @@ import warnings
 
 from PIL import Image
 
-from recover_tool.core.model import ValidationResult
+from recover_tool.core.model import PatchPlan, ValidationResult
 from recover_tool.formats.jpeg.parse import parse_jpeg
-
-
-_RECOVERY_METRICS_PREFIX = b"recover-tool-coeff:"
-_RECOVERY_METRIC_KEYS = (
-    "expected_mcus",
-    "decoded_mcus",
-    "preserved_mcus",
-    "verified_post_restart_mcus",
-    "discarded_mcus",
-    "entropy_preservation",
-    "synthetic_mcus",
-)
 
 
 def _warning_messages(
@@ -32,35 +20,62 @@ def _warning_messages(
     return tuple(sorted(messages))
 
 
-def _recorded_recovery_metrics(source: bytes) -> dict[str, float | int] | None:
-    """Read a crop's source-loss audit record after parsing its final bytes."""
-    for segment in parse_jpeg(source).segments:
-        if segment.marker != 0xFE or not segment.payload.startswith(_RECOVERY_METRICS_PREFIX):
-            continue
-        try:
-            values = dict(
-                item.split("=", 1)
-                for item in segment.payload[len(_RECOVERY_METRICS_PREFIX) :].decode("ascii").split(";")
-            )
-            if tuple(values) != _RECOVERY_METRIC_KEYS:
-                continue
-            metrics: dict[str, float | int] = {
-                key: float(values[key]) if key == "entropy_preservation" else int(values[key])
-                for key in _RECOVERY_METRIC_KEYS
-            }
-        except (UnicodeDecodeError, ValueError):
-            continue
-        if (
-            metrics["expected_mcus"] <= 0
-            or metrics["preserved_mcus"] < 0
-            or metrics["discarded_mcus"] != metrics["expected_mcus"] - metrics["preserved_mcus"]
-            or metrics["decoded_mcus"] != metrics["preserved_mcus"]
-            or metrics["synthetic_mcus"] != 0
-            or not 0.0 <= metrics["entropy_preservation"] <= 1.0
-        ):
-            continue
-        return metrics
-    return None
+def _plan_recovery_metrics(
+    plan: PatchPlan | None,
+    decoded_metrics: dict[str, float | int] | None,
+) -> dict[str, float | int] | None:
+    """Return source-relative crop metrics only from a generated recovery plan."""
+    if plan is None or plan.name != "jpeg.coefficient_recovery" or decoded_metrics is None:
+        return None
+    if not any(
+        assumption in {"coefficient_prefix_crop", "coefficient_restart_row_crop"}
+        for assumption in plan.assumptions
+    ):
+        return None
+    values: dict[str, int] = {}
+    for assumption in plan.assumptions:
+        key, separator, raw_value = assumption.partition("=")
+        if separator and key in {
+            "expected_mcus",
+            "preserved_mcus",
+            "discarded_mcus",
+            "verified_post_restart_mcus",
+        }:
+            try:
+                values[key] = int(raw_value)
+            except ValueError:
+                return None
+    if set(values) != {
+        "expected_mcus",
+        "preserved_mcus",
+        "discarded_mcus",
+        "verified_post_restart_mcus",
+    }:
+        return None
+    expected = values["expected_mcus"]
+    preserved = values["preserved_mcus"]
+    discarded = values["discarded_mcus"]
+    post_restart = values["verified_post_restart_mcus"]
+    if (
+        expected <= 0
+        or preserved <= 0
+        or discarded != expected - preserved
+        or not 0 <= post_restart <= preserved
+        or decoded_metrics["expected_mcus"] != preserved
+        or decoded_metrics["decoded_mcus"] != preserved
+        or decoded_metrics["preserved_mcus"] != preserved
+        or decoded_metrics["synthetic_mcus"] != 0
+    ):
+        return None
+    return {
+        "expected_mcus": expected,
+        "decoded_mcus": preserved,
+        "preserved_mcus": preserved,
+        "verified_post_restart_mcus": post_restart,
+        "discarded_mcus": discarded,
+        "entropy_preservation": preserved / expected,
+        "synthetic_mcus": 0,
+    }
 
 
 def _coefficient_metrics(source: bytes) -> dict[str, float | int] | None:
@@ -121,10 +136,10 @@ def _coefficient_metrics(source: bytes) -> dict[str, float | int] | None:
         "entropy_preservation": preserved / expected if expected else 0.0,
         "synthetic_mcus": 0,
     }
-    return _recorded_recovery_metrics(source) or metrics
+    return metrics
 
 
-def validate_jpeg(path: Path) -> ValidationResult:
+def validate_jpeg(path: Path, *, recovery_plan: PatchPlan | None = None) -> ValidationResult:
     """Strictly validate a JPEG with Pillow without accepting truncated images."""
     metrics: dict[str, float | int | str | bool] = {
         "width": 0,
@@ -174,12 +189,19 @@ def validate_jpeg(path: Path) -> ValidationResult:
         non_uniform_pixels=non_uniform_pixels,
         warning_count=len(warning_messages),
     )
+    plan_metrics = _plan_recovery_metrics(recovery_plan, coefficient_metrics)
+    if plan_metrics is not None:
+        metrics.update(plan_metrics)
     loadable = width > 0 and height > 0
     content_yield = 1.0 if loadable else 0.0
     return ValidationResult(loadable, 1.0 if loadable else 0.0, content_yield, warning_messages, metrics)
 
 
-def validate_jpeg_bytes(source: bytes) -> ValidationResult:
+def validate_jpeg_bytes(
+    source: bytes,
+    *,
+    recovery_plan: PatchPlan | None = None,
+) -> ValidationResult:
     """Strictly validate in-memory JPEG bytes without publishing a temporary file."""
     metrics: dict[str, float | int | str | bool] = {
         "width": 0,
@@ -228,5 +250,8 @@ def validate_jpeg_bytes(source: bytes) -> ValidationResult:
         non_uniform_pixels=non_uniform_pixels,
         warning_count=len(warning_messages),
     )
+    plan_metrics = _plan_recovery_metrics(recovery_plan, coefficient_metrics)
+    if plan_metrics is not None:
+        metrics.update(plan_metrics)
     loadable = width > 0 and height > 0
     return ValidationResult(loadable, 1.0 if loadable else 0.0, 1.0 if loadable else 0.0, warning_messages, metrics)
