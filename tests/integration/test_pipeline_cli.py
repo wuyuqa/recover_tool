@@ -40,6 +40,22 @@ def _multipart_eml_with_jpeg() -> bytes:
     )
 
 
+def _damaged_pdf_with_verified_jpeg_xobject() -> bytes:
+    jpeg = baseline_jpeg(size=(2, 2))
+    return (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Type /Page /MediaBox [0 0 72 72] /Contents 2 0 R "
+        b"/Resources << /XObject << /Im0 3 0 R >> >> >> endobj\n"
+        b"2 0 obj << /Length 7 >>\nstream\n/Im0 Do\nendstream\nendobj\n"
+        b"3 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 "
+        b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "
+        + str(len(jpeg)).encode("ascii")
+        + b" >>\nstream\n"
+        + jpeg
+        + b"\nendstream\nendobj\n"
+    )
+
+
 def _slow_single_worker(*args, **kwargs) -> None:
     time.sleep(5)
 
@@ -331,6 +347,28 @@ def test_pipeline_publishes_source_artifacts_without_accepted_eml_container(
 
     assert outcome.output_path is None
     assert [path.name for path in outcome.artifact_paths] == ["mail.txt", "mail-1.jpg"]
+
+
+def test_pipeline_publishes_pdf_artifacts_when_container_reconstruction_is_declined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "damaged"
+    source.write_bytes(_damaged_pdf_with_verified_jpeg_xobject())
+    destinations = pipeline._reserve_destinations((source,), tmp_path / "output", tmp_path / "output")
+    monkeypatch.setattr(pipeline, "rank_candidates", lambda source_validation, candidates: ())
+
+    result = pipeline._recover_one_impl(
+        source,
+        destinations[source],
+        RecoveryConfig(per_file_seconds=20),
+        time.monotonic() + 20,
+    )
+    outcome = pipeline._finalize_worker_result(result, destinations[source])
+
+    assert outcome.output_path is None
+    assert [path.name for path in outcome.artifact_paths] == ["damaged-1.jpg"]
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+    assert audit["artifacts"][0]["source_ranges"]
 
 
 def test_worker_progress_records_staged_artifact_basenames(tmp_path: Path) -> None:

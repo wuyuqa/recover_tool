@@ -54,6 +54,7 @@ from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.repair import diagnose_jpeg, generate_hard_jpeg_plans
 from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 from recover_tool.formats.pdf.detect import detect_pdf
+from recover_tool.formats.pdf.extract import extract_pdf_artifacts
 from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.repair import diagnose_pdf, generate_pdf_plans
 
@@ -375,12 +376,6 @@ def _extract_artifacts(
     if file_type is FileType.EML:
         return extract_eml_artifacts(data, structure)
     if file_type is FileType.PDF:
-        try:
-            from recover_tool.formats.pdf.extract import extract_pdf_artifacts
-        except ModuleNotFoundError as error:
-            if error.name == "recover_tool.formats.pdf.extract":
-                return RecoveredArtifacts("", ())
-            raise
         return extract_pdf_artifacts(data, structure)
     if file_type is FileType.JPEG and validate_jpeg_bytes(data).loadable:
         return RecoveredArtifacts(
