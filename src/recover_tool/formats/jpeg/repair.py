@@ -1237,14 +1237,33 @@ def _entropy_decode_issues(
         if missing_required:
             continue
 
-        trial_grid = decode_scan_coefficients(
-            source[scan.entropy_start : scan.entropy_end],
-            active_frame,
-            scan,
-            tables,
-            structure.restart_interval,
-            prior_grid=coefficient_grid,
-        )
+        try:
+            trial_grid = decode_scan_coefficients(
+                source[scan.entropy_start : scan.entropy_end],
+                active_frame,
+                scan,
+                tables,
+                structure.restart_interval,
+                prior_grid=coefficient_grid,
+            )
+        except ValueError as error:
+            # Work-budget exhaustion means coefficient evidence is unavailable;
+            # retain structural diagnostics and let independent marker repairs proceed.
+            if str(error) != "coefficient decode work budget exceeded":
+                raise
+            issues.append(
+                _issue(
+                    scan.entropy_start,
+                    scan.entropy_end,
+                    DamagePrecision.BOUNDED,
+                    "jpeg.coefficient_decode_budget_exceeded",
+                    "coefficient evidence unavailable: coefficient decode work budget exceeded",
+                    ("retain_source_entropy",),
+                )
+            )
+            if len(issues) >= limit:
+                break
+            continue
         outcome = trial_grid.scan_outcomes[-1]
         if outcome.failure is not None or not outcome.clean_end or not outcome.complete:
             failure = outcome.failure
