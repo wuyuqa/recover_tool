@@ -184,9 +184,17 @@ def _decode_display(raw: bytes, declared_charset: str | None) -> tuple[str | Non
     failures: list[str] = []
     for encoding in encodings:
         try:
-            return raw.decode(encoding, "strict"), "; ".join(failures) or None
+            decoded = raw.decode(encoding, "strict")
         except (LookupError, UnicodeDecodeError) as error:
             failures.append(f"{encoding}: {error.__class__.__name__}")
+            continue
+        try:
+            decoded.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            # Some permissive codecs can produce lone surrogates. Never let
+            # those values reach JSON or filesystem serialization.
+            return None, f"{encoding}: UnicodeEncodeError"
+        return decoded, "; ".join(failures) or None
     return None, "; ".join(failures)
 
 
