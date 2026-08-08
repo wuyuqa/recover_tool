@@ -3,6 +3,17 @@ from __future__ import annotations
 import zlib
 
 from recover_tool.formats.pdf.extract import extract_pdf_artifacts
+from recover_tool.formats.pdf.extract import _decode_pdf_image
+
+
+def test_decode_pdf_image_flate_rgb_returns_png():
+    import zlib
+
+    raw = bytes((255, 0, 0, 0, 255, 0))
+    payload = zlib.compress(raw)
+    decoded, media_type = _decode_pdf_image(payload, width=2, height=1, bits=8, colorspace=b"DeviceRGB", filters=(b"FlateDecode",))
+    assert media_type == "image/png"
+    assert decoded.startswith(b"\x89PNG\r\n\x1a\n")
 from recover_tool.formats.pdf.parse import parse_pdf
 from tests.builders.jpeg import baseline_jpeg
 

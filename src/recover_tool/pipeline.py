@@ -82,9 +82,14 @@ _ZERO_BUDGET_AUDIT_GRACE_SECONDS = 1.0
 
 @dataclass(frozen=True, slots=True)
 class RecoveryConfig:
-    per_file_seconds: float = 60.0
+    # Deep entropy recovery may legitimately take longer than a minute.  Keep
+    # a finite operational safeguard, but do not make the default truncate a
+    # valid high-content candidate before it can be ranked and published.
+    per_file_seconds: float = 300.0
     max_bytes: int = 256 * 1024 * 1024
-    max_candidates: int = 3
+    # Keep a broad validated candidate pool; format-specific generators still
+    # enforce their own bounded search and every candidate is independently validated.
+    max_candidates: int = 32
     workers: int = min(os.cpu_count() or 1, 4)
     batch_seconds: float = 6600.0
     threshold_config: ThresholdConfig | None = None
@@ -694,8 +699,11 @@ def _audit_payload(
     output_path: Path | None,
     selected_sha256: str | None,
     warnings: tuple[str, ...],
+    stage1_detection: DetectionResult | None = None,
     artifacts: tuple[dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
+    if stage1_detection is None:
+        stage1_detection = detection
     candidates = tuple(_audit_candidate(candidate) for candidate in candidates)
     selected = _audit_candidate(selected) if selected is not None else None
     return {
@@ -704,6 +712,7 @@ def _audit_payload(
         "source_size": source_size,
         "source_sha256": source_sha256,
         "detection": detection,
+        "detection_stage1": stage1_detection,
         "source_validations": source_validations,
         "issues": issues,
         "candidates": candidates,
@@ -882,11 +891,12 @@ def _recover_one_impl(
             ),
         )
 
-    detection, detector_warnings = _detect(
+    stage1_detection, detector_warnings = _detect(
         artifact.data,
         detector_progress,
         config.threshold_config,
     )
+    detection = stage1_detection
     warnings.extend(detector_warnings)
     latest_audit_json = _emit_progress(
         progress,
@@ -991,6 +1001,7 @@ def _recover_one_impl(
                 None,
                 None,
                 _deduplicate(warnings),
+                stage1_detection=stage1_detection,
             ),
         )
         final_type = detection.selected if detection.selected in _TYPE_ORDER else FileType.UNKNOWN
@@ -1013,6 +1024,7 @@ def _recover_one_impl(
                 None,
                 None,
                 _deduplicate(warnings),
+                stage1_detection=stage1_detection,
             )
             return _WorkerResult(
                 RecoveryOutcome(
@@ -1056,6 +1068,7 @@ def _recover_one_impl(
                 None,
                 None,
                 _deduplicate(warnings),
+                stage1_detection=stage1_detection,
                 artifacts=_artifact_audit_records(
                     staged_artifacts.entries if staged_artifacts is not None else ()
                 ),
@@ -1085,6 +1098,7 @@ def _recover_one_impl(
                     None,
                     None,
                     _deduplicate(warnings),
+                    stage1_detection=stage1_detection,
                     artifacts=_artifact_audit_records(
                         staged_artifacts.entries if staged_artifacts is not None else ()
                     ),
@@ -1118,6 +1132,7 @@ def _recover_one_impl(
                     None,
                     None,
                     _deduplicate([*warnings, *adapter.warnings]),
+                    stage1_detection=stage1_detection,
                     artifacts=_artifact_audit_records(
                         staged_artifacts.entries if staged_artifacts is not None else ()
                     ),
@@ -1179,6 +1194,7 @@ def _recover_one_impl(
             output_path,
             selected_sha256,
             _deduplicate(warnings),
+            stage1_detection=stage1_detection,
             artifacts=_artifact_audit_records(
                 staged_artifacts.entries if staged_artifacts is not None else ()
             ),

@@ -46,6 +46,61 @@ def test_multipart_rewrap_uses_source_derived_new_boundary_and_never_guesses_pay
     assert b"QUJDRA==" in repaired and b"RUZHSA==" in repaired
 
 
+def test_multipart_rewrap_recovers_unlabelled_strict_base64_blocks() -> None:
+    text = base64.b64encode(b"Recovered text payload")
+    jpeg_payload = b"\xff\xd8" + b"\x00" * 512
+    jpeg = base64.b64encode(jpeg_payload)
+    source = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: multipart/related;\r\n\r\n"
+        + text
+        + b"\r\n\r\nContent-Disposition: inline; filename=\"image.jpg\"\r\n\r\n"
+        + jpeg
+        + b"\r\n"
+    )
+
+    plans = generate_eml_plans(source, parse_eml(source))
+
+    assert any(plan.name == "eml.rewrap_unlabelled_base64_parts" for plan in plans)
+    repaired = apply_patch_plan(source, plans[0])
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+    decoded = [part.get_payload(decode=True) for part in message.walk() if part.get("Content-Transfer-Encoding") == "base64"]
+    assert b"Recovered text payload" in decoded
+    assert jpeg_payload in decoded
+
+
+def test_multipart_rewrap_preserves_unverified_base64_remainder_as_partial_attachment() -> None:
+    text = base64.b64encode(b"Recovered text payload")
+    jpeg_payload = b"\xff\xd8" + bytes(range(256)) * 4
+    encoded = base64.b64encode(jpeg_payload)
+    lines = [encoded[index : index + 76] for index in range(0, len(encoded), 76)]
+    shortened_line = lines[9][:58]
+    damaged_payload = b"\r\n".join([*lines[:9], shortened_line, *lines[10:]])
+    raw_remainder = damaged_payload[len(b"\r\n".join(lines[:9])) + 2 :]
+    source = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: multipart/related;\r\n\r\n"
+        + text
+        + b"\r\n\r\nContent-Disposition: inline; filename=\"image.jpg\"\r\n\r\n"
+        + damaged_payload
+        + b"\r\n"
+    )
+
+    plan = next(plan for plan in generate_eml_plans(source, parse_eml(source)) if plan.name == "eml.rewrap_unlabelled_base64_parts")
+    repaired = apply_patch_plan(source, plan)
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+    partial_parts = [
+        part
+        for part in message.walk()
+        if part.get("X-Recovery-Status") == "partial" and part.get("Content-Transfer-Encoding") == "8bit"
+    ]
+
+    assert len(partial_parts) == 1
+    assert partial_parts[0].get_payload(decode=True) == raw_remainder
+    assert repaired.count(raw_remainder) == 1
+    assert partial_parts[0].get_filename() == "image.jpg.raw"
+
+
 def test_multipart_rewrap_preserves_mixed_body_segments_and_decoded_payloads() -> None:
     source = (
         b"From: a@test\r\n\r\n"
@@ -128,6 +183,31 @@ def test_truncated_content_type_reconstruction_never_guesses_base64_alphabet_byt
     source = b"From: a@test\r\nContent-Ty\r\n\r\nQUJD?A==\r\n"
 
     assert generate_eml_plans(source, parse_eml(source)) == ()
+
+
+def test_near_plain_content_type_value_is_repaired_without_reconstructing_base64_body(tmp_path: Path) -> None:
+    source = (
+        b"From: sender@example.test\r\n"
+        b"Content-Type: text/plaiharset=\"utf-8\"\r\n\r\n"
+        + b"QUJD" * 19
+        + b"\r\n"
+        + b"QUJD" * 18
+        + b"\r\n"
+        + b"QUJD" * 19
+        + b"\r\nQQ==\r\n"
+    )
+
+    plans = generate_eml_plans(source, parse_eml(source))
+
+    assert plans
+    assert plans[0].name == "eml.repair_content_type_value"
+    repaired = apply_patch_plan(source, plans[0])
+    output = tmp_path / "repaired-content-type.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
+    assert b'Content-Type: text/plain; charset="utf-8"\r\n' in repaired
+    assert validation.structural_score == 1.0
+    assert b"QUJD" * 18 in repaired
 
 
 @pytest.mark.parametrize(("source", "plan_name", "decoded_payload"), [
@@ -464,6 +544,28 @@ def test_merged_transfer_header_body_is_repaired_without_payload_guessing(tmp_pa
     assert repaired.count(b"QUJDRA==") == 1
     assert validation.loadable is True
     assert validation.metrics["defect_count"] == 0
+
+
+def test_premature_header_separator_and_merged_transfer_are_repaired_together(tmp_path):
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Message-ID: <example@test>\r\n"
+        b"\r\n"
+        b"Received: from relay.example.test\r\n"
+        b"Content-Type: text/plain\r\n"
+        b"Content-Transfer-Encoding: base64QUJDRA==\r\n"
+    )
+
+    plans = generate_eml_plans(damaged, parse_eml(damaged))
+    assert plans
+    repaired = apply_patch_plan(damaged, plans[0])
+    output = tmp_path / "combined.eml"
+    output.write_bytes(repaired)
+    validation = validate_eml(output)
+
+    assert b"Message-ID: <example@test>\r\nMIME-Version: 1.0\r\nReceived:" in repaired
+    assert b"Content-Transfer-Encoding: base64\r\n\r\nQUJDRA==" in repaired
+    assert validation.loadable is True
 
 
 def test_overlong_quoted_printable_lines_are_soft_wrapped_without_changing_text(tmp_path):

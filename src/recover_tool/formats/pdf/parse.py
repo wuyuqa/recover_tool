@@ -4,6 +4,7 @@ import base64
 import re
 import zlib
 from collections import Counter
+from typing import Callable
 
 from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType
 from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReal, PdfReference, PdfStream, PdfToken, PdfValue, PdfXrefEntry
@@ -652,9 +653,13 @@ def _resynchronize_orphan_objects(
     return tuple(accepted)
 
 
-def parse_pdf(data: bytes) -> PdfGraph:
+def parse_pdf(
+    data: bytes,
+    *,
+    tokenizer: Callable[[bytes], tuple[PdfToken, ...]] = tokenize_pdf,
+) -> PdfGraph:
     """Build a source-ranged object graph without relying on xref."""
-    tokens = tokenize_pdf(data)
+    tokens = tokenizer(data)
     objects: list[PdfObject] = []
     issues: list[DamageIssue] = []
     if len(tokens) >= _MAX_TOKENS and tokens and tokens[-1].end_offset < len(data):

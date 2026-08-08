@@ -1,206 +1,283 @@
 # Recover Tool 1.0
 
-离线受损文件识别、定位与修复工具。当前版本已经完成比赛三阶段主线：文件类型识别在训练集达到 100%，错误定位在训练集 JPEG/PDF/EML 三类达到 60/60 命中，训练门禁已通过。
+离线受损文件识别、错误定位与修复工具。当前支持 `JPEG`、`PDF`、`EML` 和 `UNKNOWN` 四类输出决策。
 
-## 当前版本
+## 当前状态（2026-08-03）
 
-- 工具版本：`1.0.0`
-- 本地 Git 标签：`v1.0.0`
-- 最新提交：`db61c0d feat: repair jpeg missing segment bytes`
-- 支持类型：`JPEG`、`PDF`、`EML`、`UNKNOWN`
-- 运行方式：纯离线、本地 CPU 优先
-- Python：`3.11.*`
+- 类型识别已经稳定：赛前训练数据集官方类型分 `100 / 100`
+- 当前官方总分：`484.2997648161676 / 800`
+  - `type_score = 100.0`
+  - `repair_score = 70.0`
+  - `content_score = 314.29976481616757 / 600`
+- 与 `reference` 字节完全一致：`18 / 60`
+- 成功产出恢复文件：`50 / 60`
+- 未产出样本：`03, 08, 22, 23, 41, 46, 50, 52, 53, 56`
+- 官方总分仍失败的样本：`03, 06, 08, 10, 16, 22, 23, 27, 31, 32, 33, 37, 39, 41, 42, 46, 50, 52, 53, 54, 55, 56`
 
-查看版本：
+结论很明确：第一阶段“类型识别”已经到位，当前短板在第二、三阶段，也就是“错误定位后的修复策略覆盖”和“修复结果与 reference 的保真度”。
+
+## 推荐运行方式
+
+当前仓库在本机已经验证通过的运行方式是：
+
+1. 使用 `conda` 环境 `py310`
+2. 不做 `pip install -e .`
+3. 直接从仓库根目录运行源码，并设置 `PYTHONPATH=src;.`
+
+原因：
+
+- `pyproject.toml` 当前声明 `requires-python = "==3.11.*"`
+- 但本机实际稳定跑通门禁和训练评估的环境是 `py310`
+- 因此在这个环境里执行 `pip install -e .` 会因为 Python 版本元数据检查失败
+
+推荐命令：
 
 ```powershell
+conda activate py310
+$env:PYTHONPATH = 'src;.'
 python -m recover_tool.cli --version
 ```
 
-如果 `recover-tool.exe` 所在目录已经加入 `PATH`，也可以使用：
+如果不想切换环境，也可以直接一条命令运行：
 
 ```powershell
-recover-tool --version
+$env:PYTHONPATH = 'src;.'
+conda run -n py310 python -m recover_tool.cli --version
 ```
 
-## 安装
-
-在项目根目录运行：
+如果你单独准备了 Python 3.11 环境，再考虑：
 
 ```powershell
-python -m pip install -r requirements.txt
 python -m pip install -e .
 ```
 
-开发和测试环境：
+## 快速开始
+
+下面所有命令默认都在仓库根目录执行。
+
+### 1. 只做类型识别与审计
 
 ```powershell
-python -m pip install -r requirements-dev.txt
+$env:PYTHONPATH = 'src;.'
+conda run -n py310 python -m recover_tool.cli inspect '.\赛前训练数据集\damaged\01_12'
 ```
 
-核心依赖已固定版本：
-
-- `Pillow==12.3.0`
-- `pypdf==6.14.2`
-- `pikepdf==10.11.0`
-- `pypdfium2==5.12.1`
-
-## 命令
-
-### 1. 检查单个文件
-
-只做文件类型识别和结构证据输出，不生成修复文件。
-
-```powershell
-python -m recover_tool.cli inspect "..\赛前训练数据集\damaged\01_12"
-```
-
-输出为一行 JSON，包含：
+输出是一行 JSON，包含：
 
 - `selected`：判定类型
 - `state`：判定状态
-- `scores`：各格式分数
-- `evidence`：正向证据
-- `conflicts`：反向证据
+- `scores`：各格式得分
+- `evidence` / `conflicts`：正反证据
 - `source_sha256`：输入文件哈希
 
-### 2. 修复单个文件
+### 2. 恢复单个文件
 
 ```powershell
-python -m recover_tool.cli repair "赛前训练数据集\damaged\01_12" --output ".artifacts\single-output"
+$env:PYTHONPATH = 'src;.'
+conda run -n py310 python -m recover_tool.cli repair '.\赛前训练数据集\damaged\01_12' --output '.artifacts\single-output'
 ```
 
 常用参数：
 
-- `--timeout <秒>`：单文件时间限制，默认 `60`
-- `--max-bytes <字节>`：最大输入大小，默认 `268435456`
-- `--max-candidates <数量>`：最大候选修复数量，默认 `3`
+- `--timeout`：单文件时限，默认 `300`；可按运行环境显式调整
+- `--max-bytes`：最大输入大小
+- `--max-candidates`：最大候选修复数，默认 `3`
 
 退出码：
 
-- `0`：生成了输出文件
-- `1`：未能生成可发布输出
+- `0`：生成了恢复文件
+- `1`：没有生成可发布输出
 
 ### 3. 批量处理目录
 
 ```powershell
-python -m recover_tool.cli batch "初赛数据集\damaged" --output ".artifacts\preliminary\recover" --audit ".artifacts\preliminary\audit"
+$env:PYTHONPATH = 'src;.'
+conda run -n py310 python -m recover_tool.cli batch '.\赛前训练数据集\damaged' --output '.artifacts\training-run\recover' --audit '.artifacts\training-run\audit'
 ```
 
 常用参数：
 
-- `--workers <数量>`：并发 worker 数，默认不超过 4
-- `--timeout <秒>`：单文件时间限制
-- `--batch-seconds <秒>`：整批时间限制，默认 `6600`
-- `--max-candidates <数量>`：每个文件最多验证的修复候选数
+- `--workers`：并行 worker 数
+- `--timeout`：单文件时限
+- `--batch-seconds`：整批时限
+- `--max-candidates`：每个文件最多验证的候选数
 
-输出目录会按判定类型生成 `.jpg`、`.pdf` 或 `.eml` 文件。审计目录会生成对应 `.audit.json`，用于追踪检测证据、错误定位、候选方案、最终选择和警告。
+输出目录会根据最终判定类型生成 `.jpg`、`.pdf`、`.eml` 文件；审计目录会生成对应 `.audit.json`。
 
-## 算法边界
+## 赛前训练数据集评估
 
-运行时代码只使用输入文件自身字节和解析得到的格式结构。工具不会使用文件名、路径、样本编号、训练标签、参考答案、哈希映射、数据集顺序或难度字段来决定类型、定位或修复策略。
-
-训练集 reference 只用于评估，不进入运行时代码。仓库里有运行时隔离测试，防止 `recover_tool.evaluation` 被运行时模块导入。
-
-## 类型识别
-
-类型识别采用格式内部证据融合：
-
-- JPEG：SOI/EOI、APP 标识、DQT/DHT/SOF/SOS 拓扑、扫描结构等。
-- PDF：header/EOF、间接对象、引用图、stream/endstream、xref/trailer/startxref 等。
-- EML：RFC 头块、身份头簇、MIME 头、boundary、transfer-encoding 结构等。
-- UNKNOWN：当三类格式证据不足或存在强冲突时保守拒判。
-
-当前训练集结果：
-
-- 已知类型召回：`60/60`
-- UNKNOWN 负样本误报：`0`
-
-## 错误定位
-
-定位输出统一为 `DamageIssue`：
-
-- `offset` / `end_offset`：问题所在字节范围
-- `precision`：`exact` 或 `bounded`
-- `category`：问题类型
-- `evidence`：定位证据
-- `strategies`：可考虑的处理策略
-
-当前 1.0 已覆盖的主要定位逻辑：
-
-- JPEG：缺 SOI/EOI、段长度异常、表引用异常、scan selector 异常、有界熵解码失败。
-- PDF：xref/startxref、对象图、stream/flate 解码、结构缺失等。
-- EML：header/body separator 异常、MIME 头缺失、boundary 证据、声明编码解码失败、Base64/QP 物理行异常、编码正文缺声明等。
-
-训练集定位评估：
-
-- `EML: 20/20`
-- `JPEG: 20/20`
-- `PDF: 20/20`
-
-## 修复现状
-
-1.0 版本已经覆盖比赛门禁所需的主要修复能力，当前策略偏保守：
-
-- 可以保留原始字节时优先保留。
-- JPEG 修复避免对幸存熵编码数据做有损重编码。
-- 无独立结构证据时不强行合成内容。
-- 不为训练样本写特殊分支。
-
-当前训练结果：
-
-- 已知类型召回：`60/60`
-- UNKNOWN 负样本误报：`0`
-- 训练门禁：`passed`
-
-目前没有必须继续完成的硬性任务；如果继续打磨，优先级通常是：
-
-- 提升 easy/medium 样本的可打开率和结构修复率。
-- 强化 JPEG hard repair 的封装提取和 DHT/RST 辅助恢复。
-- 强化 PDF 交叉引用、尾部结构和 stream 修复。
-- 强化 EML MIME 结构重建和正文编码修复。
-
-## 验证
-
-运行全量测试：
+### 官方评分门禁
 
 ```powershell
-python -m pytest -q --timeout=120
+$env:PYTHONPATH = 'src;.'
+conda run -n py310 python -m recover_tool.evaluation.gate --root '.\赛前训练数据集' --report '.artifacts\training-gate-current.json'
 ```
 
-编译检查：
+最新报告文件：
+
+- `.artifacts/training-gate-current.json`
+
+### P0 开发门禁（official-style）
 
 ```powershell
-python -m compileall -q src tests
+$env:PYTHONPATH = 'src;.'
+conda run -n py310 python -m recover_tool.evaluation.gate --root '.\赛前训练数据集' --report '.\.artifacts\p0-gate.json'
 ```
 
-训练门禁：
+`.artifacts/p0-gate.json` 是仅供开发使用的本地报告，主要字段如下：
+
+- `passed`：全部开发门禁是否同时满足。
+- `counts`：训练、合成留出、负样本和难度分组的样本数量。
+- `metrics`：识别召回、误报、修复结构率、名称随机化和运行时隔离等度量。
+- `official_scores`：类型、修复、文本、图像、内容和技术总分字段。
+- `gates`：每项门禁的通过状态与失败样本列表。
+- `files`：每个输入的检测、恢复和内容评估明细。
+- `threshold_config` / `calibration`：本次评估使用的判定阈值和开发校准配置。
+
+`reference` 仅可用于开发评估；正式运行目录不得包含 `reference`，运行时恢复流程也不得读取它。
+
+### 与 reference 做输出对照
 
 ```powershell
-python -m recover_tool.evaluation.gate --root "赛前训练数据集" --report ".artifacts\training-gate.json"
+$env:PYTHONPATH = 'src;.'
+conda run -n py310 python .artifacts/compare_training_outputs.py
 ```
 
-说明：训练门禁使用 reference 做评估，只能用于本地测量；运行时工具不依赖 reference。
+最新对照摘要：
 
-## 目录结构
+- `.artifacts/training-compare-current/summary.json`
+
+## 当前已知问题
+
+### 1. EML 修复仍然偏保守
+
+这是当前最大的扣分来源。
+
+现象：
+
+- 有些样本只生成 `source_passthrough`
+- 有些样本虽然能打开，但损坏头部被保留成正文
+- 结果是“结构可读，但与 reference 差很多”
+
+典型问题类型：
+
+- `eml.missing_header_body_separator`
+- `eml.header_run_after_separator`
+- `eml.unlabelled_encoded_body`
+- `eml.base64_content_gap`
+
+根因：
+
+- 当前策略更偏向“保留原始字节、避免误修”
+- 对损坏 `Content-Type` / `Content-Transfer-Encoding` / MIME 分隔边界的重建还不够强
+
+### 2. PDF hard 样本经常没有候选输出
+
+现象：
+
+- 类型识别正确
+- 但 `candidate_count = 0`
+- 最终没有恢复文件
+
+典型问题类型：
+
+- `missing_xref`
+- `missing_catalog`
+- `unmatched_stream`
+- `impossible_object`
+
+根因：
+
+- 当前 `canonical_pdf_reconstruction` 依赖可解析的页对象图
+- 一旦对象图、页树、目录结构缺失过多，就直接放弃生成候选
+
+### 3. JPEG hard 样本覆盖不够
+
+现象：
+
+- 简单和中等样本效果还可以
+- 困难样本遇到复杂段长错位、缺表、段内破损时经常没有候选
+
+典型问题类型：
+
+- `jpeg.segment_length_mismatch`
+- `jpeg.missing_huffman_table_reference`
+
+根因：
+
+- 当前候选生成主要覆盖：
+  - SOI/EOI 精确补齐
+  - 少量缺失字节插入
+  - 一部分可推断的段长度修复
+- 对更深层的段同步、表恢复、熵段保真封装还不够
+
+## 当前优先级
+
+如果继续朝“训练集 100%”推进，优先顺序应该是：
+
+1. 先补 EML 修复
+2. 再补 JPEG hard repair
+3. 最后补 PDF hard reconstruction
+
+原因：
+
+- 当前失败样本里 `EML` 最多
+- JPEG/PDF 的 hard 样本更多是“无候选”，需要新增策略
+- EML 则是“有些能打开但离 reference 很远”，修复收益会更直接
+
+## 运行时约束
+
+工具运行时只允许依赖：
+
+- 输入文件本身的字节
+- 由输入字节解析得到的内部结构
+
+工具不会在运行时使用：
+
+- 文件名
+- 路径
+- 样本编号
+- 训练集标签
+- `reference`
+- 哈希映射
+- 数据集顺序
+- 人工硬编码答案
+
+`reference` 仅用于本地评估，不进入恢复主流程。
+
+## 已验证的回归检查
+
+```powershell
+$env:PYTHONPATH = 'src;.'
+conda run -n py310 python -m pytest tests/integration/test_training_dataset.py -q
+```
+
+当前结果：
+
+- `6 passed`
+
+注意：这个集成测试只说明评估脚本和基本门禁逻辑可运行，不等于官方总分已经通过。
+
+## 项目结构
 
 ```text
 src/recover_tool/
-  cli.py                 命令行入口
-  pipeline.py            检测、定位、候选生成、验证和发布流程
-  core/                  数据模型、补丁、审计、候选排序、IO
-  detection/             多格式证据融合和阈值配置
-  formats/jpeg/          JPEG 检测、解析、定位、修复、验证
-  formats/pdf/           PDF 检测、解析、定位、修复、验证
-  formats/eml/           EML 检测、解析、定位、修复、验证
-  evaluation/            训练集评估与门禁，仅评估使用
-tests/                   单元、格式和集成测试
-docs/                    设计、计划、benchmark 记录
+  cli.py
+  pipeline.py
+  core/
+  detection/
+  formats/jpeg/
+  formats/pdf/
+  formats/eml/
+  evaluation/
+tests/
+docs/
+.artifacts/
 ```
 
 ## 注意事项
 
-- 输入文件不会被原地修改。
-- 输出文件使用原子发布逻辑，避免覆盖输入或已存在文件。
-- 批处理输出名来自输入 stem 的安全化结果和最终类型扩展名，不参与类型判定。
-- `.artifacts/`、`.worktrees/`、缓存和构建产物已被 `.gitignore` 排除。
+- 不会原地修改输入文件
+- 输出发布走原子写入
+- `.audit.json` 是调试和审计核心文件，排查问题优先看它
+- 当前 README 反映的是 2026-08-03 这轮实测状态，不是目标状态

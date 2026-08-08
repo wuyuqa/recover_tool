@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from collections import deque
 from hashlib import sha256
+from io import BytesIO
+import zlib
+import base64
+
+from PIL import Image
 
 from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, RecoveredText
 from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
@@ -24,6 +29,43 @@ _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _MAX_CONTENT_NESTING = 64
 _MAX_WARNING_XOBJECTS = 4096
 _SUPPORTED_CONTENT_FILTERS = frozenset({b"ASCII85Decode", b"FlateDecode"})
+
+
+def _decode_pdf_image(
+    payload: bytes,
+    *,
+    width: int,
+    height: int,
+    bits: int,
+    colorspace: bytes | None,
+    filters: tuple[bytes, ...],
+) -> tuple[bytes, str] | None:
+    """Decode a bounded PDF image stream into a portable PNG/JPEG payload."""
+    if width <= 0 or height <= 0 or width * height > 32_000_000 or bits != 8:
+        return None
+    if (not filters or filters[-1:] == (b"DCTDecode",)) and payload.startswith(b"\xff\xd8") and payload.endswith(b"\xff\xd9"):
+        return (payload, "image/jpeg") if payload.startswith(b"\xff\xd8") else None
+    if filters not in {(), (b"FlateDecode",)}:
+        return None
+    try:
+        raw = zlib.decompress(payload) if filters == (b"FlateDecode",) else payload
+    except zlib.error:
+        return None
+    mode = {b"DeviceRGB": "RGB", b"DeviceGray": "L", b"DeviceCMYK": "CMYK"}.get(colorspace)
+    if mode is None:
+        return None
+    channels = len(mode)
+    if len(raw) != width * height * channels:
+        return None
+    try:
+        image = Image.frombytes(mode, (width, height), raw)
+        if mode == "CMYK":
+            image = image.convert("RGB")
+        output = BytesIO()
+        image.save(output, format="PNG")
+        return output.getvalue(), "image/png"
+    except (OSError, ValueError):
+        return None
 
 
 def _eligible_pages(
@@ -82,7 +124,10 @@ def _inspect_image_warning(
     if stream is None or not stream.valid:
         warnings.append("ambiguous_image_stream")
         return False
-    elif stream.filters not in {(), (b"DCTDecode",)}:
+    elif not (
+        stream.filters in {(), (b"FlateDecode",)}
+        or stream.filters[-1:] == (b"DCTDecode",)
+    ):
         warnings.append("unsupported_image_filter")
         return False
     return True
@@ -442,14 +487,31 @@ def _extract_images(
         ):
             warnings.append("ambiguous_image_stream")
             continue
-        if stream.filters not in {(), (b"DCTDecode",)}:
-            warnings.append("unsupported_image_filter")
-            continue
         payload = data[stream.data_offset : stream.data_end_offset]
-        if not (payload.startswith(b"\xff\xd8") and payload.endswith(b"\xff\xd9")):
-            warnings.append("invalid_jpeg_stream")
+        if stream.filters and stream.filters[-1:] == (b"DCTDecode",) and stream.decoded is not None:
+            payload = stream.decoded
+        elif stream.filters == (b"ASCII85Decode", b"DCTDecode"):
+            try:
+                payload = base64.a85decode(payload.strip(), adobe=True)
+            except (ValueError, base64.binascii.Error):
+                payload = b""
+        dictionary = dict(image.dictionary)
+        colorspace = dictionary.get(b"ColorSpace")
+        if isinstance(colorspace, tuple):
+            colorspace = colorspace[0] if colorspace else None
+        result = _decode_pdf_image(
+            payload,
+            width=int(dictionary[b"Width"]),
+            height=int(dictionary[b"Height"]),
+            bits=int(dictionary.get(b"BitsPerComponent", 8)),
+            colorspace=colorspace if isinstance(colorspace, bytes) else None,
+            filters=(b"DCTDecode",) if stream.filters and stream.filters[-1:] == (b"DCTDecode",) else stream.filters,
+        )
+        if result is None:
+            warnings.append("invalid_jpeg_stream" if stream.filters == (b"DCTDecode",) else "invalid_image_stream")
             continue
-        if not validate_jpeg_bytes(payload).loadable:
+        payload, media_type = result
+        if media_type == "image/jpeg" and not validate_jpeg_bytes(payload).loadable:
             warnings.append("invalid_jpeg_stream")
             continue
         digest = sha256(payload).digest()
@@ -467,7 +529,7 @@ def _extract_images(
             RecoveredArtifact(
                 "image",
                 payload,
-                "image/jpeg",
+                media_type,
                 ((stream.data_offset, stream.data_end_offset),),
             )
         )

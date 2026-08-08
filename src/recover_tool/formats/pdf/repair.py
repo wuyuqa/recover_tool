@@ -12,6 +12,7 @@ from recover_tool.core.model import (
     PatchPlan,
 )
 from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfReal, PdfToken, PdfValue
+from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.serialize import (
     CanonicalObject,
     canonical_object_from_source,
@@ -19,6 +20,7 @@ from recover_tool.formats.pdf.serialize import (
     serialize_dictionary,
     valid_classic_object_key,
 )
+from recover_tool.formats.pdf.tokenize import tokenize_pdf_relaxed
 _MAX_DIAGNOSTIC_ISSUES = 64
 _MAX_DEPENDENCIES = 4096
 _MAX_CONTENT_STREAM_BYTES = 1_048_576
@@ -742,7 +744,7 @@ def _source_preservation(graph: PdfGraph, selected: tuple[CanonicalObject, ...])
     return min(1.0, numerator / denominator) if denominator else 0.0
 
 
-def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
+def _generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     plans: list[PatchPlan] = []
     header_plan = _reportlab_header_repair(data)
     if header_plan is not None:
@@ -901,4 +903,14 @@ def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
             source_preservation=preservation,
         ),
     )
+    return tuple(plans)
+
+
+def generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
+    """Offer strict and independently verifiable joined-marker reconstructions."""
+    plans = list(_generate_pdf_plans(data, graph))
+    relaxed = parse_pdf(data, tokenizer=tokenize_pdf_relaxed)
+    for plan in _generate_pdf_plans(data, relaxed):
+        if plan not in plans:
+            plans.append(plan)
     return tuple(plans)

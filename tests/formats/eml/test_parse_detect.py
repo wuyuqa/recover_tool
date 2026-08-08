@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from hypothesis import given, strategies as st
+import pytest
 
 from recover_tool.core.model import FileType
 from recover_tool.formats.eml import parse as eml_parse
@@ -35,12 +36,125 @@ def test_identity_header_cluster_identifies_missing_separator_eml():
     assert any(item.code == "eml.identity_header_cluster" for item in evidence.evidence)
 
 
+def test_body_only_eml_with_rtf_like_payload_remains_detectable():
+    data = (
+        b"   NR   +/-  \r\n"
+        b"\\par E165   Grants Receivable  1539 12   NR   +    \r\n"
+        b"\\par E166   Receivables Due from Officers  1551 12   NR   +    \r\n"
+    )
+
+    evidence = detect_eml(data)
+
+    assert evidence.score >= 0.70
+    assert any(item.code == "eml.body_text_bytes" for item in evidence.evidence)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"   NR   +/-  \r\n"
+        + b"\\par E165   Grants Receivable  1539 12   NR   +    \r\n" * 40,
+        b"f1\\adeflang1025\\ansi\\ansicpg1252\\uc1\\adeff31507\\deff0\\stshfdbch31506\\stshfloch31506\r\n"
+        + b"\\par body record\r\n" * 111,
+    ],
+)
+def test_long_body_only_record_payloads_stay_below_confident_eml(data: bytes):
+    evidence = detect_eml(data)
+
+    assert evidence.score < 0.35
+    assert not any(item.code == "eml.body_text_bytes" for item in evidence.evidence)
+
+
+def test_generic_long_plain_text_does_not_become_confident_eml():
+    evidence = detect_eml(
+        b"This is ordinary prose with enough words to exceed the decoded text threshold, "
+        b"but it has no surviving mail structure or RTF-like records."
+    )
+
+    assert evidence.score < 0.70
+    assert not any(item.code == "eml.body_text_bytes" for item in evidence.evidence)
+
+
+def test_single_subject_header_with_plain_prose_does_not_become_confident_eml():
+    data = b"Subject: personal notes\n\n" + b"Ordinary prose without MIME semantics. " * 4
+
+    evidence = detect_eml(data)
+
+    assert evidence.score < 0.70
+    assert not any(item.code == "eml.body_text_bytes" for item in evidence.evidence)
+
+
+def test_multiple_generic_headers_with_plain_prose_do_not_become_confident_eml():
+    data = (
+        b"Title: weekly notes\n"
+        b"Author: someone\n\n"
+        b"Ordinary prose without mail semantics. " * 4
+    )
+
+    evidence = detect_eml(data)
+
+    assert evidence.score < 0.70
+    assert not any(item.code == "eml.body_text_bytes" for item in evidence.evidence)
+
+
+def test_mime_labeled_plain_prose_does_not_become_confident_eml():
+    data = b"Content-Type: text/plain\n\n" + b"ordinary prose " * 5
+
+    evidence = detect_eml(data)
+
+    assert evidence.score < 0.70
+    assert not any(item.code == "eml.body_text_bytes" for item in evidence.evidence)
+
+
+def test_structured_mime_identity_header_with_96_byte_body_restores_confidence():
+    body = b"Ordinary message body. " * 4 + b"Text"
+    data = (
+        b"From: sender@example.test\n"
+        b"Content-Type: text/plain\n"
+        b"\n"
+        + body
+    )
+
+    evidence = detect_eml(data)
+
+    assert evidence.score >= 0.70
+    assert any(item.code == "eml.body_text_bytes" for item in evidence.evidence)
+    assert any(item.code == "eml.roundtrip_integrity" for item in evidence.evidence)
+
+
 def test_missing_header_body_separator_is_diagnosed():
     data = multipart_eml().replace(b"\r\n\r\n", b"", 1)
 
     structure = parse_eml(data)
 
     assert "eml.missing_header_body_separator" in {issue.category for issue in structure.issues}
+
+
+def test_hyphenated_boundary_token_is_not_mistaken_for_a_merged_delimiter():
+    source = (
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=----=_Part_test\r\n\r\n"
+        b"------=_Part_test\r\nContent-Type: text/plain\r\n\r\nbody\r\n"
+        b"------=_Part_test--\r\n"
+    )
+
+    structure = parse_eml(source)
+
+    assert not any(issue.category == "eml.missing_header_body_separator" for issue in structure.issues)
+
+
+def test_boundary_delimiter_merged_after_a_quoted_boundary_is_diagnosed():
+    source = (
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=\"----=_Part_test\"------=_Part_test\r\n"
+        b"Content-Type: text/plain\r\n\r\nbody\r\n"
+        b"------=_Part_test--\r\n"
+    )
+
+    structure = parse_eml(source)
+
+    assert any(issue.category == "eml.missing_header_body_separator" for issue in structure.issues)
+
 
 def test_virtual_header_interpretation_detects_premature_separator() -> None:
     source = b"From: a@test\r\n\r\nReceived: by relay\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\n"
@@ -57,7 +171,6 @@ def test_virtual_header_interpretation_rejects_colon_in_normal_body() -> None:
     source = b"From: a@test\r\n\r\nNote: a heading in ordinary prose\r\nstill ordinary prose\r\n"
 
     assert len(header_interpretations(source)) == 1
-
 
 
 def test_header_offsets_and_source_bytes_are_preserved():
@@ -134,8 +247,6 @@ def test_declared_charset_failure_is_diagnosed_after_fallback():
 
     assert part.decoded_text == "hello\n"
     assert any(issue.category == "eml.display_decode" for issue in parse_eml(data).issues)
-
-
 def test_boundary_markers_are_indexed_once_for_many_parts(monkeypatch):
     data = (
         b"Content-Type: multipart/mixed; boundary=x\n\n"

@@ -47,7 +47,7 @@ class DiagnosticAdapter(Protocol):
     def build_candidates(self, data: bytes) -> tuple[tuple[PatchPlan, bytes], ...]:
         raise NotImplementedError
 
-    def validate_candidate(self, path: Path) -> ValidationResult:
+    def validate_candidate(self, path: Path, plan: PatchPlan) -> ValidationResult:
         raise NotImplementedError
 
 
@@ -234,14 +234,14 @@ def escalate_detection(
                 conflicts.append(_diagnostic_conflict(file_type, "source", "source_validation_invalid"))
             else:
                 source_yield = source_validation.content_yield
-            for candidate_index, (_, candidate_data) in enumerate(built_candidates):
+            for candidate_index, (candidate_plan, candidate_data) in enumerate(built_candidates):
                 if monotonic() >= adapter_deadline:
                     conflicts.append(_diagnostic_conflict(file_type, "budget", "diagnostic_budget_exhausted"))
                     break
                 candidate_path = root / f"candidate-{adapter_index}-{candidate_index}"
                 try:
                     candidate_path.write_bytes(candidate_data)
-                    candidate_validation = adapter.validate_candidate(candidate_path)
+                    candidate_validation = adapter.validate_candidate(candidate_path, candidate_plan)
                 except Exception as error:
                     conflicts.append(
                         _diagnostic_conflict(

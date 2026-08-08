@@ -24,6 +24,11 @@ from tests.builders.jpeg import baseline_jpeg
 from tests.builders.pdf import minimal_pdf
 
 
+def test_default_recovery_budget_allows_deep_content_recovery() -> None:
+    """The normal CLI path must not cut off a valid long-running recovery."""
+    assert RecoveryConfig().per_file_seconds >= 300.0
+
+
 def _damaged_jpeg() -> bytes:
     return baseline_jpeg(size=(16, 16), color=(10, 20, 30))[2:-2]
 
@@ -131,8 +136,8 @@ def test_cli_reports_formal_version(capsys: pytest.CaptureFixture[str]):
         main(["--version"])
 
     assert exit_info.value.code == 0
-    assert __version__ == "1.0.0"
-    assert capsys.readouterr().out.strip() == "recover-tool 1.0.0"
+    assert __version__ == "3.0.0"
+    assert capsys.readouterr().out.strip() == "recover-tool 3.0.0"
 
 
 def test_random_filename_does_not_change_detection_or_repair(tmp_path: Path):
@@ -214,8 +219,6 @@ def test_pipeline_publishes_eml_text_and_jpeg_artifacts(tmp_path: Path) -> None:
     audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
     assert audit["artifacts"][0]["kind"] == "text"
     assert audit["artifacts"][1]["source_ranges"]
-
-
 def test_pipeline_merges_text_unlocked_by_selected_eml_repair_with_source_provenance(
     tmp_path: Path,
 ) -> None:
@@ -748,6 +751,15 @@ def test_zero_budget_audit_retains_source_metadata_and_detection(tmp_path: Path)
     assert "per_file_deadline_exceeded" in audit["warnings"]
 
 
+def test_zero_budget_audit_exposes_stage1_and_final_detection(tmp_path: Path):
+    source = tmp_path / "source"
+    source.write_bytes(baseline_jpeg()[2:])
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=0.0))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert audit["detection_stage1"]["selected"] == "JPEG"
+    assert audit["detection"]["state"] == "final_unknown"
 
 
 def test_escalated_final_unknown_audit_retains_diagnostics_and_candidates(tmp_path: Path):
@@ -928,6 +940,7 @@ def test_audit_uses_stable_candidate_names_not_random_temporary_paths(tmp_path: 
     assert "recover-tool-" not in audit_text
     assert '"output_path":"candidate-0.jpg"' in audit_text
 
+
 def test_jpeg_topology_audit_records_plan_evidence(tmp_path: Path):
     from tests.evaluation.test_runtime_isolation import _delete_segments, _with_exif_dimensions
 
@@ -965,7 +978,6 @@ def test_jpeg_topology_audit_records_plan_evidence(tmp_path: Path):
         for assumption in candidate["plan"]["assumptions"]
     )
     assert audit["selected"]["plan"]["assumptions"] == topology_candidates[0]["plan"]["assumptions"]
-
 
 
 def test_temporary_cleanup_failure_is_retained_as_an_audit_warning(

@@ -110,7 +110,55 @@ def _valid_top_level_continuation(data: bytes, offset: int, depth: int) -> bool:
     return limit == len(data) and tokenization_complete
 
 
-def _fallback_endstream(data: bytes, payload_start: int, depth: int) -> tuple[int, int] | None:
+def _has_verified_object_prefix(
+    data: bytes,
+    offset: int,
+    depth: int,
+) -> bool:
+    """Confirm two adjacent dictionary objects without trusting a damaged tail."""
+    limit = min(len(data), offset + _MAX_CONTINUATION_SCAN)
+    previous_number: int | None = None
+    for _ in range(2):
+        offset = _skip_space_and_comments(data, offset)
+        tokens = _tokenize_pdf(data[offset:limit], depth + 1)
+        if len(tokens) < 5:
+            return False
+        if (
+            tokens[0].kind != "INTEGER"
+            or tokens[1].kind != "INTEGER"
+            or tokens[2].value != b"obj"
+            or tokens[3].kind != "DICT_START"
+        ):
+            return False
+        number = int(tokens[0].value)
+        if previous_number is not None and number != previous_number + 1:
+            return False
+        nesting = 0
+        dictionary_end = None
+        for index, token in enumerate(tokens[3:], start=3):
+            if token.kind == "DICT_START":
+                nesting += 1
+            elif token.kind == "DICT_END":
+                nesting -= 1
+                if nesting == 0:
+                    dictionary_end = index
+                    break
+        if dictionary_end is None or dictionary_end + 1 >= len(tokens):
+            return False
+        endobj = tokens[dictionary_end + 1]
+        if endobj.value != b"endobj":
+            return False
+        offset += endobj.end_offset
+        previous_number = number
+    return True
+
+
+def _fallback_endstream(
+    data: bytes,
+    payload_start: int,
+    depth: int,
+    allow_joined_marker: bool,
+) -> tuple[int, int] | None:
     limit = min(len(data), payload_start + _MAX_STREAM_FALLBACK_SCAN)
     cursor = payload_start
     accepted: list[tuple[int, int]] = []
@@ -119,13 +167,17 @@ def _fallback_endstream(data: bytes, payload_start: int, depth: int) -> tuple[in
         if marker < 0:
             return accepted[0] if limit == len(data) and len(accepted) == 1 else None
         marker_end = marker + 9
-        if marker < payload_start or data[marker - 1] not in (0x0A, 0x0D) or not _is_boundary(data, marker_end):
+        line_delimited = marker > payload_start and data[marker - 1] in (0x0A, 0x0D)
+        if marker < payload_start or not _is_boundary(data, marker_end) or (not line_delimited and not allow_joined_marker):
             cursor = marker_end
             continue
         probe = _skip_space_and_comments(data, marker_end)
         if data.startswith(b"endobj", probe) and _is_boundary(data, probe + 6):
             continuation = probe + 6
-            if _valid_top_level_continuation(data, continuation, depth):
+            verified_prefix = _has_verified_object_prefix(data, continuation, depth)
+            if not line_delimited and verified_prefix:
+                return marker, marker_end
+            if line_delimited and _valid_top_level_continuation(data, continuation, depth):
                 accepted.append((marker, marker_end))
                 if len(accepted) > 1:
                     return None
@@ -177,7 +229,11 @@ def _direct_length(tokens: list[PdfToken]) -> int | None:
     return None
 
 
-def _tokenize_pdf(data: bytes, continuation_depth: int) -> tuple[PdfToken, ...]:
+def _tokenize_pdf(
+    data: bytes,
+    continuation_depth: int,
+    allow_joined_marker: bool = False,
+) -> tuple[PdfToken, ...]:
     tokens: list[PdfToken] = []
     offset = 0
     while offset < len(data) and len(tokens) < _MAX_TOKENS:
@@ -245,7 +301,12 @@ def _tokenize_pdf(data: bytes, continuation_depth: int) -> tuple[PdfToken, ...]:
         length = _direct_length(tokens)
         boundary = _endstream_at(data, payload_start + length) if length is not None and payload_start + length <= len(data) else None
         if boundary is None:
-            boundary = _fallback_endstream(data, payload_start, continuation_depth)
+            boundary = _fallback_endstream(
+                data,
+                payload_start,
+                continuation_depth,
+                allow_joined_marker,
+            )
         if boundary is None:
             tokens.append(PdfToken("STREAM_DATA", data[payload_start:], payload_start, len(data)))
             break
@@ -266,6 +327,11 @@ def _tokenize_pdf(data: bytes, continuation_depth: int) -> tuple[PdfToken, ...]:
 def tokenize_pdf(data: bytes) -> tuple[PdfToken, ...]:
     """Tokenize PDF syntax while treating stream payloads as opaque bytes."""
     return _tokenize_pdf(data, 0)
+
+
+def tokenize_pdf_relaxed(data: bytes) -> tuple[PdfToken, ...]:
+    """Tokenize with a separately verifiable recovery for a joined endstream marker."""
+    return _tokenize_pdf(data, 0, allow_joined_marker=True)
 
 
 def _tokenize_pdf_window(data: bytes, start: int, end: int) -> tuple[PdfToken, ...]:

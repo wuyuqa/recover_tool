@@ -104,6 +104,17 @@ def rank_candidates(
                 -(not candidate.validation.warnings),
                 -_semantic_gain(source_validation, candidate.validation),
                 -max(0.0, _issue_count(source_validation) - _issue_count(candidate.validation)),
+                # A JPEG prefix candidate earns this evidence only after its
+                # first-pass progressive AC scans complete in the coefficient
+                # domain. Prefer it to a longer image known to cross an
+                # unverified entropy-table boundary.
+                -_metric(candidate.validation, "verified_progressive_prefix"),
+                -_metric(candidate.validation, "entropy_preservation"),
+                -_metric(candidate.validation, "coefficient_coverage"),
+                -_metric(candidate.validation, "pixel_confidence"),
+                -_metric(candidate.validation, "image_payload_bytes"),
+                -_metric(candidate.validation, "text_payload_bytes"),
+                -_metric(candidate.validation, "semantic_payload_bytes"),
                 -candidate.validation.structural_score,
                 -candidate.plan.source_preservation,
                 len(candidate.plan.assumptions),

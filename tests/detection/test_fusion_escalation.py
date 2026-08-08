@@ -130,9 +130,10 @@ class FakeAdapter:
         self.calls.append("build")
         return self._candidates
 
-    def validate_candidate(self, path: Path) -> ValidationResult:
+    def validate_candidate(self, path: Path, candidate_plan: PatchPlan) -> ValidationResult:
         self.calls.append("candidate")
         assert path.read_bytes() == b"repaired"
+        assert candidate_plan is self._candidates[0][0]
         return self._candidate_validation
 
 
@@ -269,3 +270,9 @@ def test_rank_candidates_does_not_let_unloadable_source_yield_block_repair():
     ranked = rank_candidates(source, (repaired,))
 
     assert [item.plan.name for item in ranked] == ["repaired"]
+def test_rank_candidates_prefers_higher_entropy_fidelity():
+    from pathlib import Path
+    source = ValidationResult(True, 1.0, 1.0, (), {"semantic_payload_bytes": 1})
+    low = CandidateResult(plan("low"), Path("low"), ValidationResult(True, 1.0, 1.0, (), {"semantic_payload_bytes": 2, "entropy_preservation": 0.1}), 0)
+    high = CandidateResult(plan("high"), Path("high"), ValidationResult(True, 1.0, 1.0, (), {"semantic_payload_bytes": 2, "entropy_preservation": 0.9}), 0)
+    assert rank_candidates(source, (low, high))[0].plan.name == "high"

@@ -294,8 +294,14 @@ def parse_eml(data: bytes) -> EmlStructure:
     root = _part(data, 0, len(data), issues, markers, [_MAX_PARTS - 1])
     content_type = _header_value(headers, b"content-type")
     declared = _boundary_from_content_type(content_type)
-    if content_type is not None and b"boundary=" in content_type.lower() and b"--" in content_type:
-        issues.append(_issue("eml.missing_header_body_separator", 0, body_offset, "boundary delimiter was merged into Content-Type header"))
+    if content_type is not None and b"boundary=" in content_type.lower():
+        boundary_parameter = content_type.lower().find(b"boundary=")
+        merged_delimiter = any(
+            content_type.find(b"--" + token, boundary_parameter + len(b"boundary=")) >= 0
+            for token in markers
+        )
+        if merged_delimiter:
+            issues.append(_issue("eml.missing_header_body_separator", 0, body_offset, "boundary delimiter was merged into Content-Type header"))
     if len(issues) > _MAX_ISSUES:
         issues = issues[:_MAX_ISSUES]
     return EmlStructure(data, len(data), headers, body_offset, (root,), boundaries, closed, tuple(issues))

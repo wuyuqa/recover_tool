@@ -387,7 +387,10 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
             recovery = recover_one(
                 pair.damaged_path,
                 output_dir,
-                RecoveryConfig(per_file_seconds=90.0, threshold_config=thresholds),
+                # Gate scoring must observe the same deep recovery candidates
+                # that the normal tool can publish; a 90-second cutoff loses
+                # valid progressive JPEG recoveries before ranking completes.
+                RecoveryConfig(per_file_seconds=300.0, threshold_config=thresholds),
             )
             if recovery.output_path is not None:
                 candidate_path = recovery.output_path
@@ -470,6 +473,7 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
                         "jpeg_container_pixel_rate": container_pixel_rate,
                     },
                     "official": {
+                        "scoring_model": "weighted_content_score_v1",
                         "type_correct": correct,
                         "type_score": type_score,
                         "repair_success": repair_success,

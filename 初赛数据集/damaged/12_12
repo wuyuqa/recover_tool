@@ -1,0 +1,212 @@
+   NR   +/-  
+\par E165   Grants Receivable                1539 12   NR   +    
+\par E166   Receivables Due from Officers    1551 12   NR   +    
+\par E167   Other Notes & Loans Receivable   1563 12   NR   +/-  
+\par E168   Inventories Col A                1575 12   NR   +    
+\par E169   Inventories Col B                1587 12   NR   +    
+\par E170   Prepaid Expenses                 1599 12   NR   +    
+\par E171   Investments-Securities--Col A    1611 12   NR   +    
+\par E172   Investments-Securities--Col B    1623 12   NR   +    
+\par E173   Investments-Land, Bldngs, Equip  1635 12   NR   +    
+\par E174   Investments-Other                1647 12   NR   +    
+\par E175   L&, Building & Equip.            1659 12   NR   +    
+\par E176   Other Assets                     1671 12   NR   +/-  
+\par E177   Total Assets-Col A               1683 12   NR   +    
+\par E178   Total Assets-Col B               1695 12   NR   +    
+\par E179   Accounts Payable                 1707 12   NR   +    
+\par E180   Grants Payable                   1719 12   NR   +    
+\par E181   Revenue Dsgntd for Future Prds   1731 12   NR   +    
+\par E182   Loans from Officers, etc.        1743 12   NR   +    
+\par E183   Mortgages & Other Notes Payable  1755 12   NR   +    
+\par E184   Other Liabilities                1767 12   NR   +/-  
+\par E185   Total Liabilities--Col A         1779 12   NR   +    
+\par E186   Total Liabilities--Col B         1791 12   NR   +    
+\par E194   Total Fund Bal Net Worth--A      1803 12   NR   +/-  
+\par E195   Total Fund Bal Net Worth--B      1815 12   NR   +/-  
+\par E196   Total Fund Bal.                  1827 12   NR   +/-  
+\par E201   Number of uncompensated          1839 3    N         
+\par E205   Political expenditures           1842 12   NR        
+\par E206   Was form 1120-POL filed          1854 1    A         
+\par E208 @ Amount to infl public opinion    1855 12   NR        
+\par E211   Computerized system?             1867 1    A         
+\par E209 % Initiation fees and cap contrib  1868 12   NR        
+\par E210 % Gross rcpts, pub use of facil    1880 12   NR        
+\par E400   Status code                      1892 1    A         
+\par P601   Prog serv (a) Bus code--Col A    1893 4    NR        
+\par P602   Prog serv (a) Amt--Col B         1897 12   NR   +/-  
+\par P603   Prog serv (a) Excl code--Col C   1909 2    N         
+\par P604   Prog serv (a) Amt--Col D         1911 12   NR   +/-  
+\par P605   Prog serv (a) Amt--Col E         1923 12   NR   +/-  
+\par P611   Prog serv (b) Bus code--Col A    1935 4    NR        
+\par P612   Prog serv (b) Amt--Col B         1939 12   NR   +/-  
+\par P613   Prog serv (b) Excl code--Col C   1951 2    N         
+\par P614   Prog serv (b) Amt--Col D         1953 12   NR   +/-  
+\par P615   Prog serv (b) Amt--Col E         1965 12   NR   +/-  
+\par P621   Prog serv (c) Bus code--Col A    1977 4    NR        
+\par P622   Prog serv (c) Amt--Col B         1981 12   NR   +/-  
+\par P623   Prog serv (c) Excl code--Col C   1993 2    N         
+\par P624   Prog serv (c) Amt--Col D         1995 12   NR   +/-  
+\par P625   Prog serv (c) Amt--Col E         2007 12   NR   +/-  
+\par P631   Prog serv (d) Bus code--Col A    2019 4    NR        
+\par P632   Prog serv (d) Amt--Col B         2023 12   NR   +/-  
+\par P633   Prog serv (d) Excl code--Col C   2035 2    N         
+\par P634   Prog serv (d) Amt--Col D         2037 12   NR   +/-  
+\par P635   Prog serv (d) Amt--Col E         2049 12   NR   +/-  
+\par P641   Prog serv (e) Bus code--Col A    2061 4    NR        
+\par P642   Prog serv (e) Amt--Col B         2065 12   NR   +/-  
+\par P643   Prog serv (e) Excl code--Col C   2077 2    N         
+\par P644   Prog serv (e) Amt--Col D         2079 12   NR   +/-  
+\par P645   Prog serv (e) Amt--Col E         2091 12   NR   +/-  
+\par P651   Prog serv (f) Bus code--Col A    2103 4    NR        
+\par P652   Prog serv (f) Amt--Col B         2107 12   NR   +/-  
+\par P653   Prog serv (f) Excl code--Col C   2119 2    N         
+\par P654   Prog serv (f) Amt--Col D         2121 12   NR   +/-  
+\par P655   Prog serv (f) Amt--Col E         2133 12   NR   +/-  
+\par P661   Prog serv (g) Bus code--Col A    2145 4    NR        
+\par P662   Prog serv (g) Amt--Col B         2149 12   NR   +/-  
+\par P663   Prog serv (g) Excl code--Col C   2161 2    N         
+\par P664   Prog serv (g) Amt--Col D         2163 12   NR   +/-  
+\par P665   Prog serv (g) Amt--Col E         2175 12   NR   +/-  
+\par P671   Membership Bus code--Col A       2187 4    NR        
+\par P672   Membership Amt--Col B            2191 12   NR   +/-  
+\par P673   Membership Excl code--Col C      2203 2    N         
+\par P674   Membership Amt--Col D            2205 12   NR   +/-  
+\par P675   Membership Amt--Col E            2217 12   NR   +/-  
+\par P681   Interest Bus code--Col A         2229 4    NR        
+\par P682   Interest Amt--Col B              2233 12   NR   +/-  
+\par P683   Interest Excl code--Col C        2245 2    N         
+\par P684   Interest Amt--Col D              2247 12   NR   +/-  
+\par P685   Interest Amt--Col E              2259 12   NR   +/-  
+\par P691   Dividends Bus code--Col A        2271 4    NR        
+\par P692   Dividends Amt--Col B             2275 12   NR   +/-  
+\par P693   Dividends Excl code--Col C       2287 2    N         
+\par P694   Dividends Amt--Col D             2289 12   NR   +/-  
+\par P695   Dividends Amt--Col E             2301 12   NR   +/-  
+\par P701   Rental inc (RI-DF) Bus cd--A     2313 4    NR        
+\par P702   Rental inc (RI-DF) Amt--B        2317 12   NR   +/-  
+\par P703   Rental inc (RI-DF) Excl cd--C    2329 2    N         
+\par P704   Rental inc (RI-DF) Amt--D        2331 12   NR   +/-  
+\par P705   Rental inc (RI-DF)--E            2343 12   NR   +/-  
+\par P711   Rental inc (RI-NDF) Bus cd--A    2355 4    NR        
+\par P712   Rental inc (RI-NDF) Amt--B       2359 12   NR   +/-  
+\par P713   Rental inc (RI-NDF)-Excl cd--C   2371 2    N         
+\par P714   Rental inc (RI-NDF) Amt--D       2373 12   NR   +/-  
+\par P715   Rental inc (RI-NDF)--E           2385 12   NR   +/-  
+\par P721   Rental inc (PP) Bus code--A      2397 4    NR        
+\par P722   Rental inc (PP) Amt--B           2401 12   NR   +/-  
+\par P723   Rental inc (PP)- Excl code--C    2413 2    N         
+\par P724   Rental inc (PP) Amt--D           2415 12   NR   +/-  
+\par P725   Rental inc (PP)--E               2427 12   NR   +/-  
+\par P731   Other invest Bus code--Col A     2439 4    NR        
+\par P732   Other invest Amt--Col B          2443 12   NR   +/-  
+\par P733   Other invest Excl cd--Col C      2455 2    N         
+\par P734   Other invest Amt--Col D          2457 12   NR   +/-  
+\par P735   Other invest Amt--Col E          2469 12   NR   +/-  
+\par P741   Gain(loss) SOA Bus cd--Col A     2481 4    NR        
+\par P742   Gain(loss) SOA Amt--Col B        2485 12   NR   +/-  
+\par P743   Gain(loss) SOA Excl code--C      2497 2    N         
+\par P744   Gain(loss) SOA Amt--Col D        2499 12   NR   +/-  
+\par P745   Gain(loss) SOA Amt--Col E        2511 12   NR   +/-  
+\par P751   Fundraising Bus code--Col A      2523 4    NR        
+\par P752   Fundraising Amt--Col B           2527 12   NR   +/-  
+\par P753   Fundraising Excl code--Col C     2539 2    N         
+\par P754   Fundraising Amt--Col D           2541 12   NR   +/-  
+\par P755   Fundraising Amt--Col E           2553 12   NR   +/-  
+\par P761   Profit(loss) SOI Bus code--A     2565 4    NR        
+\par P762   Profit(loss) SOI Amt--Col B      2569 12   NR   +/-  
+\par P763   Profit(loss) SOI Excl Col C      2581 2    N         
+\par P764   Profit(loss) SOI Amt ColD        2583 12   NR   +/-  
+\par P765   Profit(loss) SOI Col E           2595 12   NR   +/-  
+\par P771   Sum a-e Bus code--Col A          2607 4    NR        
+\par P772   Sum a-e Amt--Col B               2611 12   NR   +/-  
+\par P773   Sum a-e Excl code--Col C         2623 2    N         
+\par P774   Sum a-e Amt--Col D               2625 12   NR   +/-  
+\par P775   Sum a-e Amt--Col E               2637 12   NR   +/-  
+\par P782   Subtotal Amt--Col B              2649 12   NR   +/-  
+\par P784   Subtotal Amt--Col D              2661 12   NR   +/-  
+\par P785   Subtotal Amt--Col E              2673 12   NR   +/-  
+\par P792   Adjustment field--Col B          2685 12   NR   +/-  
+\par P794   Adjustment field--Col D          2697 12   NR   +/-  
+\par P795   Adjustment field--Col E          2709 12   NR   +/-  
+\par P800   Nuber of taxable subsidiaries    2721 2    NR        
+\par P801   Subsidiary EIN (a)               2723 9    N         
+\par P802   Percentage of Ownership (a)      2732 3    NR   +/-  
+\par P803   Total Income (a)                 2735 12   NR   +/-  
+\par P804   End-of-year Assets (a)           2747 12   NR   +/-  
+\par P805   Subsidiary EIN (b)               2759 9    N         
+\par P806   Percentage of Ownership (b)      2768 3    NR   +/-  
+\par P807   Total Income (b)                 2771 12   NR   +/-  
+\par P808   End-of-year Assets (b)           2783 12   NR   +/-  
+\par P809   Subsidiary EIN (c)               2795 9    N         
+\par P810   Percentage of Ownership (c)      2804 3    NR   +/-  
+\par P811   Total Income (b)                 2807 12   NR   +/-  
+\par P812   End-of-year Assets (b)           2819 12   NR   +/-  
+\par P813   Subsidiary EIN (d)               2831 9    N         
+\par P814   Percentage of Ownership (d)      2840 3    NR   +/-  
+\par P815   Total Income (b)                 2843 12   NR   +/-  
+\par P816   End-of-year Assets (b)           2855 12   NR   +/-  
+\par C997   Sample Count                     2867 6    N         
+\par C998   Population Count                 2873 6    N         
+\par C999   Weight                           2879 6    N         
+\par C1001  Editor code (left justified)     2885 5    A         G
+\par C1002  Error Res. Clerk (left just.)    2890 5    A         G
+\par E1004  Date Last Modified               2895 9    A         G
+\par C1005  Return Year                      2904 2    N         
+\par E1006  SCPL                             2906 10   N         
+\par E1007  Generated Sample code            2916 2    N         G
+\par * Element present on the (c)(4)-(9) file but will be 0 when the
+\par subsection code is (c)(5)-(9)
+\par @ Element present on the (c)(4)-(9) file but will be 0 when the
+\par subsection code is (c)(4),(7)-(9)
+\par % (c)(7) only
+\par }{\rtlch\fcs1 \af2 \ltrch\fcs0 \f2\insrsid4728652\charrsid8913552 
+\par }{\*\themedata 504b030414000600080000002100e9de0fbfff0000001c020000130000005b436f6e74656e745f54797065735d2e786d6cac91cb4ec3301045f748fc83e52d4a
+9cb2400825e982c78ec7a27cc0c8992416c9d8b2a755fbf74cd25442a820166c2cd933f79e3be372bd1f07b5c3989ca74aaff2422b24eb1b475da5df374fd9ad
+5689811a183c61a50f98f4babebc2837878049899a52a57be670674cb23d8e90721f90a4d2fa3802cb35762680fd800ecd7551dc18eb899138e3c943d7e503b6
+b01d583deee5f99824e290b4ba3f364eac4a430883b3c092d4eca8f946c916422ecab927f52ea42b89a1cd59c254f919b0e85e6535d135a8de20f20b8c12c3b0
+0c895fcf6720192de6bf3b9e89ecdbd6596cbcdd8eb28e7c365ecc4ec1ff1460f53fe813d3cc7f5b7f020000ffff0300504b030414000600080000002100a5d6
+a7e7c0000000360100000b0000005f72656c732f2e72656c73848fcf6ac3300c87ef85bd83d17d51d2c31825762fa590432fa37d00e1287f68221bdb1bebdb4f
+c7060abb0884a4eff7a93dfeae8bf9e194e720169aaa06c3e2433fcb68e1763dbf7f82c985a4a725085b787086a37bdbb55fbc50d1a33ccd311ba548b6309512
+0f88d94fbc52ae4264d1c910d24a45db3462247fa791715fd71f989e19e0364cd3f51652d73760ae8fa8c9ffb3c330cc9e4fc17faf2ce545046e37944c69e462
+a1a82fe353bd90a865aad41ed0b5b8f9d6fd010000ffff0300504b0304140006000800000021006b799616830000008a0000001c0000007468656d652f746865
+6d652f7468656d654d616e616765722e786d6c0ccc4d0ac3201040e17da17790d93763bb284562b2cbaebbf600439c1a41c7a0d29fdbd7e5e38337cedf14d59b
+4b0d592c9c070d8a65cd2e88b7f07c2ca71ba8da481cc52c6ce1c715e6e97818c9b48d13df49c873517d23d59085adb5dd20d6b52bd521ef2cdd5eb9246a3d8b
+4757e8d3f729e245eb2b260a0238fd010000ffff0300504b03041400060008000000210030dd4329a8060000a41b0000160000007468656d652f7468656d652f
+7468656d65312e786d6cec594f6fdb3614bf0fd87720746f6327761a07758ad8b19b2d4d1bc46e871e698996d850a240d2497d1bdae38001c3ba618715d86d87
+615b8116d8a5fb34d93a6c1dd0afb0475292c5585e9236d88aad3e2412f9e3fbff1e1fa9abd7eec70c1d1221294fda5efd72cd4324f1794093b0eddd1ef62fad
+79482a9c0498f184b4bd2991deb58df7dfbb8ad755446282607d22d771db8b944ad79796a40fc3585ee62949606ecc458c15bc8a702910f808e8c66c69b9565b
+5d8a314d3c94e018c8de1a8fa94fd05093f43672e23d06af89927ac06762a049136785c10607758d9053d965021d62d6f6804fc08f86e4bef210c352c144dbab
+999fb7b4717509af678b985ab0b6b4ae6f7ed9ba6c4170b06c788a705430adf71bad2b5b057d03606a1ed7ebf5babd7a41cf00b0ef83a6569632cd467faddec9
+699640f6719e76b7d6ac355c7c89feca9cccad4ea7d36c65b258a206641f1b73f8b5da6a6373d9c11b90c537e7f08dce66b7bbeae00dc8e257e7f0fd2badd586
+8b37a088d1e4600ead1ddaef67d40bc898b3ed4af81ac0d76a197c86826828a24bb318f3442d8ab518dfe3a20f000d6458d104a9694ac6d88728eee2782428d6
+0cf03ac1a5193be4cbb921cd0b495fd054b5bd0f530c1931a3f7eaf9f7af9e3f45c70f9e1d3ff8e9f8e1c3e3073f5a42ceaa6d9c84e5552fbffdeccfc71fa33f
+9e7ef3f2d117d57859c6fffac327bffcfc793510d26726ce8b2f9ffcf6ecc98baf3efdfdbb4715f04d814765f890c644a29be408edf3181433567125272371be
+15c308d3f28acd249438c19a4b05fd9e8a1cf4cd296699771c393ac4b5e01d01e5a30a787d72cf1178108989a2159c77a2d801ee72ce3a5c545a6147f32a9979
+3849c26ae66252c6ed637c58c5bb8b13c7bfbd490a75330f4b47f16e441c31f7184e140e494214d273fc80900aedee52ead87597fa824b3e56e82e451d4c2b4d
+32a423279a668bb6690c7e9956e90cfe766cb37b077538abd27a8b1cba48c80acc2a841f12e698f13a9e281c57911ce298950d7e03aba84ac8c154f8655c4f2a
+f074481847bd804859b5e696007d4b4edfc150b12addbecba6b18b148a1e54d1bc81392f23b7f84137c2715a851dd0242a633f900710a218ed715505dfe56e86
+e877f0034e16bafb0e258ebb4faf06b769e888340b103d331115bebc4eb813bf83291b63624a0d1475a756c734f9bbc2cd28546ecbe1e20a3y67 \lsdlocked0 Medium Grid 1 Accent 1;\lsdsemihidden0 \lsdunhideused0 \lsdpriority68 \lsdlocked0 Medium Grid 2 Accent 1;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority69 \lsdlocked0 Medium Grid 3 Accent 1;\lsdsemihidden0 \lsdunhideused0 \lsdpriority70 \lsdlocked0 Dark List Accent 1;\lsdsemihidden0 \lsdunhideused0 \lsdpriority71 \lsdlocked0 Colorful Shading Accent 1;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority72 \lsdlocked0 Colorful List Accent 1;\lsdsemihidden0 \lsdunhideused0 \lsdpriority73 \lsdlocked0 Colorful Grid Accent 1;\lsdsemihidden0 \lsdunhideused0 \lsdpriority60 \lsdlocked0 Light Shading Accent 2;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority61 \lsdlocked0 Light List Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority62 \lsdlocked0 Light Grid Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority63 \lsdlocked0 Medium Shading 1 Accent 2;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority64 \lsdlocked0 Medium Shading 2 Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority65 \lsdlocked0 Medium List 1 Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority66 \lsdlocked0 Medium List 2 Accent 2;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority67 \lsdlocked0 Medium Grid 1 Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority68 \lsdlocked0 Medium Grid 2 Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority69 \lsdlocked0 Medium Grid 3 Accent 2;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority70 \lsdlocked0 Dark List Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority71 \lsdlocked0 Colorful Shading Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority72 \lsdlocked0 Colorful List Accent 2;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority73 \lsdlocked0 Colorful Grid Accent 2;\lsdsemihidden0 \lsdunhideused0 \lsdpriority60 \lsdlocked0 Light Shading Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority61 \lsdlocked0 Light List Accent 3;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority62 \lsdlocked0 Light Grid Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority63 \lsdlocked0 Medium Shading 1 Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority64 \lsdlocked0 Medium Shading 2 Accent 3;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority65 \lsdlocked0 Medium List 1 Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority66 \lsdlocked0 Medium List 2 Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority67 \lsdlocked0 Medium Grid 1 Accent 3;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority68 \lsdlocked0 Medium Grid 2 Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority69 \lsdlocked0 Medium Grid 3 Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority70 \lsdlocked0 Dark List Accent 3;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority71 \lsdlocked0 Colorful Shading Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority72 \lsdlocked0 Colorful List Accent 3;\lsdsemihidden0 \lsdunhideused0 \lsdpriority73 \lsdlocked0 Colorful Grid Accent 3;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority60 \lsdlocked0 Light Shading Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority61 \lsdlocked0 Light List Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority62 \lsdlocked0 Light Grid Accent 4;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority63 \lsdlocked0 Medium Shading 1 Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority64 \lsdlocked0 Medium Shading 2 Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority65 \lsdlocked0 Medium List 1 Accent 4;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority66 \lsdlocked0 Medium List 2 Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority67 \lsdlocked0 Medium Grid 1 Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority68 \lsdlocked0 Medium Grid 2 Accent 4;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority69 \lsdlocked0 Medium Grid 3 Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority70 \lsdlocked0 Dark List Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority71 \lsdlocked0 Colorful Shading Accent 4;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority72 \lsdlocked0 Colorful List Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority73 \lsdlocked0 Colorful Grid Accent 4;\lsdsemihidden0 \lsdunhideused0 \lsdpriority60 \lsdlocked0 Light Shading Accent 5;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority61 \lsdlocked0 Light List Accent 5;\lsdsemihidden0 \lsdunhideused0 \lsdpriority62 \lsdlocked0 Light Grid Accent 5;\lsdsemihidden0 \lsdunhideused0 \lsdpriority63 \lsdlocked0 Medium Shading 1 Accent 5;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority64 \lsdlocked0 Medium Shading 2 Accent 5;\lsdsemihidden0 \lsdunhideused0 \lsdpriority65 \lsdlocked0 Medium List 1 Accent 5;\lsdsemihidden0 \lsdunhideused0 \lsdpriority66 \lsdlocked0 Medium List 2 Accent 5;
+\lsdsemihidden0 \lsdunhideused0 \lsdpriority67 \lsdlocked0 Medium Grid 1 Accent 5;\lsdsemihidden0 \lsdunhideused0 \lsdpriority68 \lsdlocked0 Medium Grid 2 Accent 5;\lsdsfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffffffff52006f006f007400200045006e00740072007900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000016000500ffffffffffffffffffffffff0c6ad98892f1d411a65f0040963251e5000000000000000000000000e0ea
+8b46172bce01feffffff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000
+00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fffffff

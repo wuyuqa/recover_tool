@@ -139,6 +139,8 @@ def test_detector_records_sos_component_reference_missing_from_frame():
     )
     evidence = detect_jpeg(data)
     assert any(item.code == "jpeg.sos_missing_component" for item in evidence.conflicts)
+    assert evidence.score < 0.70
+    assert not any(item.code == "jpeg.correlated_marker_topology" for item in evidence.evidence)
 
 
 @given(st.integers(min_value=0, max_value=31), st.integers(min_value=0, max_value=10))
@@ -153,7 +155,7 @@ def test_removing_only_soi_preserves_high_confidence_detection():
     assert detect_jpeg(baseline_jpeg()[2:]).score >= 0.70
 
 
-def test_correlated_table_and_marker_anchors_identify_frame_damaged_jpeg():
+def test_marker_fragment_without_frame_and_scan_with_tables_remains_confident_jpeg():
     dqt = bytes([0]) + bytes(range(64))
     dht = bytes([0]) + bytes([1]) + bytes(15) + bytes([0])
     damaged = (
@@ -170,7 +172,7 @@ def test_correlated_table_and_marker_anchors_identify_frame_damaged_jpeg():
     assert any(item.code == "jpeg.correlated_marker_topology" for item in evidence.evidence)
 
 
-def test_app_quantization_and_eoi_anchors_identify_missing_frame_jpeg():
+def test_app_quantization_and_eoi_fragment_without_frame_and_scan_can_still_be_confident_jpeg():
     dqt = bytes([0]) + bytes(range(64))
     damaged = b"\xff\xd8" + _segment(0xE1, b"Exif\x00\x00") + _segment(0xDB, dqt) + b"\xff\xd9"
 

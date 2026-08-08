@@ -41,6 +41,27 @@ def test_extract_eml_artifacts_keeps_text_and_jpeg_attachment_without_container_
     assert all(image.source_ranges for image in artifacts.images)
 
 
+def test_extract_eml_artifacts_recovers_verified_base64_runs_from_a_multipart_without_boundary() -> None:
+    jpeg = _jpeg_bytes()
+    text = b"Recovered multipart text.\r\n" * 8
+    text_base64 = __import__("base64").b64encode(text)
+    jpeg_base64 = __import__("base64").b64encode(jpeg)
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/related;\r\n \r\n\r\n"
+        + b"\r\n".join(text_base64[index : index + 76] for index in range(0, len(text_base64), 76))
+        + b"\r\nContent-Disposition: inline; filename=photo.jpg\r\n\r\n"
+        + b"\r\n".join(jpeg_base64[index : index + 76] for index in range(0, len(jpeg_base64), 76))
+        + b"\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == text.decode("utf-8")
+    assert [image.data for image in artifacts.images] == [jpeg]
+    assert "recovered_multipart_base64_run" in artifacts.warnings
+
+
 def test_extract_eml_artifacts_skips_invalid_transfer_payload() -> None:
     source = (
         b"Content-Type: image/jpeg\r\nContent-Transfer-Encoding: base64\r\n\r\n"
@@ -78,6 +99,116 @@ def test_extract_eml_artifacts_accepts_explicit_identity_transfer_encodings() ->
 
         assert artifacts.text == "source body\r\n"
         assert "skipped_uncertain_transfer" not in artifacts.warnings
+
+
+def test_extract_eml_artifacts_recovers_strict_unlabelled_base64_text() -> None:
+    encoded = __import__("base64").b64encode((b"verified encoded text\r\n" * 8))
+    body = b"\r\n".join(encoded[index : index + 76] for index in range(0, len(encoded), 76))
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + body + b"\r\n"
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == "verified encoded text\r\n" * 8
+    assert artifacts.text_source_ranges
+
+
+def test_extract_eml_artifacts_preserves_a_verified_base64_prefix_before_a_gap() -> None:
+    plain = (b"verified prefix line\r\n" * 40) + (b"unrecoverable suffix\r\n" * 20)
+    encoded = __import__("base64").b64encode(plain)
+    lines = [encoded[index : index + 76] for index in range(0, len(encoded), 76)]
+    damaged_lines = [*lines]
+    damaged_lines[8] = damaged_lines[8][14:]
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n"
+        + b"\r\n".join(damaged_lines)
+        + b"\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text.startswith("verified prefix line\r\n")
+    assert "partial_base64_prefix" in artifacts.warnings
+    assert "partial_base64_suffix" in artifacts.warnings
+    assert artifacts.text_source_ranges
+
+
+def test_extract_eml_artifacts_preserves_a_verified_base64_prefix_before_a_long_damaged_record() -> None:
+    plain = (b"verified prefix line\r\n" * 40) + (b"unrecoverable suffix\r\n" * 20)
+    encoded = __import__("base64").b64encode(plain)
+    lines = [encoded[index : index + 76] for index in range(0, len(encoded), 76)]
+    damaged_lines = [*lines]
+    damaged_lines[8] = damaged_lines[8] + damaged_lines[9][12:]
+    del damaged_lines[9]
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n"
+        + b"\r\n".join(damaged_lines)
+        + b"\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text.startswith("verified prefix line\r\n")
+    assert "partial_base64_prefix" in artifacts.warnings
+    assert "partial_base64_suffix" in artifacts.warnings
+
+
+def test_extract_eml_artifacts_preserves_utf8_base64_prefix_before_an_aligned_data_gap() -> None:
+    plain = (b"verified prefix line\r\n" * 40) + b"x" + ("\u4e2d\u6587\u53e5\u5b50\r\n".encode("utf-8") * 300)
+    encoded = __import__("base64").b64encode(plain)
+    gap_start = 1172
+    damaged = encoded[:gap_start] + encoded[gap_start + 4 :]
+    body = b"\r\n".join(damaged[index : index + 76] for index in range(0, len(damaged), 76))
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + body + b"\r\n"
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text.startswith("verified prefix line\r\n")
+    assert "partial_base64_prefix" in artifacts.warnings
+
+
+def test_extract_eml_artifacts_decodes_complete_unlabelled_base64_with_a_malformed_content_type() -> None:
+    plain = b"verified encoded text\r\n" * 8
+    encoded = __import__("base64").b64encode(plain)
+    body = b"\r\n".join(encoded[index : index + 76] for index in range(0, len(encoded), 76))
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n"
+        b"Content-Type: text/plaiharset=\"utf-8\"\r\n\r\n"
+        + body
+        + b"\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == plain.decode("utf-8")
+
+
+def test_extract_eml_artifacts_decodes_verified_unlabelled_quoted_printable_text() -> None:
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n"
+        b"A sufficiently long line is wrapped =\r\n"
+        b"using quoted-printable transfer syntax =\r\n"
+        b"with repeated soft breaks for verification =\r\n"
+        b"before the final line.\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == (
+        "A sufficiently long line is wrapped using quoted-printable transfer syntax "
+        "with repeated soft breaks for verification before the final line.\r\n"
+    )
+    assert "inferred_quoted_printable" in artifacts.warnings
+
+
+def test_extract_eml_artifacts_does_not_infer_quoted_printable_for_an_ordinary_text_body() -> None:
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n"
+        b"A = B is ordinary text, not a transfer encoding.\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == ""
 
 
 def test_extract_eml_artifacts_falls_back_to_utf8_for_unknown_declared_charset() -> None:
@@ -120,3 +251,12 @@ def test_extract_eml_artifacts_limits_images_to_sixteen() -> None:
 
     assert len(artifacts.images) == 16
     assert "image_limit" in artifacts.warnings
+def test_extract_eml_artifacts_splits_embedded_jpeg_from_unframed_run():
+    import base64
+    from tests.builders.jpeg import baseline_jpeg
+    jpeg = baseline_jpeg(color=(20, 30, 40))
+    raw = b"notes before\r\n" + jpeg
+    encoded = base64.b64encode(raw)
+    source = b"MIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\r\n" + b"\r\n".join(encoded[i:i+76] for i in range(0, len(encoded), 76))
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+    assert len(artifacts.images) == 1

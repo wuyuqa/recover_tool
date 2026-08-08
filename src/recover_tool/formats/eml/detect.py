@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from recover_tool.core.model import Evidence, FileType, FormatEvidence
+from recover_tool.formats.eml.analysis import analyze_eml_bytes
 from recover_tool.formats.eml.parse import parse_eml
 
 
@@ -31,9 +32,15 @@ def _all_parts(root):
     return parts
 
 
+def _body_only_record_structure(data: bytes) -> bool:
+    record_lines = sum(1 for line in data.splitlines() if line.lstrip().startswith(b"\\par "))
+    return 2 <= record_lines <= 32
+
+
 def detect_eml(data: bytes) -> FormatEvidence:
     """Score independent EML signals without relying on names or filesystem metadata."""
     structure = parse_eml(data)
+    signals = analyze_eml_bytes(data)
     evidence: list[Evidence] = []
     conflicts: list[Evidence] = []
     headers = structure.headers
@@ -70,6 +77,22 @@ def detect_eml(data: bytes) -> FormatEvidence:
         conflicts.append(Evidence("eml.isolated_from_literal", -0.25, 0, "isolated From literal lacks header grammar"))
     if any(issue.category in {"eml.unclosed_boundary", "eml.impossible_boundary_nesting"} for issue in structure.issues):
         conflicts.append(Evidence("eml.impossible_boundary_nesting", -0.20, 0, "multipart boundary is not closed"))
+    body_signal = signals.decoded_text_bytes >= 64 and signals.nul_ratio <= 0.01
+    body_only_signal = signals.body_offset == 0 and _body_only_record_structure(data)
+    separator_damage = any(issue.category == "eml.missing_header_body_separator" for issue in structure.issues)
+    semantic_identity_headers = {b"from", b"to", b"date", b"subject", b"message-id"}
+    mime_headers = {b"mime-version", b"content-type", b"content-transfer-encoding"}
+    structured_body_signal = (
+        signals.body_offset > 0
+        and valid_headers >= 2
+        and not separator_damage
+        and bool(names & semantic_identity_headers)
+        and bool(names & mime_headers)
+    )
+    if body_signal and (structured_body_signal or body_only_signal):
+        evidence.append(Evidence("eml.body_text_bytes", 0.45, signals.body_offset, "decoded body survives header damage"))
+    if signals.roundtrip_integrity and body_signal and (structured_body_signal or body_only_signal):
+        evidence.append(Evidence("eml.roundtrip_integrity", 0.25, 0, "parsed body round-trips cleanly"))
     invalid_headers, header_names = _top_header_name_ratio(data)
     if header_names and invalid_headers / header_names > 0.30:
         conflicts.append(Evidence("eml.invalid_header_names", -0.20, 0, "too many invalid header names"))

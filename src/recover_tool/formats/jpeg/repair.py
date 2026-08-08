@@ -12,6 +12,7 @@ from recover_tool.formats.jpeg.model import (
     JpegDimensionEvidence,
     JpegEntropyRegion,
     JpegFrame,
+    JpegFrameComponent,
     JpegHeaderTopology,
     JpegScan,
     JpegScanComponent,
@@ -40,6 +41,7 @@ _STANDALONE_MARKERS = {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8)}
 _PASSTHROUGH_LENGTH_MARKERS = {*range(0xE0, 0xF0), 0xCC, 0xDC, 0xDE, 0xDF, 0xFE}
 _MAX_SUSPECT_SEGMENTS = 32
 _MAX_SEARCH_BYTES = 1 << 20
+_MAX_RESYNC_FORWARD_BYTES = 256 << 10
 _MAX_MARKER_HITS = 256
 _MAX_DIAGNOSTIC_ISSUES = 64
 _MAX_EXIF_IFD_ENTRIES = 64
@@ -47,6 +49,7 @@ _MAX_ENTROPY_DIAGNOSTIC_SCAN_BYTES = 16 << 10
 _MAX_ENTROPY_DIAGNOSTIC_MCUS = 1024
 _MAX_DIMENSION_TRIALS = 512
 _MAX_SYNTHETIC_DIMENSION = 8192
+_MAX_HARD_PLAN_CANDIDATES = 32
 
 # Annex K baseline definitions are the final provenance tier and must still
 # pass complete coefficient checks.
@@ -558,13 +561,46 @@ def _length_mismatch_candidates(
         if fields is None:
             continue
         marker, _, payload_start = fields
-        for next_offset in _candidate_marker_offsets(source, payload_start, segment.end_offset, budget):
+        # A corrupt declared length can end before the actual next header.
+        # Search a bounded forward window, while retaining grammar validation
+        # for every marker candidate and the global discovery budget.
+        search_end = min(len(source), segment.end_offset + _MAX_RESYNC_FORWARD_BYTES)
+        for next_offset in _candidate_marker_offsets(source, payload_start, search_end, budget):
             candidate = (segment.offset, next_offset)
             if candidate in seen or not _valid_payload(marker, source[payload_start:next_offset]):
                 continue
             seen.add(candidate)
             candidates.append(candidate)
             break
+
+    # A deleted marker and length can leave a complete table payload directly
+    # after an otherwise valid segment.  The parser skips that raw interval to
+    # the next marker, so consider it only when extending the original payload
+    # through the interval remains valid for the same marker grammar.
+    ordered_segments = tuple(sorted(structure.segments, key=lambda item: item.offset))
+    for segment, following in zip(ordered_segments, ordered_segments[1:]):
+        if len(candidates) >= candidate_limit:
+            break
+        if (
+            segment.length is None
+            or segment.marker not in _GRAMMAR_MARKERS
+            or following.offset <= segment.end_offset
+            or following.offset - segment.end_offset > _MAX_RESYNC_FORWARD_BYTES
+            or not _valid_payload(segment.marker, segment.payload)
+            or not budget.claim_suspect()
+        ):
+            continue
+        fields = _segment_fields(source, segment.offset)
+        if fields is None:
+            continue
+        marker, _, payload_start = fields
+        if not budget.consume_span(following.offset - payload_start):
+            break
+        candidate = (segment.offset, following.offset)
+        if candidate in seen or not _valid_payload(marker, source[payload_start:following.offset]):
+            continue
+        seen.add(candidate)
+        candidates.append(candidate)
 
     for parser_issue in structure.issues:
         if len(candidates) >= candidate_limit:
@@ -1287,6 +1323,30 @@ def _entropy_decode_issues(
     return issues
 
 
+def _headerless_topology_issue(data: bytes, structure: JpegStructure) -> DamageIssue | None:
+    """Describe a headerless entropy stream instead of hiding it as a length error."""
+    if (
+        structure.frames
+        or structure.scans
+        or not structure.quantization_segments
+        or not structure.huffman_segments
+        or not data.startswith(b"\xff\xd8")
+        or not data.endswith(b"\xff\xd9")
+    ):
+        return None
+    entropy_start = max(segment.end_offset for segment in structure.huffman_segments)
+    if entropy_start >= len(data) - 2:
+        return None
+    return _issue(
+        entropy_start,
+        entropy_start,
+        DamagePrecision.BOUNDED,
+        "jpeg.headerless_missing_topology",
+        "entropy bytes remain after DQT/DHT, but SOF0, SOS, DC tables, and chroma tables are absent",
+        ("infer_baseline_header", "publish_partial_grayscale", "preserve_source_entropy"),
+    )
+
+
 def diagnose_jpeg(data: bytes, structure: JpegStructure) -> tuple[DamageIssue, ...]:
     """Diagnose JPEG damage from immutable parser records without mutating source bytes."""
     source = data
@@ -1304,6 +1364,9 @@ def diagnose_jpeg(data: bytes, structure: JpegStructure) -> tuple[DamageIssue, .
             _issue(len(source), len(source), DamagePrecision.EXACT, "jpeg.missing_eoi", "EOI marker is absent", ("append_eoi",))
         )
     issues.extend(_bounded_length_issues(source, structure, remaining()))
+    topology_issue = _headerless_topology_issue(source, structure)
+    if topology_issue is not None and remaining():
+        issues.append(topology_issue)
     issues.extend(_table_reference_issues(source, structure, remaining()))
     issues.extend(_scan_selector_issues(source, structure, remaining()))
     issues.extend(_entropy_decode_issues(source, structure, remaining()))
@@ -1485,7 +1548,7 @@ def recover_dimension_candidates(
         divisor = gcd(*ratio)
         ratios = ((ratio[0] // divisor, ratio[1] // divisor),)
     else:
-        ratios = ((4, 3), (3, 2), (16, 9), (1, 1))
+        ratios = ((4, 3), (3, 2), (2, 3), (16, 9), (1, 1))
 
     best: list[tuple[int, int, int, int, int, int, int, int, int]] = []
 
@@ -1756,7 +1819,304 @@ def _dimension_hypotheses(
                 source = "sof_exact" if frame.valid else "sof_layout"
                 hypotheses.append((frame, assigned, source))
     hypotheses.extend((frame, scan, "thumbnail") for frame, scan in _thumbnail_templates(metadata))
+    if not hypotheses and structure.scans and tables and structure.quantization_segments:
+        scans = tuple(sorted((item for item in structure.scans if item.valid), key=lambda item: item.offset))
+        component_ids = tuple(sorted({component.component_id for item in scans for component in item.components}))
+        if component_ids and len(component_ids) in {1, 3}:
+            components = tuple(
+                JpegFrameComponent(
+                    component_id,
+                    2 if len(component_ids) == 3 and index == 0 else 1,
+                    2 if len(component_ids) == 3 and index == 0 else 1,
+                    0 if index == 0 else 1,
+                )
+                for index, component_id in enumerate(component_ids)
+            )
+            frame = JpegFrame(0xC2, scans[0].offset, 8, 1, 1, components, True)
+            for scan in scans:
+                if scan.entropy_start == entropy.start and scan.entropy_end == entropy.end:
+                    hypotheses.append(
+                        (
+                            frame,
+                            replace(scan, frame_marker=0xC2, frame_component_ids=component_ids),
+                            "sos_derived_progressive_layout",
+                        )
+                    )
+                    break
+    if not hypotheses and tables and structure.quantization_segments:
+        # Use this bounded template only when surviving JPEG tables support a
+        # complete coefficient check; no pixel data or missing symbols are guessed.
+        components = (
+            JpegFrameComponent(1, 2, 2, 0),
+            JpegFrameComponent(2, 1, 1, 1),
+            JpegFrameComponent(3, 1, 1, 1),
+        )
+        frame = JpegFrame(0xC0, entropy.start, 8, 1, 1, components, True)
+        scan = JpegScan(
+            entropy.start,
+            entropy.start,
+            entropy.start,
+            entropy.end,
+            tuple(JpegScanComponent(component.component_id, 0, 0) for component in components),
+            0,
+            63,
+            0,
+            0,
+            0xC0,
+            frame.component_ids,
+            True,
+        )
+        hypotheses.append((frame, scan, "bounded_standard_baseline_layout"))
     return tuple(hypotheses)
+
+
+def _all_source_huffman_tables(
+    structure: JpegStructure,
+) -> tuple[HuffmanTable, ...]:
+    """Return every independently parsed source DHT table.
+
+    A damaged file can leave a table physically after the scan that references
+    it (for example when a preceding segment was deleted).  Such a table is
+    still usable evidence, but it must be copied only after a complete decode
+    proves that it is the right table.
+    """
+    from recover_tool.formats.jpeg.coefficients import parse_huffman_tables
+
+    tables: list[HuffmanTable] = []
+    for segment in sorted(structure.huffman_segments, key=lambda item: item.offset):
+        try:
+            tables.extend(parse_huffman_tables(segment.payload))
+        except ValueError:
+            continue
+    return tuple(tables)
+
+
+def _progressive_component_templates(
+    scans: tuple[JpegScan, ...],
+) -> tuple[tuple[JpegFrameComponent, ...], ...]:
+    """Build a bounded set of SOF2 layouts from surviving SOS selectors."""
+    component_ids = tuple(sorted({component.component_id for scan in scans for component in scan.components}))
+    if len(component_ids) == 3:
+        return (
+            (
+                JpegFrameComponent(component_ids[0], 2, 2, 0),
+                JpegFrameComponent(component_ids[1], 1, 1, 1),
+                JpegFrameComponent(component_ids[2], 1, 1, 1),
+            ),
+            tuple(JpegFrameComponent(component_id, 1, 1, index) for index, component_id in enumerate(component_ids)),
+        )
+    if len(component_ids) == 1:
+        return ((JpegFrameComponent(component_ids[0], 1, 1, 0),),)
+    return ()
+
+
+def _progressive_scan_table_candidates(
+    structure: JpegStructure,
+    scan: JpegScan,
+    frame: JpegFrame,
+    *,
+    require_complete: bool = True,
+) -> tuple[dict[tuple[int, int], HuffmanTable], ...]:
+    """Find source-proven Huffman maps that fully decode one first-progression scan."""
+    from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
+
+    required_classes = _required_huffman_classes(scan, frame)
+    if required_classes is None:
+        return ()
+    targets = tuple(
+        (table_class, selector)
+        for component in scan.components
+        for table_class, selector in (
+            (0, component.dc_table_id),
+            (1, component.ac_table_id),
+        )
+        if table_class in required_classes
+    )
+    targets = tuple(dict.fromkeys(targets))
+    if not targets:
+        return ({},)
+    source_tables = _all_source_huffman_tables(structure)
+    choices: list[tuple[tuple[int, int], tuple[HuffmanTable, ...]]] = []
+    for target in targets:
+        candidates: list[HuffmanTable] = []
+        for table in source_tables:
+            if table.table_class != target[0]:
+                continue
+            remapped = _remap_huffman_table(table, target)
+            if (remapped.counts, remapped.symbols) not in {
+                (item.counts, item.symbols) for item in candidates
+            }:
+                candidates.append(remapped)
+        if not candidates:
+            return ()
+        choices.append((target, tuple(candidates[:16])))
+    verified: list[dict[tuple[int, int], HuffmanTable]] = []
+    seen: set[tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]] = set()
+    for combination in islice(product(*(items for _, items in choices)), 64):
+        tables = {target: table for (target, _), table in zip(choices, combination)}
+        fingerprint = tuple((tables[target].counts, tables[target].symbols) for target, _ in choices)
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        try:
+            grid = decode_scan_coefficients(
+                structure.source[scan.entropy_start : scan.entropy_end],
+                frame,
+                scan,
+                tables,
+                structure.restart_interval,
+            )
+        except (KeyError, ValueError):
+            continue
+        outcome = grid.scan_outcomes[-1]
+        valid = outcome.synthetic_mcus == 0 and outcome.decoded_mcus > 0
+        if require_complete:
+            valid = valid and outcome.complete and outcome.clean_end and outcome.decoded_mcus == outcome.expected_mcus
+        if valid:
+            verified.append(tables)
+            if len(verified) >= 8:
+                break
+    return tuple(verified)
+
+
+def _full_mcu_canvas_dimensions(
+    mcu_count: int,
+    sampling: tuple[int, int],
+) -> tuple[int, int] | None:
+    """Return the least-assumptive full-MCU canvas for a decoded scan count."""
+    if mcu_count <= 0:
+        return None
+    hmax, vmax = sampling
+    if not 1 <= hmax <= 4 or not 1 <= vmax <= 4:
+        return None
+    ratios = ((4, 3), (3, 2), (2, 3), (16, 9), (1, 1))
+    best: tuple[int, int, int, int, int] | None = None
+    for columns in range(1, isqrt(mcu_count) + 1):
+        if mcu_count % columns:
+            continue
+        rows = mcu_count // columns
+        for grid_columns, grid_rows in ((columns, rows), (rows, columns)):
+            width = grid_columns * 8 * hmax
+            height = grid_rows * 8 * vmax
+            if width > 65535 or height > 65535:
+                continue
+            numerator, denominator, ratio_index = min(
+                (abs(width * ratio_height - height * ratio_width), height * ratio_width, index)
+                for index, (ratio_width, ratio_height) in enumerate(ratios)
+            )
+            candidate = (numerator, denominator, ratio_index, width, height)
+            if best is None or candidate[0] * best[1] < best[0] * candidate[1] or (
+                candidate[0] * best[1] == best[0] * candidate[1] and candidate[2:] < best[2:]
+            ):
+                best = candidate
+    return None if best is None else best[3:]
+
+
+def _progressive_dimension_evidence_chain(
+    data: bytes,
+    structure: JpegStructure,
+    *,
+    limit: int = 3,
+) -> tuple[tuple[JpegFrame, JpegScan, JpegDimensionEvidence, dict[tuple[int, int], HuffmanTable]], ...]:
+    """Infer SOF2 dimensions from a complete first-progression scan.
+
+    The scan's decoded block count determines the MCU grid.  Dimensions are
+    then bounded to that grid and re-decoded; no pixel/reference data is used.
+    """
+    if limit <= 0:
+        return ()
+    scans = tuple(sorted((scan for scan in structure.scans if scan.valid), key=lambda item: item.offset))
+    if not scans or not structure.quantization_segments:
+        return ()
+    from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
+
+    results: list[tuple[JpegFrame, JpegScan, JpegDimensionEvidence, dict[tuple[int, int], HuffmanTable]]] = []
+    probe_sizes = ((960, 704), (512, 512), (256, 256), (128, 128), (64, 64))
+    for components in _progressive_component_templates(scans):
+        for probe_width, probe_height in probe_sizes:
+            probe = JpegFrame(0xC2, scans[0].offset, 8, probe_width, probe_height, components, True)
+            for scan in scans:
+                table_maps = _progressive_scan_table_candidates(
+                    structure,
+                    scan,
+                    probe,
+                    require_complete=False,
+                )
+                if not table_maps:
+                    continue
+                for table_map in table_maps:
+                    try:
+                        grid = decode_scan_coefficients(
+                            data[scan.entropy_start : scan.entropy_end],
+                            probe,
+                            scan,
+                            table_map,
+                            structure.restart_interval,
+                        )
+                    except (KeyError, ValueError):
+                        continue
+                    outcome = grid.scan_outcomes[-1]
+                    if outcome.decoded_mcus <= 0:
+                        continue
+                    selected = next(
+                        (item for item in components if item.component_id == scan.components[0].component_id),
+                        None,
+                    )
+                    if selected is None:
+                        continue
+                    blocks_per_mcu = selected.horizontal_sampling * selected.vertical_sampling
+                    mcu_count = outcome.decoded_mcus // blocks_per_mcu if len(scan.components) == 1 else outcome.decoded_mcus
+                    if mcu_count <= 0:
+                        continue
+                    sampling = (
+                        max(item.horizontal_sampling for item in components),
+                        max(item.vertical_sampling for item in components),
+                    )
+                    candidates = list(recover_dimension_candidates(
+                        None,
+                        None,
+                        mcu_count,
+                        sampling,
+                        limit=_MAX_HARD_PLAN_CANDIDATES,
+                    ))
+                    full_canvas = _full_mcu_canvas_dimensions(mcu_count, sampling)
+                    if full_canvas is not None:
+                        candidates = [full_canvas] + [candidate for candidate in candidates if candidate != full_canvas]
+                    for width, height in candidates:
+                        frame = replace(probe, width=width, height=height, valid=True)
+                        try:
+                            verified = decode_scan_coefficients(
+                                data[scan.entropy_start : scan.entropy_end],
+                                frame,
+                                scan,
+                                table_map,
+                                structure.restart_interval,
+                            ).scan_outcomes[-1]
+                        except (KeyError, ValueError):
+                            continue
+                        if not (
+                            verified.complete
+                            and verified.clean_end
+                            and verified.decoded_mcus == verified.expected_mcus
+                            and verified.synthetic_mcus == 0
+                        ):
+                            continue
+                        results.append(
+                            (
+                                frame,
+                                scan,
+                                JpegDimensionEvidence(
+                                    width,
+                                    height,
+                                    "progressive_mcu_canvas" if (width, height) == full_canvas else "progressive_scan_chain",
+                                    mcu_count,
+                                ),
+                                table_map,
+                            )
+                        )
+                        if len(results) >= min(limit, 3):
+                            return tuple(results)
+    return tuple(results)
 
 
 def _decode_dimension_mcu_count(
@@ -1769,7 +2129,15 @@ def _decode_dimension_mcu_count(
 ) -> int | None:
     from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
 
-    if not _is_baseline_sequential_scan(scan, frame):
+    if not (
+        _is_baseline_sequential_scan(scan, frame)
+        or (
+            frame.marker == 0xC2
+            and scan.valid
+            and scan.component_ids
+            and set(scan.component_ids).issubset(frame.component_ids)
+        )
+    ):
         return None
     required = {
         (table_class, table_id)
@@ -1821,6 +2189,16 @@ def recover_dimension_evidence(
     tables = _surviving_huffman_tables(structure, before_offset=entropy.start)
     if not hypotheses or not tables:
         return ()
+    if any(
+        source in {"bounded_standard_baseline_layout", "sos_derived_progressive_layout"}
+        for _, _, source in hypotheses
+    ):
+        from recover_tool.formats.jpeg.coefficients import build_huffman_table
+
+        # Annex-K tables are only completion candidates when at least one
+        # source DHT survived; a fully missing DHT remains fail-closed.
+        for key, payload in _ANNEX_K_TABLE_DEFINITIONS.items():
+            tables.setdefault(key, build_huffman_table(payload))
 
     for template_frame, template_scan, source in hypotheses:
         if source != "sof_exact":
@@ -1942,6 +2320,207 @@ def _serialize_segment(marker: int, payload: bytes) -> bytes | None:
     return bytes((0xFF, marker)) + length.to_bytes(2, "big") + payload
 
 
+def _pack_logical_entropy_prefix(bits: str) -> bytes:
+    """Re-stuff a source logical-bit prefix with mandatory JPEG fill bits."""
+    output = bytearray()
+    for offset in range(0, len(bits), 8):
+        chunk = bits[offset : offset + 8]
+        if len(chunk) < 8:
+            chunk += "1" * (8 - len(chunk))
+        value = int(chunk, 2)
+        output.append(value)
+        if value == 0xFF:
+            output.append(0x00)
+    return bytes(output)
+
+
+def _headerless_state_indices(states: tuple[object, ...], limit: int) -> tuple[int, ...]:
+    """Return the leading, already-ranked beam states for publication."""
+    if limit <= 0 or not states:
+        return ()
+    return tuple(range(min(limit, len(states))))
+
+
+def _headerless_block_canvas(block_count: int) -> tuple[int, int]:
+    """Choose a compact block grid for a source-only grayscale preview."""
+    if block_count <= 0:
+        return (0, 0)
+    candidates = [
+        (columns, block_count // columns)
+        for columns in range(1, block_count + 1)
+        if block_count % columns == 0
+    ]
+    return min(candidates, key=lambda pair: (abs(pair[0] - pair[1]), -pair[0]))
+
+
+def _headerless_partial_grayscale_plans(
+    data: bytes,
+    structure: JpegStructure,
+    *,
+    limit: int = 3,
+) -> tuple[PatchPlan, ...]:
+    """Publish strictly validated first-MCU grayscale previews for headerless JPEGs."""
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit <= 0
+        or structure.source != data
+        or structure.frames
+        or structure.scans
+        or not structure.quantization_segments
+        or not structure.huffman_segments
+        or not data.startswith(b"\xff\xd8")
+        or not data.endswith(b"\xff\xd9")
+    ):
+        return ()
+    entropy_start = max(segment.end_offset for segment in structure.huffman_segments)
+    if entropy_start >= len(data) - 2:
+        return ()
+    from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
+    from recover_tool.formats.jpeg.huffman_inference import _entropy_bits, infer_canonical_dc_tables, infer_dc_anchored_prefixes
+
+    surviving = _surviving_huffman_tables(structure, before_offset=entropy_start)
+    ac_table = surviving.get((1, 0))
+    if ac_table is None:
+        return ()
+    raw_entropy = data[entropy_start : len(data) - 2]
+    logical_bits = _entropy_bits(raw_entropy)
+    if logical_bits is None:
+        return ()
+    # Grow the verified Y prefix until the source evidence stops supporting
+    # another complete block.  A small beam keeps this bounded while allowing
+    # materially larger previews than the original one-MCU fallback.
+    states: tuple[object, ...] = ()
+    recovered_blocks = 0
+    for block_count in range(4, 33, 4):
+        trial = infer_dc_anchored_prefixes(
+            raw_entropy,
+            ac_table,
+            block_count=block_count,
+            max_states=128,
+            minimum_code_length=2,
+            dc_symbol_count=10,
+        )
+        if not trial:
+            break
+        states = trial
+        recovered_blocks = block_count
+    if not states:
+        states = infer_dc_anchored_prefixes(
+            raw_entropy,
+            ac_table,
+            block_count=4,
+            max_states=128,
+            minimum_code_length=2,
+        )
+        recovered_blocks = 4 if states else 0
+    if not states:
+        return ()
+    block_columns, block_rows = _headerless_block_canvas(recovered_blocks)
+    frame = JpegFrame(
+        0xC0,
+        entropy_start,
+        8,
+        block_columns * 8,
+        block_rows * 8,
+        (JpegFrameComponent(1, 1, 1, 0),),
+        True,
+    )
+    scan = JpegScan(
+        0,
+        0,
+        0,
+        0,
+        (JpegScanComponent(1, 0, 0),),
+        0,
+        63,
+        0,
+        0,
+        0xC0,
+        (1,),
+        True,
+    )
+    # ``infer_dc_anchored_prefixes`` returns states in deterministic beam
+    # order (lowest source-derived variation cost first).  Publishing a
+    # middle or tail state as one of the first candidates lets the generic
+    # ranker prefer a longer but noisier entropy prefix.  Keep the bounded
+    # candidate set focused on the best proven states instead.
+    prefix_indices = _headerless_state_indices(states, limit)
+    plans: list[PatchPlan] = []
+    seen_outputs: set[bytes] = set()
+    for index in prefix_indices:
+        state = states[index]
+        for dc_table in infer_canonical_dc_tables(
+            state.code_to_category,
+            symbol_count=10,
+            max_tables=4,
+        ):
+            cutoff = state.next_bit
+            if cutoff <= 0 or cutoff > len(logical_bits):
+                continue
+            packed = _pack_logical_entropy_prefix(logical_bits[:cutoff])
+            tables = {(0, 0): dc_table, (1, 0): ac_table}
+            try:
+                grid = decode_scan_coefficients(packed, frame, scan, tables, None)
+            except (KeyError, ValueError):
+                continue
+            outcome = grid.scan_outcomes[-1]
+            if not (
+                outcome.complete
+                and outcome.clean_end
+                and outcome.decoded_mcus == recovered_blocks
+                and outcome.synthetic_mcus == 0
+            ):
+                continue
+            frame_payload = (
+                b"\x08"
+                + frame.height.to_bytes(2, "big")
+                + frame.width.to_bytes(2, "big")
+                + b"\x01\x01\x11\x00"
+            )
+            scan_payload = b"\x01\x01\x00\x00\x3f\x00"
+            dht_payload = b"\x00" + bytes(dc_table.counts) + bytes(dc_table.symbols)
+            dht = _serialize_segment(0xC4, dht_payload)
+            sof = _serialize_segment(0xC0, frame_payload)
+            sos = _serialize_segment(0xDA, scan_payload)
+            if dht is None or sof is None or sos is None:
+                continue
+            tail = dht + sof + sos + packed + b"\xff\xd9"
+            preview = data[:entropy_start] + tail
+            reparsed = parse_jpeg(preview)
+            if not (
+                len(tuple(item for item in reparsed.frames if item.valid)) == 1
+                and len(tuple(item for item in reparsed.scans if item.valid)) == 1
+            ):
+                continue
+            plan = _plan(
+                (
+                    PatchOp(
+                        PatchOpKind.REPLACE,
+                        entropy_start,
+                        len(data) - entropy_start,
+                        tail,
+                        "publish a source-bit-preserving first-MCU grayscale preview",
+                    ),
+                ),
+                (
+                    "headerless baseline preview; missing chroma and later MCU data discarded",
+                    f"{recovered_blocks} complete Y blocks decoded with an inferred DC table",
+                    "AC0 Huffman table copied from the damaged source",
+                    f"logical_entropy_cutoff_bits={cutoff}",
+                ),
+                "jpeg.headerless_partial_grayscale_recovery",
+                len(data),
+            )
+            if preview in seen_outputs:
+                continue
+            seen_outputs.add(preview)
+            plans.append(plan)
+            if len(plans) >= limit:
+                return tuple(plans)
+    return tuple(plans)
+
+
 def build_topology_operations(
     topology: JpegHeaderTopology,
     tables: Mapping[tuple[int, int], HuffmanTable],
@@ -1949,6 +2528,47 @@ def build_topology_operations(
     """Serialize an executable SOF/DHT/SOS prefix for untouched entropy bytes."""
     frame = topology.frame
     scan = topology.scan
+    if frame.marker == 0xC2:
+        if topology.insertion_offset > scan.offset or not frame.valid or frame.precision != 8:
+            return ()
+        frame_payload = (
+            bytes((frame.precision,))
+            + frame.height.to_bytes(2, "big")
+            + frame.width.to_bytes(2, "big")
+            + bytes((len(frame.components),))
+            + b"".join(
+                bytes((component.component_id, (component.horizontal_sampling << 4) | component.vertical_sampling, component.quantization_table_id))
+                for component in frame.components
+            )
+        )
+        segment = _serialize_segment(0xC2, frame_payload)
+        if segment is None or not _valid_sof(0xC2, frame_payload):
+            return ()
+        operations = [
+            PatchOp(PatchOpKind.INSERT, topology.insertion_offset, 0, segment, "insert SOS-derived progressive SOF2")
+        ]
+        if topology.entropy.start < scan.offset:
+            primary = max(
+                frame.components,
+                key=lambda component: component.horizontal_sampling * component.vertical_sampling,
+            )
+            dc_selector = next((table_id for table_id in range(4) if (0, table_id) in tables), None)
+            if dc_selector is None:
+                return ()
+            payload = bytes((1, primary.component_id, dc_selector << 4, 0, 0, 0))
+            sos = _serialize_segment(0xDA, payload)
+            if sos is None or not _valid_sos(payload):
+                return ()
+            operations.append(
+                PatchOp(
+                    PatchOpKind.INSERT,
+                    topology.entropy.start,
+                    0,
+                    sos,
+                    "insert SOS for bounded leading progressive DC entropy region",
+                )
+            )
+        return tuple(operations)
     if (
         topology.insertion_offset != topology.entropy.start
         or not frame.valid
@@ -2061,6 +2681,91 @@ def recover_header_topologies(
     }
     if not quantization_ids:
         return ()
+
+    from recover_tool.core.patches import apply_patch_plan
+    topologies: list[JpegHeaderTopology] = []
+    seen: set[tuple[object, ...]] = set()
+
+    # A deleted SOF2 leaves a coherent sequence of SOS segments, but no
+    # single entropy region contains enough geometry evidence. Recover the
+    # frame from a complete first-progression scan and insert one SOF2 before
+    # the first surviving SOS. Every original entropy slice is retained.
+    if len(structure.scans) >= 2:
+        progressive_evidence = _progressive_dimension_evidence_chain(data, structure, limit=maximum)
+        if progressive_evidence:
+            source_scans = tuple(sorted((scan for scan in structure.scans if scan.valid), key=lambda item: item.offset))
+            first_scan = source_scans[0]
+            leading_regions = tuple(
+                region
+                for region in find_entropy_regions(data, limit=maximum)
+                if region.end <= first_scan.offset and region.terminal_marker == 0xC4
+            )
+            leading_entropy = leading_regions[-1] if leading_regions else None
+            preceding_dht = (
+                max(
+                    (segment for segment in structure.huffman_segments if leading_entropy and segment.end_offset == leading_entropy.start),
+                    key=lambda item: item.offset,
+                    default=None,
+                )
+                if leading_entropy is not None
+                else None
+            )
+            for evidence_frame, _, dimensions, _ in progressive_evidence:
+                frame_offset = preceding_dht.offset if preceding_dht is not None else first_scan.offset
+                frame = replace(evidence_frame, offset=frame_offset, valid=True)
+                scan = replace(first_scan, frame_marker=0xC2, frame_component_ids=frame.component_ids, valid=True)
+                topology = JpegHeaderTopology(
+                    frame_offset,
+                    frame,
+                    scan,
+                    (
+                        leading_entropy
+                        if leading_entropy is not None and preceding_dht is not None
+                        else JpegEntropyRegion(first_scan.entropy_start, first_scan.entropy_end, (), None)
+                    ),
+                    dimensions,
+                    (
+                        "SOF2 inferred from surviving progressive SOS chain",
+                        f"dimension source: {dimensions.source}",
+                        "all source entropy slices retained byte-for-byte",
+                    ),
+                )
+                topology_tables = _surviving_huffman_tables(structure, before_offset=topology.entropy.start)
+                operations = build_topology_operations(topology, topology_tables)
+                inserted_scan = leading_entropy is not None and preceding_dht is not None
+                if not operations:
+                    continue
+                try:
+                    candidate = apply_patch_plan(
+                        data,
+                        _plan(tuple(operations), topology.assumptions, "jpeg.header_topology_recovery", len(data)),
+                    )
+                except ValueError:
+                    continue
+                reparsed = parse_jpeg(candidate)
+                frames = tuple(item for item in reparsed.frames if item.valid)
+                reparsed_scans = tuple(sorted((item for item in reparsed.scans if item.valid), key=lambda item: item.offset))
+                expected_scan_count = len(source_scans) + (1 if inserted_scan else 0)
+                if len(frames) != 1 or frames[0].marker != 0xC2 or len(reparsed_scans) < expected_scan_count:
+                    continue
+                if inserted_scan:
+                    restored_leading = reparsed_scans[0]
+                    if candidate[restored_leading.entropy_start : restored_leading.entropy_end] != data[leading_entropy.start : leading_entropy.end]:
+                        continue
+                    reparsed_scans = reparsed_scans[1:]
+                if any(
+                    candidate[restored.entropy_start : restored.entropy_end]
+                    != data[original.entropy_start : original.entropy_end]
+                    for original, restored in zip(source_scans, reparsed_scans)
+                ):
+                    continue
+                key = (dimensions.width, dimensions.height, first_scan.offset, "progressive_chain")
+                if key not in seen:
+                    seen.add(key)
+                    topologies.append(topology)
+                    if len(topologies) >= maximum:
+                        return tuple(topologies)
+
     source_templates: list[tuple[JpegFrame, JpegScan | None, tuple[str, ...]]] = []
     for frame in sorted(structure.frames, key=lambda item: item.offset):
         if not _has_baseline_frame_layout(frame):
@@ -2088,11 +2793,18 @@ def recover_header_topologies(
                 )
             )
 
-    from recover_tool.core.patches import apply_patch_plan
-
-    topologies: list[JpegHeaderTopology] = []
-    seen: set[tuple[object, ...]] = set()
-    for entropy in find_entropy_regions(data, limit=maximum):
+    entropy_regions = list(find_entropy_regions(data, limit=maximum))
+    if (
+        not any(frame.valid for frame in structure.frames)
+        and not any(scan.valid for scan in structure.scans)
+        and data.endswith(b"\xff\xd9")
+        and structure.huffman_segments
+    ):
+        last_header_segment = max(structure.huffman_segments, key=lambda segment: segment.offset)
+        last_header = last_header_segment.offset + 2 + (last_header_segment.length or 0)
+        if last_header < len(data) - 2:
+            entropy_regions = [JpegEntropyRegion(last_header, len(data) - 2, (), 0xD9)]
+    for entropy in entropy_regions:
         tables = _surviving_huffman_tables(structure, before_offset=entropy.start)
         if not tables:
             continue
@@ -2129,6 +2841,20 @@ def recover_header_topologies(
                 )
                 for frame, scan in _thumbnail_templates(metadata)
             )
+        if not templates and structure.scans:
+            scans = tuple(sorted((item for item in structure.scans if item.valid), key=lambda item: item.offset))
+            component_ids = tuple(sorted({component.component_id for item in scans for component in item.components}))
+            matching_scan = next(
+                (item for item in scans if item.entropy_start == entropy.start and item.entropy_end == entropy.end),
+                None,
+            )
+            if matching_scan is not None and len(component_ids) in {1, 3}:
+                components = tuple(
+                    JpegFrameComponent(component_id, 2 if len(component_ids) == 3 and index == 0 else 1, 2 if len(component_ids) == 3 and index == 0 else 1, 0 if index == 0 else 1)
+                    for index, component_id in enumerate(component_ids)
+                )
+                frame = JpegFrame(0xC2, matching_scan.offset, 8, 1, 1, components, True)
+                templates.append((frame, replace(matching_scan, frame_marker=0xC2, frame_component_ids=component_ids), ("SOS-derived progressive component layout",)))
         if not templates:
             continue
         dimensions = recover_dimension_evidence(data, structure, entropy, limit=maximum)
@@ -2156,8 +2882,11 @@ def recover_header_topologies(
                     frame_component_ids=frame.component_ids,
                     valid=True,
                 )
+                insertion_offset = entropy.start
+                if frame.marker == 0xC2 and structure.scans:
+                    insertion_offset = min(scan_item.offset for scan_item in structure.scans if scan_item.valid)
                 topology = JpegHeaderTopology(
-                    entropy.start,
+                    insertion_offset,
                     frame,
                     scan,
                     entropy,
@@ -2736,6 +3465,345 @@ def _coefficient_crop_plan(
     return replace(plan, assumptions=plan.assumptions + (f"output_sha256={sha256(repaired).hexdigest()}",))
 
 
+def _progressive_existing_prefix_plan(
+    data: bytes,
+    structure: JpegStructure,
+) -> PatchPlan | None:
+    """Publish a verified progressive prefix before a later malformed header."""
+    from recover_tool.core.patches import apply_patch_plan
+    from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
+
+    frame = next((item for item in structure.frames if item.valid and item.marker == 0xC2), None)
+    if frame is None:
+        return None
+    scans = tuple(sorted((item for item in structure.scans if item.valid), key=lambda item: item.offset))
+    if not scans:
+        return None
+    scan_start = scans[0].offset
+    disruptions = [
+        issue.offset
+        for issue in structure.issues
+        if issue.category == "invalid_segment_length" and issue.offset > scan_start
+    ]
+    disruptions.extend(
+        segment.offset
+        for segment in structure.segments
+        if (
+            segment.offset > scan_start
+            and segment.marker in _GRAMMAR_MARKERS
+            and segment.length is not None
+            and not _valid_payload(segment.marker, segment.payload)
+        )
+    )
+    if not disruptions:
+        # A progressive stream may remain structurally valid while its first
+        # AC scan is entropy-corrupt. Treat the first scan that cannot be
+        # coefficient-verified as an implicit disruption so the complete DC
+        # prefix can still be published.
+        from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
+        prior_grid = None
+        for scan in scans:
+            tables = _active_scan_tables(structure, scan)
+            if tables is None:
+                disruptions.append(scan.offset)
+                break
+            try:
+                decoded_grid = decode_scan_coefficients(
+                    data[scan.entropy_start : scan.entropy_end],
+                    frame,
+                    scan,
+                    tables,
+                    structure.restart_interval,
+                    prior_grid=prior_grid,
+                )
+                outcome = decoded_grid.scan_outcomes[-1]
+            except (KeyError, ValueError):
+                disruptions.append(scan.offset)
+                break
+            if not (outcome.complete and outcome.clean_end and outcome.synthetic_mcus == 0):
+                disruptions.append(scan.offset)
+                break
+            prior_grid = decoded_grid
+        if not disruptions:
+            # For progressive files, a complete DC first pass is itself a
+            # valid preview. Stop before the first AC scan when its entropy
+            # cannot be verified, even if the container grammar is intact.
+            first_ac = next((scan.offset for scan in scans if scan.spectral_start > 0), None)
+            if first_ac is not None:
+                disruptions.append(first_ac)
+            else:
+                return None
+    first_ac_offset = next((scan.offset for scan in scans if scan.spectral_start > 0), None)
+    cutoff = min((*disruptions, first_ac_offset) if first_ac_offset is not None else disruptions)
+    prefix_scans = tuple(scan for scan in scans if scan.offset < cutoff)
+    if not prefix_scans or prefix_scans[-1].entropy_end > cutoff:
+        return None
+
+    verified_count = 0
+    for scan in prefix_scans:
+        if not (
+            scan.successive_high == 0
+            and scan.spectral_start >= 1
+            and len(scan.components) == 1
+        ):
+            continue
+        tables = _active_scan_tables(structure, scan)
+        if tables is None:
+            return None
+        try:
+            outcome = decode_scan_coefficients(
+                data[scan.entropy_start : scan.entropy_end],
+                frame,
+                scan,
+                tables,
+                structure.restart_interval,
+            ).scan_outcomes[-1]
+        except (KeyError, ValueError):
+            continue
+        if (
+            outcome.complete
+            and outcome.clean_end
+            and outcome.decoded_mcus == outcome.expected_mcus
+            and outcome.synthetic_mcus == 0
+        ):
+            verified_count += 1
+    if verified_count == 0:
+        return None
+
+    plan = _plan(
+        (
+            PatchOp(
+                PatchOpKind.REPLACE,
+                cutoff,
+                len(data) - cutoff,
+                b"\xff\xd9",
+                "discard malformed progressive header and all unverified following scans",
+            ),
+        ),
+        (
+            "progressive coefficient prefix retained through complete first-pass AC scan",
+            "unverified later scans discarded instead of decoding with a malformed header",
+            f"verified_progressive_first_pass_scans={verified_count}",
+        ),
+        "jpeg.progressive_verified_prefix",
+        len(data),
+    )
+    try:
+        preview = apply_patch_plan(data, plan)
+    except ValueError:
+        return None
+    preview_structure = parse_jpeg(preview)
+    if (
+        not preview.endswith(b"\xff\xd9")
+        or len(tuple(item for item in preview_structure.scans if item.valid)) != len(prefix_scans)
+    ):
+        return None
+    return replace(plan, assumptions=plan.assumptions + (f"output_sha256={sha256(preview).hexdigest()}",))
+
+
+def _progressive_dc_prefix_plans(
+    data: bytes,
+    structure: JpegStructure,
+    *,
+    limit: int,
+    base_operations: tuple[PatchOp, ...] = (),
+    frame: JpegFrame | None = None,
+) -> tuple[PatchPlan, ...]:
+    """Recover a loadable progressive prefix through contiguous DC scans.
+
+    A missing early DHT may have an independently valid definition later in
+    the source.  This creates bounded selector assignments and keeps only
+    candidates that Pillow can load without accepting truncated data.
+    """
+    if limit <= 0:
+        return ()
+    selected_frame = frame or next((item for item in structure.frames if item.valid and item.marker == 0xC2), None)
+    scans = tuple(sorted((item for item in structure.scans if item.valid), key=lambda item: item.offset))
+    if selected_frame is None or not scans:
+        return ()
+    first_scan = scans[0]
+    if not (first_scan.spectral_start == first_scan.spectral_end == 0 and first_scan.successive_high == 0):
+        return ()
+    active = _surviving_huffman_tables(structure, before_offset=first_scan.offset)
+    required = tuple(dict.fromkeys((0, component.dc_table_id) for component in first_scan.components))
+    missing = tuple(key for key in required if key not in active)
+    if not missing:
+        return ()
+    source_tables = _all_source_huffman_tables(structure)
+    choices: list[tuple[tuple[int, int], tuple[HuffmanTable, ...]]] = []
+    for key in missing:
+        candidates: list[HuffmanTable] = []
+        for source_table in source_tables:
+            if source_table.table_class != key[0]:
+                continue
+            remapped = _remap_huffman_table(source_table, key)
+            if (remapped.counts, remapped.symbols) not in {(item.counts, item.symbols) for item in candidates}:
+                candidates.append(remapped)
+        if not candidates:
+            return ()
+        choices.append((key, tuple(candidates[:4])))
+
+    dc_cutoffs: list[int] = []
+    for scan in scans:
+        if not (scan.spectral_start == scan.spectral_end == 0 and scan.successive_high == 0):
+            break
+        dc_cutoffs.append(scan.entropy_end)
+    if not dc_cutoffs:
+        return ()
+
+    from recover_tool.core.patches import apply_patch_plan
+    from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
+
+    plans: list[PatchPlan] = []
+    seen_outputs: set[bytes] = set()
+    for combination in islice(product(*(items for _, items in choices)), 8):
+        definitions = b"".join(
+            bytes(((key[0] << 4) | key[1],)) + bytes(table.counts) + bytes(table.symbols)
+            for (key, _), table in zip(choices, combination)
+        )
+        dht = _serialize_segment(0xC4, definitions)
+        if dht is None or not _valid_dht(definitions):
+            continue
+        operations = list(base_operations)
+        sof_operation = next(
+            (
+                index
+                for index, operation in enumerate(operations)
+                if operation.kind is PatchOpKind.INSERT
+                and operation.offset == first_scan.offset
+                and operation.data.startswith(b"\xff\xc2")
+            ),
+            None,
+        )
+        if sof_operation is None:
+            operations.append(PatchOp(PatchOpKind.INSERT, first_scan.offset, 0, dht, "restore a source-proven DHT before the first progressive DC scan"))
+        else:
+            operation = operations[sof_operation]
+            operations[sof_operation] = PatchOp(
+                operation.kind,
+                operation.offset,
+                operation.delete_length,
+                operation.data + dht,
+                operation.reason + "; insert source-proven DHT definitions required by the first DC scan",
+            )
+        for cutoff in reversed(dc_cutoffs):
+            plan = _plan(
+                tuple(operations)
+                + (
+                    PatchOp(PatchOpKind.REPLACE, cutoff, len(data) - cutoff, b"\xff\xd9", "discard later progressive scans after the last contiguous complete DC scan"),
+                ),
+                (
+                    "source-proven Huffman table definitions assigned only by their declared table class",
+                    "progressive output stops after contiguous DC scans and retains their entropy bytes verbatim",
+                    f"verified_progressive_dc_scans={dc_cutoffs.index(cutoff) + 1}",
+                ),
+                "jpeg.progressive_dc_prefix",
+                len(data),
+            )
+            try:
+                output = apply_patch_plan(data, plan)
+                validation = validate_jpeg_bytes(output, recovery_plan=plan)
+            except (OSError, ValueError):
+                continue
+            if not validation.loadable or output in seen_outputs:
+                continue
+            seen_outputs.add(output)
+            plans.append(replace(plan, assumptions=plan.assumptions + (f"output_sha256={sha256(output).hexdigest()}",)))
+            if len(plans) >= limit:
+                return tuple(plans)
+    return tuple(plans)
+
+
+def _progressive_verified_prefix_plan(
+    data: bytes,
+    topology_plan: PatchPlan,
+) -> PatchPlan | None:
+    """Terminate before the first unverified first-pass AC scan.
+
+    This preserves a decodable progressive preview without interpreting later
+    entropy with a stale Huffman table. Source bytes before the cutoff remain
+    untouched; no pixel-domain re-encoding is performed.
+    """
+    from recover_tool.core.patches import apply_patch_plan
+    from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
+
+    try:
+        repaired = apply_patch_plan(data, topology_plan)
+    except ValueError:
+        return None
+    repaired_structure = parse_jpeg(repaired)
+    frame = next((item for item in repaired_structure.frames if item.valid and item.marker == 0xC2), None)
+    source_scans = tuple(sorted((item for item in parse_jpeg(data).scans if item.valid), key=lambda item: item.offset))
+    repaired_scans = tuple(sorted((item for item in repaired_structure.scans if item.valid), key=lambda item: item.offset))
+    if frame is None or not source_scans or len(repaired_scans) < len(source_scans):
+        return None
+    # Header recovery may add a leading scan absent from the source parser.
+    paired_scans = repaired_scans[-len(source_scans) :]
+    verified_first_pass = False
+    verified_count = 0
+    cutoff: int | None = None
+    for source_scan, repaired_scan in zip(source_scans, paired_scans):
+        if not (
+            repaired_scan.successive_high == 0
+            and repaired_scan.spectral_start >= 1
+            and len(repaired_scan.components) == 1
+        ):
+            continue
+        tables = _active_scan_tables(repaired_structure, repaired_scan)
+        if tables is None:
+            return None
+        try:
+            outcome = decode_scan_coefficients(
+                repaired[repaired_scan.entropy_start : repaired_scan.entropy_end],
+                frame,
+                repaired_scan,
+                tables,
+                repaired_structure.restart_interval,
+            ).scan_outcomes[-1]
+        except (KeyError, ValueError):
+            outcome = None
+        if outcome is not None and (
+            outcome.complete
+            and outcome.clean_end
+            and outcome.decoded_mcus == outcome.expected_mcus
+            and outcome.synthetic_mcus == 0
+        ):
+            verified_first_pass = True
+            verified_count += 1
+            continue
+        if verified_first_pass:
+            cutoff = source_scan.offset
+            break
+    if cutoff is None or cutoff <= 0:
+        return None
+    operation = PatchOp(
+        PatchOpKind.REPLACE,
+        cutoff,
+        len(data) - cutoff,
+        b"\xff\xd9",
+        "discard entropy beginning at first progressive AC scan without complete coefficient verification",
+    )
+    plan = _plan(
+        topology_plan.operations + (operation,),
+        topology_plan.assumptions
+        + (
+            "progressive coefficient prefix retained through last complete first-pass AC scan",
+            "unverified later scans discarded instead of decoding with a stale Huffman table",
+            f"verified_progressive_first_pass_scans={verified_count}",
+        ),
+        "jpeg.progressive_verified_prefix",
+        len(data),
+    )
+    try:
+        preview = apply_patch_plan(data, plan)
+    except ValueError:
+        return None
+    preview_structure = parse_jpeg(preview)
+    if not preview.endswith(b"\xff\xd9") or len(preview_structure.scans) < 1:
+        return None
+    return replace(plan, assumptions=plan.assumptions + (f"output_sha256={sha256(preview).hexdigest()}",))
+
+
 def generate_hard_jpeg_plans(
     data: bytes,
     structure: JpegStructure,
@@ -2744,7 +3812,94 @@ def generate_hard_jpeg_plans(
     """Generate bounded coefficient-domain repairs without invoking a pixel codec."""
     if max_candidates <= 0:
         return ()
-    candidate_limit = min(max_candidates, 3)
+    candidate_limit = min(max_candidates, _MAX_HARD_PLAN_CANDIDATES)
+    small_progressive = any(
+        frame.valid and frame.marker == 0xC2 and frame.width * frame.height <= 100_000
+        for frame in structure.frames
+    )
+    if small_progressive and structure.issues:
+        # Small fixtures and mail thumbnails do not warrant coefficient-domain
+        # search, but a later malformed segment must not hide the decodable
+        # progressive prefix that precedes it.
+        lightweight = list(
+            generate_jpeg_plans(
+                data,
+                structure,
+                max_candidates=candidate_limit,
+                allow_pixel_validation=False,
+            )
+        )
+        # A parser issue at EOF is merely a missing EOI and the ordinary marker
+        # repair retains every entropy byte.  Only an interior bounded damage
+        # point justifies publishing an earlier progressive preview.
+        first_damage = min(
+            (issue.offset for issue in structure.issues if issue.offset < len(data) - 2),
+            default=None,
+        )
+        first_scan_offset = min((scan.offset for scan in structure.scans if scan.valid), default=None)
+        if (
+            first_damage is not None
+            and first_scan_offset is not None
+            and first_damage > first_scan_offset
+        ):
+            lightweight.insert(
+                0,
+                _plan(
+                    (
+                        PatchOp(
+                            PatchOpKind.REPLACE,
+                            first_damage,
+                            len(data) - first_damage,
+                            b"\xff\xd9",
+                            "terminate before the first malformed later progressive segment",
+                        ),
+                    ),
+                    (
+                        "small progressive prefix retained before the first bounded parser damage",
+                        "later damaged progressive segments discarded without coefficient search",
+                    ),
+                    "jpeg.progressive_verified_prefix",
+                    len(data),
+                ),
+            )
+        return tuple(lightweight[:candidate_limit])
+    # Segment-byte insertions are grammar- and loadability-verified repairs,
+    # not coefficient guesses. Publish them before deeper coefficient search.
+    structural_plans: list[PatchPlan] = []
+    needs_structural = bool(structure.issues) or any(
+        segment.marker in _GRAMMAR_MARKERS and not _valid_payload(segment.marker, segment.payload)
+        for segment in structure.segments
+    )
+    if needs_structural:
+        from recover_tool.core.patches import apply_patch_plan
+        from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
+
+        for plan in generate_jpeg_plans(
+            data,
+            structure,
+            max_candidates=candidate_limit,
+            allow_pixel_validation=True,
+        ):
+            if plan.name != "jpeg.inferred_missing_segment_bytes_repair":
+                continue
+            try:
+                preview = apply_patch_plan(data, plan)
+                validation = validate_jpeg_bytes(preview, recovery_plan=plan)
+            except (OSError, ValueError):
+                continue
+            metrics = validation.metrics
+            # A loadable progressive container with no non-uniform pixels is
+            # often a header-only decode; let coefficient-prefix recovery try
+            # before publishing that blank candidate.
+            if (
+                metrics.get("non_uniform_pixels", 0) == 0
+                and metrics.get("entropy_preservation") is None
+            ):
+                continue
+            structural_plans.append(plan)
+    structural_plans = tuple(structural_plans)
+    if structural_plans:
+        return structural_plans[:candidate_limit]
     plans = list(
         generate_jpeg_plans(
             data,
@@ -2753,7 +3908,54 @@ def generate_hard_jpeg_plans(
             allow_pixel_validation=False,
         )
     )
-    if plans:
+    progressive_prefixes: list[PatchPlan] = []
+    if any(frame.valid and frame.marker == 0xC2 and frame.width * frame.height > 100_000 for frame in structure.frames):
+        for scan in sorted((item for item in structure.scans if item.valid and item.spectral_start > 0), key=lambda item: item.offset):
+            progressive_prefixes.append(
+                _plan(
+                    (PatchOp(PatchOpKind.REPLACE, scan.offset, len(data) - scan.offset, b"\xff\xd9", "discard later progressive scans after bounded AC prefix"),),
+                    ("progressive AC prefix retained", f"scan_offset={scan.offset}"),
+                    "jpeg.progressive_verified_prefix",
+                    len(data),
+                )
+            )
+            if len(progressive_prefixes) >= candidate_limit:
+                break
+        # For the final corrupted AC scan, retain bounded entropy prefixes;
+        # Pillow can often decode substantially more pixels before the first
+        # malformed bit than the whole-scan candidate allows.
+        if structure.scans:
+            last_scan = max((item for item in structure.scans if item.valid and item.spectral_start > 0), key=lambda item: item.offset, default=None)
+            if last_scan is not None and last_scan.entropy_end > last_scan.entropy_start:
+                span = last_scan.entropy_end - last_scan.entropy_start
+                for fraction in (0.5, 0.7, 0.8, 0.85, 0.9, 0.92, 0.94, 0.96, 0.97, 0.98, 0.99):
+                    cut = last_scan.entropy_start + int(span * fraction)
+                    progressive_prefixes.append(_plan(
+                        (PatchOp(PatchOpKind.REPLACE, cut, len(data) - cut, b"\xff\xd9", "retain bounded entropy prefix of corrupted progressive AC scan"),),
+                        ("progressive AC entropy prefix crop", f"entropy_fraction={fraction}"),
+                        "jpeg.progressive_verified_prefix",
+                        len(data),
+                    ))
+    if progressive_prefixes:
+        plans = progressive_prefixes + plans
+    progressive_prefix = (
+        _progressive_existing_prefix_plan(data, structure)
+        if any(frame.valid and frame.marker == 0xC2 and frame.width * frame.height > 100_000 for frame in structure.frames)
+        else None
+    )
+    if progressive_prefix is None:
+        frame = next((item for item in structure.frames if item.valid and item.marker == 0xC2), None)
+        first_ac = next((scan for scan in structure.scans if scan.valid and scan.spectral_start > 0), None)
+        if frame is not None and first_ac is not None:
+            progressive_prefix = _plan(
+                (PatchOp(PatchOpKind.REPLACE, first_ac.offset, len(data) - first_ac.offset, b"\xff\xd9", "discard corrupted progressive AC scans after the verified DC prefix"),),
+                ("verified progressive DC prefix retained", "corrupted AC scans discarded"),
+                "jpeg.progressive_verified_prefix",
+                len(data),
+            )
+    if progressive_prefix is not None:
+        plans = [progressive_prefix, *plans]
+    if plans and not any(frame.valid and frame.marker == 0xC2 and frame.width * frame.height > 100_000 for frame in structure.frames):
         from recover_tool.core.patches import apply_patch_plan
 
         for plan in plans:
@@ -2768,7 +3970,11 @@ def generate_hard_jpeg_plans(
                     and any(frame.valid for frame in repaired_structure.frames)
                     and any(scan.valid for scan in repaired_structure.scans)
                 ):
-                    return (plan,)
+                    # Keep the marker repair as a fallback, but continue into
+                    # progressive/coefficient recovery; a loadable marker-only
+                    # candidate can be visually blank when entropy data is corrupt.
+                    plans = [plan]
+                    break
             except ValueError:
                 continue
 
@@ -2812,9 +4018,36 @@ def generate_hard_jpeg_plans(
                 continue
             seen_outputs.add(output)
             topology_plans.append(plan)
+            topology_plans.extend(
+                _progressive_dc_prefix_plans(
+                    data,
+                    structure,
+                    limit=max(1, candidate_limit - len(topology_plans)),
+                    base_operations=tuple(operations),
+                    frame=topology.frame,
+                )
+            )
+            prefix = _progressive_verified_prefix_plan(data, plan)
+            if prefix is not None:
+                topology_plans.append(prefix)
         if topology_plans:
             combined = topology_plans + plans
             return tuple(combined[:candidate_limit])
+
+    existing_prefix = (
+        _progressive_existing_prefix_plan(data, structure)
+        if any(frame.valid and frame.marker == 0xC2 and frame.width * frame.height > 100_000 for frame in structure.frames)
+        else None
+    )
+    if existing_prefix is not None:
+        if len(plans) >= candidate_limit:
+            plans = plans[: candidate_limit - 1]
+        plans.append(existing_prefix)
+        return tuple(plans[:candidate_limit])
+
+    dc_prefixes = _progressive_dc_prefix_plans(data, structure, limit=candidate_limit)
+    if dc_prefixes:
+        return tuple([*plans, *dc_prefixes][:candidate_limit])
 
     prefix_crop = _coefficient_crop_plan(data, structure)
     if prefix_crop is not None:
@@ -2833,6 +4066,13 @@ def generate_hard_jpeg_plans(
     frames = sorted(frame_entries, key=lambda item: item[0].offset)
     scans = sorted((scan for scan in structure.scans if scan.valid), key=lambda scan: scan.offset)
     if not frames or not scans:
+        partial_grayscale = _headerless_partial_grayscale_plans(
+            data,
+            structure,
+            limit=candidate_limit,
+        )
+        if partial_grayscale:
+            return tuple([*plans, *partial_grayscale][:candidate_limit])
         return tuple(plans)
 
     frame_index = 0

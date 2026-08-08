@@ -1,7 +1,7 @@
 from recover_tool.core.model import FileType
 from recover_tool.formats.pdf.detect import detect_pdf
 from recover_tool.formats.pdf.parse import parse_pdf
-from recover_tool.formats.pdf.tokenize import _tokenize_pdf_window, tokenize_pdf
+from recover_tool.formats.pdf.tokenize import _tokenize_pdf_window, tokenize_pdf, tokenize_pdf_relaxed
 from tests.builders.pdf import minimal_pdf
 
 import pytest
@@ -105,6 +105,50 @@ def test_missing_length_stream_followed_by_ordinary_object_is_recoverable():
 
     assert {obj.number for obj in graph.objects} == {1, 2}
     assert graph.objects[0].stream is not None and graph.objects[0].stream.valid
+
+
+def test_bad_stream_length_with_line_delimiter_keeps_partial_tail_for_resync() -> None:
+    source = (
+        b"1 0 obj << /Length 999 >>\nstream\npayload\nendstream\nendobj\n"
+        b"2 0 obj << /Type /Font >> endobj\n"
+        b"3 0 obj << /Type /Font >> endobj\n"
+        b"4 0 obj << /Length 999 >>\nstream\nunterminated"
+    )
+
+    graph = parse_pdf(source)
+
+    assert 1 not in {obj.number for obj in graph.objects}
+    assert {obj.number for obj in graph.orphan_objects} >= {2, 3}
+
+
+def test_bad_stream_length_accepts_joined_endstream_with_two_verified_objects() -> None:
+    source = (
+        b"1 0 obj << /Length 999 >>\nstream\npayloadendstream\nendobj\n"
+        b"2 0 obj << /Type /Font >> endobj\n"
+        b"3 0 obj << /Type /Font >> endobj\n"
+        b"4 0 obj << /Length 999 >>\nstream\nunterminated"
+    )
+
+    graph = parse_pdf(source, tokenizer=tokenize_pdf_relaxed)
+
+    first = next(obj for obj in graph.objects if obj.number == 1)
+    assert first.stream is not None
+    assert first.stream.decoded == b"payload"
+    assert {obj.number for obj in graph.objects} >= {1, 2, 3}
+
+
+def test_default_tokenizer_keeps_joined_endstream_for_orphan_resync() -> None:
+    source = (
+        b"1 0 obj << /Length 999 >>\nstream\npayloadendstream\nendobj\n"
+        b"2 0 obj << /Type /Font >> endobj\n"
+        b"3 0 obj << /Type /Font >> endobj\n"
+        b"4 0 obj << /Length 999 >>\nstream\nunterminated"
+    )
+
+    graph = parse_pdf(source)
+
+    assert 1 not in {obj.number for obj in graph.objects}
+    assert {obj.number for obj in graph.orphan_objects} >= {2, 3}
 
 
 @pytest.mark.parametrize(

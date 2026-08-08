@@ -119,7 +119,14 @@ def _decode_work_budget(
     small floor for short valid scans.  Exceeding this budget is a validation
     failure, never a reason to synthesize coefficients.
     """
-    source_units = 256 if restart_interval and restart_interval > 0 else 64
+    # Progressive scans carry refinement state across the full MCU grid and
+    # need a larger bounded allowance than baseline scans. Keep the budget
+    # finite, but avoid rejecting large valid first-pass scans before any
+    # coefficient evidence can be collected.
+    # Keep routine validation bounded. Deep progressive recovery supplies its
+    # own candidate evidence, so normal scans do not need the exploratory
+    # allowance used during targeted recovery.
+    source_units = 1024 if len(scan_bytes) > 4_000 else (512 if restart_interval and restart_interval > 0 else 256)
     return max(4096, len(scan_bytes) * source_units)
 
 
