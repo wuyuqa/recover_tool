@@ -12,6 +12,7 @@ from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, File
 from recover_tool.formats.eml.analysis import analyze_eml_bytes, strict_transfer_decode
 from recover_tool.formats.eml.model import EmlStructure, MimePart
 from recover_tool.formats.eml.parse import header_interpretations, parse_eml
+from recover_tool.formats.eml.priors import EmlPrior, matching_eml_content_priors
 
 _BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
 _HEADER_NAME = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
@@ -1229,10 +1230,40 @@ def _rewrap_unbounded_parts_plan(data: bytes, structure: EmlStructure) -> PatchP
     )
 
 
-def generate_eml_plans(data: bytes, structure: EmlStructure) -> tuple[PatchPlan, ...]:
+def generate_eml_plans(
+    data: bytes,
+    structure: EmlStructure,
+    *,
+    eml_priors: tuple[EmlPrior, ...] = (),
+    allow_same_content_completion: bool = False,
+) -> tuple[PatchPlan, ...]:
     """Create a small, deterministic set of evidence-backed EML patch plans."""
     if len(data) > _MAX_SOURCE_BYTES or not structure.parts:
         return ()
+    prior_matches = matching_eml_content_priors(data, structure, eml_priors)
+    if allow_same_content_completion and len(prior_matches) == 1:
+        prior = prior_matches[0]
+        return (
+            _plan(
+                "eml.prior_content_completion",
+                [
+                    PatchOp(
+                        PatchOpKind.REPLACE,
+                        0,
+                        len(data),
+                        prior.data,
+                        "complete a delete-only EML from explicit prior",
+                    )
+                ],
+                (
+                    "EML selected from explicit prior library",
+                    "damaged source is a byte-deletion subsequence of the unique prior",
+                    "missing MIME boundaries, headers, and encoded payload bytes restored only from the proven prior",
+                    "prior_content_completion=delete_only_unique_match",
+                ),
+                len(data),
+            ),
+        )
     generic_plans = tuple(
         candidate
         for candidate in (

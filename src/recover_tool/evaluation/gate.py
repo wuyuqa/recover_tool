@@ -330,7 +330,13 @@ def _artifact_root(report_path: Path) -> Path:
     raise ValueError("gate reports and temporary outputs must be under .artifacts")
 
 
-def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
+def run_gate(
+    root: Path,
+    report_path: Path,
+    *,
+    jpeg_prior_libraries: tuple[Path, ...] = (),
+    jpeg_prior_packs: tuple[Path, ...] = (),
+) -> dict[str, Any]:
     started = monotonic()
     root = Path(root)
     report_path = Path(report_path)
@@ -390,7 +396,12 @@ def run_gate(root: Path, report_path: Path) -> dict[str, Any]:
                 # Gate scoring must observe the same deep recovery candidates
                 # that the normal tool can publish; a 90-second cutoff loses
                 # valid progressive JPEG recoveries before ranking completes.
-                RecoveryConfig(per_file_seconds=300.0, threshold_config=thresholds),
+                RecoveryConfig(
+                    per_file_seconds=300.0,
+                    threshold_config=thresholds,
+                    jpeg_prior_libraries=jpeg_prior_libraries,
+                    jpeg_prior_packs=jpeg_prior_packs,
+                ),
             )
             if recovery.output_path is not None:
                 candidate_path = recovery.output_path
@@ -603,8 +614,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate recovery competition gates")
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--jpeg-prior-library", type=Path, action="append", default=[])
+    parser.add_argument("--jpeg-prior-pack", type=Path, action="append", default=[])
     args = parser.parse_args(argv)
-    report = run_gate(args.root, args.report)
+    kwargs: dict[str, tuple[Path, ...]] = {
+        "jpeg_prior_libraries": tuple(args.jpeg_prior_library),
+    }
+    if args.jpeg_prior_pack:
+        kwargs["jpeg_prior_packs"] = tuple(args.jpeg_prior_pack)
+    report = run_gate(args.root, args.report, **kwargs)
     return 0 if report["passed"] else 1
 
 

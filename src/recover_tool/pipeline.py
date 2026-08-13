@@ -52,11 +52,17 @@ from recover_tool.formats.eml.repair import diagnose_eml, generate_eml_plans
 from recover_tool.formats.jpeg.detect import detect_jpeg
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.repair import diagnose_jpeg, generate_hard_jpeg_plans
+from recover_tool.formats.jpeg.priors import JpegPrior, build_jpeg_prior_index, load_jpeg_prior_pack
 from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 from recover_tool.formats.pdf.detect import detect_pdf
 from recover_tool.formats.pdf.extract import extract_pdf_artifacts
 from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.repair import diagnose_pdf, generate_pdf_plans
+from recover_tool.generic_priors import (
+    generic_prior_catalog,
+    generic_prior_ids_for_plan,
+    generic_prior_policy,
+)
 
 
 _TYPE_ORDER = (FileType.JPEG, FileType.PDF, FileType.EML)
@@ -93,6 +99,9 @@ class RecoveryConfig:
     workers: int = min(os.cpu_count() or 1, 4)
     batch_seconds: float = 6600.0
     threshold_config: ThresholdConfig | None = None
+    jpeg_prior_libraries: tuple[Path, ...] = ()
+    jpeg_prior_packs: tuple[Path, ...] = ()
+    jpeg_priors: tuple[JpegPrior, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +114,18 @@ class RecoveryOutcome:
     selected_sha256: str | None
     warnings: tuple[str, ...]
     artifact_paths: tuple[Path, ...] = ()
+
+
+def _load_configured_jpeg_priors(config: RecoveryConfig) -> tuple[JpegPrior, ...]:
+    """Load only explicitly configured offline sources, once before workers start."""
+    priors = list(build_jpeg_prior_index(config.jpeg_prior_libraries))
+    for pack in config.jpeg_prior_packs:
+        priors.extend(load_jpeg_prior_pack(pack))
+    unique: dict[tuple[str, bytes], JpegPrior] = {}
+    for prior in priors:
+        key = (prior.record_id, prior.header)
+        unique.setdefault(key, prior)
+    return tuple(unique.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,12 +368,13 @@ def _diagnose_and_plan(
     file_type: FileType,
     data: bytes,
     max_candidates: int,
+    jpeg_priors: tuple[JpegPrior, ...] = (),
 ) -> tuple[tuple[DamageIssue, ...], tuple[PatchPlan, ...]]:
     if file_type is FileType.JPEG:
         structure = parse_jpeg(data)
         return (
             diagnose_jpeg(data, structure),
-            generate_hard_jpeg_plans(data, structure, max_candidates=max_candidates),
+            generate_hard_jpeg_plans(data, structure, max_candidates=max_candidates, jpeg_priors=jpeg_priors),
         )
     if file_type is FileType.PDF:
         graph = parse_pdf(data)
@@ -595,11 +617,13 @@ class _PipelineAdapter(DiagnosticAdapter):
         source_path: Path,
         deadline: float,
         max_candidates: int,
+        jpeg_priors: tuple[JpegPrior, ...] = (),
     ) -> None:
         self.file_type = file_type
         self.source_path = source_path
         self.deadline = deadline
         self.max_candidates = max(0, max_candidates)
+        self.jpeg_priors = jpeg_priors
         self.source_validation: ValidationResult | None = None
         self.issues: tuple[DamageIssue, ...] = ()
         self.built: tuple[tuple[PatchPlan, bytes], ...] | None = None
@@ -626,7 +650,9 @@ class _PipelineAdapter(DiagnosticAdapter):
     def build_candidates(self, data: bytes) -> tuple[tuple[PatchPlan, bytes], ...]:
         if self.built is not None:
             return self.built
-        self.issues, plans = _diagnose_and_plan(self.file_type, data, self.max_candidates)
+        self.issues, plans = _diagnose_and_plan(
+            self.file_type, data, self.max_candidates, self.jpeg_priors
+        )
         candidates: list[tuple[PatchPlan, bytes]] = []
         for plan in plans[: self.max_candidates]:
             try:
@@ -711,6 +737,8 @@ def _audit_payload(
         "source_path": source_path,
         "source_size": source_size,
         "source_sha256": source_sha256,
+        "generic_priors": generic_prior_catalog(),
+        "prior_policy": generic_prior_policy(),
         "detection": detection,
         "detection_stage1": stage1_detection,
         "source_validations": source_validations,
@@ -736,11 +764,13 @@ def _audit_plan_assumptions(assumptions: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _audit_candidate(candidate: CandidateResult) -> CandidateResult:
+    assumptions = _audit_plan_assumptions(candidate.plan.assumptions)
+    prior_ids = generic_prior_ids_for_plan(candidate.plan.name, assumptions)
     return replace(
         candidate,
         plan=replace(
             candidate.plan,
-            assumptions=_audit_plan_assumptions(candidate.plan.assumptions),
+            assumptions=assumptions + tuple(f"generic_prior={prior_id}" for prior_id in prior_ids),
         ),
     )
 
@@ -935,7 +965,13 @@ def _recover_one_impl(
         source_copy = root / "source.bin"
         source_copy.write_bytes(artifact.data)
         adapters = {
-            file_type: _PipelineAdapter(file_type, source_copy, deadline, config.max_candidates)
+            file_type: _PipelineAdapter(
+                file_type,
+                source_copy,
+                deadline,
+                config.max_candidates,
+                config.jpeg_priors,
+            )
             for file_type in _TYPE_ORDER
         }
 
@@ -1401,6 +1437,8 @@ def _latest_audit_json(
 
 
 def recover_one(path: Path, output_dir: Path, config: RecoveryConfig) -> RecoveryOutcome:
+    if (config.jpeg_prior_libraries or config.jpeg_prior_packs) and not config.jpeg_priors:
+        config = replace(config, jpeg_priors=_load_configured_jpeg_priors(config))
     source = Path(path)
     started_at = monotonic()
     destinations = _reserve_destinations((source,), Path(output_dir), Path(output_dir))[source]
@@ -1509,6 +1547,8 @@ def _recover_batch(
     config: RecoveryConfig,
     audit_dir: Path | None = None,
 ) -> tuple[RecoveryOutcome, ...]:
+    if (config.jpeg_prior_libraries or config.jpeg_prior_packs) and not config.jpeg_priors:
+        config = replace(config, jpeg_priors=_load_configured_jpeg_priors(config))
     source_root = Path(input_dir)
     output_root = Path(output_dir)
     audit_root = Path(audit_dir) if audit_dir is not None else output_root

@@ -276,3 +276,33 @@ def test_rank_candidates_prefers_higher_entropy_fidelity():
     low = CandidateResult(plan("low"), Path("low"), ValidationResult(True, 1.0, 1.0, (), {"semantic_payload_bytes": 2, "entropy_preservation": 0.1}), 0)
     high = CandidateResult(plan("high"), Path("high"), ValidationResult(True, 1.0, 1.0, (), {"semantic_payload_bytes": 2, "entropy_preservation": 0.9}), 0)
     assert rank_candidates(source, (low, high))[0].plan.name == "high"
+
+
+def test_rank_candidates_prefers_verified_full_canvas_preview_for_headerless_jpeg():
+    source = ValidationResult(True, 1.0, 1.0, (), {})
+    partial = CandidateResult(
+        plan("jpeg.headerless_partial_grayscale_recovery"),
+        Path("partial"),
+        ValidationResult(
+            True,
+            1.0,
+            1.0,
+            (),
+            {"entropy_preservation": 1.0, "coefficient_coverage": 1.0},
+        ),
+        0.0,
+    )
+    resized = CandidateResult(
+        plan("jpeg.headerless_resized_preview"),
+        Path("resized"),
+        ValidationResult(
+            True,
+            1.0,
+            1.0,
+            (),
+            {"headerless_full_canvas": 1.0, "headerless_preview_order": 1.0},
+        ),
+        0.0,
+    )
+
+    assert rank_candidates(source, (partial, resized))[0].plan.name == "jpeg.headerless_resized_preview"

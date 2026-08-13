@@ -358,3 +358,22 @@ def test_out_of_range_octal_escape_is_skipped_not_raised() -> None:
 
     assert artifacts.text == ""
     assert "invalid_content_stream" in artifacts.warnings
+
+
+def test_extracts_complete_unlinked_image_xobject_with_provenance() -> None:
+    jpeg = baseline_jpeg(color=(15, 25, 35))
+    image = (
+        b"3 0 obj << /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+        b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "
+        + str(len(jpeg)).encode("ascii")
+        + b" >>\nstream\n"
+        + jpeg
+        + b"\nendstream\nendobj\n"
+    )
+    source = _pdf_with_resources(b"BT /F1 12 Tf (page) Tj ET", b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>", image)
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert [artifact.data for artifact in artifacts.images] == [jpeg]
+    assert artifacts.images[0].source_ranges
+    assert "unlinked_image_xobject" in artifacts.warnings

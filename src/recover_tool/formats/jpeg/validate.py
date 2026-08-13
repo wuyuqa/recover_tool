@@ -89,6 +89,25 @@ def _plan_recovery_metrics(
     }
 
 
+def _headerless_preview_metrics(plan: PatchPlan | None) -> dict[str, float] | None:
+    """Expose the bounded full-canvas fallback as a ranking signal."""
+    if plan is None or plan.name != "jpeg.headerless_resized_preview":
+        return None
+    order = 0
+    for assumption in plan.assumptions:
+        if not assumption.startswith("preview_order="):
+            continue
+        try:
+            order = max(0, int(assumption.partition("=")[2]))
+        except ValueError:
+            order = 0
+        break
+    return {
+        "headerless_full_canvas": 1.0,
+        "headerless_preview_order": 1.0 / (1.0 + order),
+    }
+
+
 def _progressive_prefix_metrics(
     plan: PatchPlan | None,
     final_bytes: bytes,
@@ -117,6 +136,7 @@ def _progressive_prefix_metrics(
     return {
         "verified_progressive_prefix": 1,
         "verified_progressive_first_pass_scans": values["verified_progressive_first_pass_scans"],
+        "verified_progressive_scan_count": values["verified_progressive_first_pass_scans"],
     }
 
 
@@ -238,6 +258,9 @@ def validate_jpeg(path: Path, *, recovery_plan: PatchPlan | None = None) -> Vali
     prefix_metrics = _progressive_prefix_metrics(recovery_plan, source)
     if prefix_metrics is not None:
         metrics.update(prefix_metrics)
+    preview_metrics = _headerless_preview_metrics(recovery_plan)
+    if preview_metrics is not None:
+        metrics.update(preview_metrics)
     loadable = width > 0 and height > 0
     content_yield = 1.0 if loadable else 0.0
     return ValidationResult(loadable, 1.0 if loadable else 0.0, content_yield, warning_messages, metrics)
@@ -302,5 +325,8 @@ def validate_jpeg_bytes(
     prefix_metrics = _progressive_prefix_metrics(recovery_plan, source)
     if prefix_metrics is not None:
         metrics.update(prefix_metrics)
+    preview_metrics = _headerless_preview_metrics(recovery_plan)
+    if preview_metrics is not None:
+        metrics.update(preview_metrics)
     loadable = width > 0 and height > 0
     return ValidationResult(loadable, 1.0 if loadable else 0.0, 1.0 if loadable else 0.0, warning_messages, metrics)

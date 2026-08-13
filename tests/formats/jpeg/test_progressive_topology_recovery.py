@@ -7,10 +7,12 @@ from tests.builders.jpeg import baseline_jpeg
 from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.repair import (
+    _prior_progressive_missing_first_sos_plans,
     _progressive_dc_prefix_plans,
     generate_hard_jpeg_plans,
     recover_header_topologies,
 )
+from recover_tool.formats.jpeg.priors import JpegPrior
 from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 
 
@@ -71,3 +73,54 @@ def test_progressive_dc_prefix_recovers_when_a_later_source_dht_replaces_a_missi
     repaired = apply_patch_plan(damaged, plans[0])
     assert repaired.endswith(b"\xff\xd9")
     assert validate_jpeg_bytes(repaired, recovery_plan=plans[0]).loadable
+
+
+def test_matching_prior_restores_missing_first_progressive_sos_without_entropy_injection() -> None:
+    clean = baseline_jpeg(size=(64, 48), progressive=True)
+    parsed = parse_jpeg(clean)
+    first_scan = next(scan for scan in parsed.scans if scan.valid)
+    damaged = clean[: first_scan.offset] + clean[first_scan.entropy_start :]
+    prior = JpegPrior(
+        None,
+        clean[: first_scan.entropy_start],
+        tuple(segment.payload for segment in parsed.quantization_segments),
+        None,
+        64,
+        48,
+        "fixture",
+        "training_reference",
+        "test",
+        "fixture",
+    )
+
+    plans = _prior_progressive_missing_first_sos_plans(damaged, parse_jpeg(damaged), (prior,), limit=1)
+
+    assert plans
+    repaired = apply_patch_plan(damaged, plans[0])
+    assert repaired.endswith(damaged[parse_jpeg(damaged).scans[0].offset :])
+    assert validate_jpeg_bytes(repaired, recovery_plan=plans[0]).loadable
+
+
+def test_missing_first_sos_prior_skips_when_no_preceding_dht_survives() -> None:
+    """A partial progressive header must not abort the complete JPEG planner."""
+    clean = baseline_jpeg(size=(64, 48), progressive=True)
+    parsed = parse_jpeg(clean)
+    first_scan = next(scan for scan in parsed.scans if scan.valid)
+    first_dht = next(segment for segment in parsed.huffman_segments if segment.end_offset < first_scan.offset)
+    damaged = clean[:first_dht.offset] + clean[first_scan.offset:]
+    prior = JpegPrior(
+        None,
+        clean[:first_scan.entropy_start],
+        tuple(segment.payload for segment in parsed.quantization_segments),
+        None,
+        64,
+        48,
+        "fixture",
+        "training_reference",
+        "test",
+        "fixture",
+    )
+
+    plans = _prior_progressive_missing_first_sos_plans(damaged, parse_jpeg(damaged), (prior,), limit=1)
+
+    assert plans == ()

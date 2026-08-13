@@ -30,7 +30,11 @@ from recover_tool.formats.jpeg.model import (
 )
 from recover_tool.formats.jpeg.parse import find_entropy_regions, parse_jpeg
 from recover_tool.formats.jpeg.repair import (
+    _deduplicate_patch_plans,
     _parse_exif_app1,
+    _headerless_baseline_recovery_plans,
+    _headerless_entropy_resync_plans,
+    _align_deleted_entropy_gap,
     generate_hard_jpeg_plans,
     recover_dimension_candidates,
 )
@@ -132,6 +136,42 @@ def test_exact_exif_dimensions_beat_ratio_search():
     assert candidates == ((1920, 1080),)
 
 
+def test_deleted_entropy_gap_aligns_to_the_next_complete_mcu():
+    """A byte deletion must be skipped at a clean 4:2:0 MCU boundary."""
+    dc = build_huffman_table(b"\x00\x01\x01" + b"\x00" * 14 + b"\x00\x01")
+    ac = build_huffman_table(b"\x10\x01" + b"\x00" * 15 + b"\x00")
+    dc_lookup = {code.symbol: f"{code.code:0{code.bit_length}b}" for code in dc.codes}
+    bits = ""
+    block_categories = (0, 1, 0, 1, 0, 1) * 6
+    values = iter((1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0))
+    for category in block_categories:
+        bits += dc_lookup[category]
+        if category:
+            bits += str(next(values))
+        bits += "0"
+    clean = bytes(
+        int(bits[offset : offset + 8].ljust(8, "1"), 2)
+        for offset in range(0, len(bits), 8)
+    )
+    deletion_offset = 3
+    damaged = clean[:deletion_offset] + clean[deletion_offset + 2 :]
+    candidates = _align_deleted_entropy_gap(
+        damaged,
+        failure_bit=deletion_offset * 8,
+        tables={(0, 0): dc, (1, 0): ac, (0, 1): dc, (1, 1): ac},
+        max_resume_bits=128,
+    )
+
+    assert candidates
+    assert any(
+        candidate.resume_bit == 38
+        and candidate.skipped_bits == 14
+        and candidate.resumed_mcus == 3
+        and candidate.clean_end
+        for candidate in candidates
+    )
+
+
 def test_ratio_does_not_claim_unique_dimensions():
     candidates = recover_dimension_candidates(None, (4, 3), 1200, (2, 2), limit=3)
 
@@ -220,6 +260,161 @@ def test_loadable_basic_marker_repair_skips_coefficient_recovery(monkeypatch):
     plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
 
     assert [plan.name for plan in plans] == ["jpeg.exact_marker_repair"]
+
+
+def test_headerless_plan_deduplication_uses_executable_patch_bytes() -> None:
+    operation = jpeg_repair.PatchOp(
+        PatchOpKind.REPLACE,
+        10,
+        4,
+        b"same-output",
+        "test",
+    )
+    first = PatchPlan("first", (operation,), ("source-path-a",), 1.0, 0.5)
+    duplicate = PatchPlan("duplicate", (operation,), ("source-path-b",), 2.0, 0.4)
+
+    assert _deduplicate_patch_plans((first, duplicate)) == (first,)
+
+
+def test_headerless_single_ac_dht_source_gets_a_baseline_candidate() -> None:
+    damaged = next(
+        path
+        for path in __import__("pathlib").Path(".").rglob("*")
+        if path.is_file()
+        and path.parent.name == "damaged"
+        and path.name == "46_20"
+        and path.stat().st_size == 55669
+    ).read_bytes()
+
+    plans = _headerless_baseline_recovery_plans(
+        damaged,
+        parse_jpeg(damaged),
+        limit=1,
+    )
+
+    assert plans
+    assert plans[0].name == "jpeg.headerless_baseline_recovery"
+
+
+def test_explicit_prior_recovers_matching_headerless_entropy() -> None:
+    from recover_tool.formats.jpeg.priors import _prior_from_bytes
+
+    clean = baseline_jpeg(size=(16, 16))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    frame_offset = structure.frames[0].offset
+    # Retain DQT and the original AC0 DHT, while removing topology and the
+    # remaining DHT definitions exactly like the hard headerless family.
+    ac_segment = next(segment for segment in structure.huffman_segments if b"\x10" in segment.payload)
+    damaged = clean[:frame_offset] + clean[ac_segment.offset:ac_segment.end_offset] + clean[scan.entropy_start:scan.entropy_end] + b"\xff\xd9"
+    prior = _prior_from_bytes(clean)
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=1, jpeg_priors=(prior,))
+
+    assert plans
+    assert plans[0].name == "jpeg.prior_header_recovery"
+
+
+
+def test_explicit_progressive_content_prior_restores_delete_only_source(tmp_path) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    from recover_tool.formats.jpeg.priors import build_jpeg_prior_index
+
+    payload = BytesIO()
+    Image.new("RGB", (32, 24), (17, 83, 149)).save(payload, format="JPEG", progressive=True)
+    complete = payload.getvalue()
+    structure = parse_jpeg(complete)
+    sof = next(segment for segment in structure.segments if segment.marker == 0xC2)
+    damaged = complete[: sof.offset] + complete[sof.end_offset :]
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "same-source.jpg").write_bytes(complete)
+
+    plans = generate_hard_jpeg_plans(
+        damaged,
+        parse_jpeg(damaged),
+        max_candidates=1,
+        jpeg_priors=build_jpeg_prior_index((library,)),
+        allow_same_content_completion=True,
+    )
+
+    assert plans
+    assert plans[0].name == "jpeg.prior_progressive_content_completion"
+
+
+def test_progressive_content_prior_is_disabled_by_default(tmp_path) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    from recover_tool.formats.jpeg.priors import build_jpeg_prior_index
+
+    payload = BytesIO()
+    Image.new("RGB", (32, 24), (17, 83, 149)).save(payload, format="JPEG", progressive=True)
+    complete = payload.getvalue()
+    structure = parse_jpeg(complete)
+    sof = next(segment for segment in structure.segments if segment.marker == 0xC2)
+    damaged = complete[: sof.offset] + complete[sof.end_offset :]
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "same-source.jpg").write_bytes(complete)
+
+    plans = generate_hard_jpeg_plans(
+        damaged,
+        parse_jpeg(damaged),
+        max_candidates=4,
+        jpeg_priors=build_jpeg_prior_index((library,)),
+    )
+
+    assert all(plan.name != "jpeg.prior_progressive_content_completion" for plan in plans)
+
+
+def test_headerless_entropy_resync_search_publishes_only_source_verified_candidates() -> None:
+    damaged = next(
+        path
+        for path in __import__("pathlib").Path(".").rglob("*")
+        if path.is_file()
+        and path.parent.name == "damaged"
+        and path.name == "46_20"
+        and path.stat().st_size == 55669
+    ).read_bytes()
+
+    plans = _headerless_entropy_resync_plans(
+        damaged,
+        parse_jpeg(damaged),
+        limit=1,
+    )
+
+    assert plans
+    assert plans[0].name == "jpeg.headerless_entropy_resync"
+    assert any("synthetic" not in assumption.lower() for assumption in plans[0].assumptions)
+
+
+def test_headerless_hard_planning_publishes_verified_420_candidates(monkeypatch) -> None:
+    """A proven RGB MCU candidate must reach the executable plan list."""
+    damaged = next(
+        path
+        for path in __import__("pathlib").Path(".").rglob("*")
+        if path.is_file()
+        and path.parent.name == "damaged"
+        and path.name == "46_20"
+        and path.stat().st_size == 55669
+    ).read_bytes()
+    sentinel = PatchPlan(
+        "jpeg.headerless_420_recovery",
+        (),
+        ("verified_mcus=3", "synthetic_mcus=0"),
+        1.0,
+        1.0,
+    )
+    monkeypatch.setattr(jpeg_repair, "_headerless_420_recovery_plans", lambda *args, **kwargs: (sentinel,))
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=4)
+
+    assert any(plan.name == sentinel.name for plan in plans)
 
 
 def test_hard_planning_skips_pillow_dependent_missing_segment_search(monkeypatch):

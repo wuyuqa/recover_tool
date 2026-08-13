@@ -458,17 +458,58 @@ def _positive_integer(value: PdfValue | None) -> bool:
 
 def _extract_images(
     pages: tuple[tuple[PdfObject, PdfValue | None, tuple[PdfObject, ...]], ...],
+    physical: dict[tuple[int, int], PdfObject],
+    duplicate_keys: frozenset[tuple[int, int]],
     data: bytes,
     warnings: list[str],
     extractable_image_keys: frozenset[tuple[int, int]],
 ) -> tuple[RecoveredArtifact, ...]:
+    reachable_keys = {
+        (obj.number, obj.generation)
+        for _, _, dependencies in pages
+        for obj in dependencies
+        if _entry(obj, b"Subtype") == b"Image"
+        and (obj.number, obj.generation) in extractable_image_keys
+    }
+    # A damaged page resource dictionary can lose the only reference to an
+    # otherwise complete image XObject.  The image stream remains independently
+    # verifiable, so retain it as a clearly-audited source artifact.
+    resource_linked_keys = {
+        reference
+        for resource in physical.values()
+        for reference in _xobject_references(
+            _entry(resource, b"Resources"),
+            duplicate_keys,
+            physical,
+        )
+    }
+    direct_page_image_keys = {
+        reference
+        for page in physical.values()
+        if _entry(page, b"Type") == b"Page"
+        for reference in _xobject_references(
+            _inherited(page, b"Resources", physical),
+            duplicate_keys,
+            physical,
+        )
+    }
+    fallback_keys = {
+        key
+        for key, obj in physical.items()
+        if obj.standalone
+        and not obj.orphan
+        and _entry(obj, b"Type") == b"XObject"
+        and _entry(obj, b"Subtype") == b"Image"
+        and obj.stream is not None
+        and obj.stream.valid
+        and key not in duplicate_keys
+        and (key not in resource_linked_keys or key in direct_page_image_keys)
+    }
     candidates = sorted(
         {
-            (obj.number, obj.generation): obj
-            for _, _, dependencies in pages
-            for obj in dependencies
-            if _entry(obj, b"Subtype") == b"Image"
-            and (obj.number, obj.generation) in extractable_image_keys
+            key: physical[key]
+            for key in reachable_keys | fallback_keys
+            if key in physical
         }.values(),
         key=lambda item: (item.number, item.generation),
     )
@@ -533,6 +574,8 @@ def _extract_images(
                 ((stream.data_offset, stream.data_end_offset),),
             )
         )
+        if (image.number, image.generation) not in reachable_keys:
+            warnings.append("unlinked_image_xobject")
     return tuple(images)
 
 
@@ -549,7 +592,14 @@ def extract_pdf_artifacts(data: bytes, graph: PdfGraph) -> RecoveredArtifacts:
     extractable_image_keys = _inspect_page_stream_warnings(graph, physical, warnings)
     pages = _eligible_pages(graph, physical)
     text, text_ranges, text_chunks = _extract_text(pages, physical, warnings)
-    images = _extract_images(pages, data, warnings, extractable_image_keys)
+    images = _extract_images(
+        pages,
+        physical,
+        frozenset(graph.duplicate_object_keys),
+        data,
+        warnings,
+        extractable_image_keys,
+    )
     return RecoveredArtifacts(
         text,
         images,

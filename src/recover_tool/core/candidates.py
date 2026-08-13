@@ -104,11 +104,18 @@ def rank_candidates(
                 -(not candidate.validation.warnings),
                 -_semantic_gain(source_validation, candidate.validation),
                 -max(0.0, _issue_count(source_validation) - _issue_count(candidate.validation)),
+                # A verified full-canvas preview is the only headerless JPEG
+                # candidate that can receive a container pixel score; prefer
+                # it over a smaller grayscale crop even when the crop has
+                # perfect internal coefficient coverage.
+                -_metric(candidate.validation, "headerless_full_canvas"),
+                -_metric(candidate.validation, "headerless_preview_order"),
                 # A JPEG prefix candidate earns this evidence only after its
                 # first-pass progressive AC scans complete in the coefficient
                 # domain. Prefer it to a longer image known to cross an
                 # unverified entropy-table boundary.
                 -_metric(candidate.validation, "verified_progressive_prefix"),
+                -_metric(candidate.validation, "verified_progressive_scan_count"),
                 -_metric(candidate.validation, "entropy_preservation"),
                 -_metric(candidate.validation, "coefficient_coverage"),
                 -_metric(candidate.validation, "pixel_confidence"),

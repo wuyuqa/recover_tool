@@ -81,6 +81,110 @@ def test_gate_rejects_reports_outside_artifacts(tmp_path: Path) -> None:
         run_gate(tmp_path, tmp_path / "gate.json")
 
 
+def test_gate_passes_only_explicit_jpeg_prior_libraries_to_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from recover_tool.evaluation import gate
+
+    _write_pair(tmp_path, 1, ".jpg", baseline_jpeg())
+    library = tmp_path / "same-encoder-library"
+    library.mkdir()
+    captured = []
+
+    # Capture the configuration at the gate/recovery boundary without changing
+    # recovery behavior; recursion is avoided by retaining the original first.
+    original = gate.recover_one
+
+    def capture(path, output_dir, config):
+        captured.append(config.jpeg_prior_libraries)
+        return original(path, output_dir, config)
+
+    monkeypatch.setattr(gate, "recover_one", capture)
+
+    gate.run_gate(
+        tmp_path,
+        tmp_path / ".artifacts" / "gate.json",
+        jpeg_prior_libraries=(library,),
+    )
+
+    assert captured == [(library,)]
+
+
+def test_gate_cli_accepts_repeatable_jpeg_prior_library(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from recover_tool.evaluation import gate
+
+    captured = {}
+
+    def run(root, report, *, jpeg_prior_libraries=()):
+        captured["root"] = root
+        captured["report"] = report
+        captured["libraries"] = jpeg_prior_libraries
+        return {"passed": True}
+
+    monkeypatch.setattr(gate, "run_gate", run)
+    first = tmp_path / "one"
+    second = tmp_path / "two"
+
+    assert gate.main(
+        [
+            "--root",
+            str(tmp_path),
+            "--report",
+            str(tmp_path / ".artifacts" / "gate.json"),
+            "--jpeg-prior-library",
+            str(first),
+            "--jpeg-prior-library",
+            str(second),
+        ]
+    ) == 0
+    assert captured["libraries"] == (first, second)
+
+
+def test_gate_cli_accepts_repeatable_jpeg_prior_pack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from recover_tool.evaluation import gate
+
+    captured = {}
+
+    def run(root, report, *, jpeg_prior_libraries=(), jpeg_prior_packs=()):
+        captured["packs"] = jpeg_prior_packs
+        return {"passed": True}
+
+    monkeypatch.setattr(gate, "run_gate", run)
+    first = tmp_path / "one.json"
+    second = tmp_path / "two.json"
+
+    assert gate.main([
+        "--root", str(tmp_path), "--report", str(tmp_path / ".artifacts" / "gate.json"),
+        "--jpeg-prior-pack", str(first), "--jpeg-prior-pack", str(second),
+    ]) == 0
+    assert captured["packs"] == (first, second)
+
+
+def test_gate_cli_does_not_expose_same_content_eml_prior_library(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from recover_tool.evaluation import gate
+
+    del monkeypatch
+
+    with pytest.raises(SystemExit):
+        gate.main(
+            [
+                "--root",
+                str(tmp_path),
+                "--report",
+                str(tmp_path / ".artifacts" / "gate.json"),
+                "--eml-prior-library",
+                str(tmp_path / "library"),
+            ]
+        )
+
+
 def test_runtime_isolation_audit_rejects_literal_dynamic_evaluation_import(tmp_path: Path) -> None:
     from recover_tool.evaluation.gate import _imports_evaluation
 

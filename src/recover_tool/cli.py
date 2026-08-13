@@ -13,6 +13,7 @@ from recover_tool.pipeline import (
     inspect_path,
     recover_one,
 )
+from recover_tool.formats.jpeg.priors import build_jpeg_prior_pack
 
 _DEFAULTS = RecoveryConfig()
 
@@ -54,6 +55,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"recover-tool {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    build_pack_command = commands.add_parser("build-jpeg-prior-pack")
+    build_pack_command.add_argument("path", type=Path)
+    build_pack_command.add_argument("--output", type=Path, required=True)
+    build_pack_command.add_argument("--origin", choices=("training_reference", "public_corpus", "user_library"), required=True)
+    build_pack_command.add_argument("--license", dest="license_name", required=True)
+    build_pack_command.add_argument("--source-name", required=True)
+
     inspect_command = commands.add_parser("inspect")
     inspect_command.add_argument("path", type=Path)
     inspect_command.add_argument("--max-bytes", type=_positive_int, default=_DEFAULTS.max_bytes)
@@ -64,6 +72,8 @@ def _parser() -> argparse.ArgumentParser:
     repair_command.add_argument("--timeout", type=_nonnegative_float, default=_DEFAULTS.per_file_seconds)
     repair_command.add_argument("--max-bytes", type=_positive_int, default=_DEFAULTS.max_bytes)
     repair_command.add_argument("--max-candidates", type=_positive_int, default=_DEFAULTS.max_candidates)
+    repair_command.add_argument("--jpeg-prior-library", type=Path, action="append", default=[])
+    repair_command.add_argument("--jpeg-prior-pack", type=Path, action="append", default=[])
 
     batch_command = commands.add_parser("batch")
     batch_command.add_argument("path", type=Path)
@@ -74,11 +84,20 @@ def _parser() -> argparse.ArgumentParser:
     batch_command.add_argument("--batch-seconds", type=_nonnegative_float, default=_DEFAULTS.batch_seconds)
     batch_command.add_argument("--max-bytes", type=_positive_int, default=_DEFAULTS.max_bytes)
     batch_command.add_argument("--max-candidates", type=_positive_int, default=_DEFAULTS.max_candidates)
+    batch_command.add_argument("--jpeg-prior-library", type=Path, action="append", default=[])
+    batch_command.add_argument("--jpeg-prior-pack", type=Path, action="append", default=[])
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
+    if arguments.command == "build-jpeg-prior-pack":
+        pack = build_jpeg_prior_pack(
+            (arguments.path,), arguments.output, origin=arguments.origin,
+            license_name=arguments.license_name, source_name=arguments.source_name,
+        )
+        print(serialize_audit({"command": "build-jpeg-prior-pack", "pack_id": pack.pack_id, "record_count": len(pack.priors), "output_path": arguments.output}))
+        return 0
     if arguments.command == "inspect":
         payload = inspect_path(arguments.path, RecoveryConfig(max_bytes=arguments.max_bytes))
         print(serialize_audit({"command": "inspect", **payload}))
@@ -88,6 +107,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             per_file_seconds=arguments.timeout,
             max_bytes=arguments.max_bytes,
             max_candidates=arguments.max_candidates,
+            jpeg_prior_libraries=tuple(arguments.jpeg_prior_library),
+            jpeg_prior_packs=tuple(arguments.jpeg_prior_pack),
         )
         outcome = recover_one(arguments.path, arguments.output, config)
         print(serialize_audit({"command": "repair", "outcome": _outcome_payload(outcome)}))
@@ -99,6 +120,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_candidates=arguments.max_candidates,
         workers=arguments.workers,
         batch_seconds=arguments.batch_seconds,
+        jpeg_prior_libraries=tuple(arguments.jpeg_prior_library),
+        jpeg_prior_packs=tuple(arguments.jpeg_prior_pack),
     )
     outcomes = _recover_batch(arguments.path, arguments.output, config, arguments.audit)
     print(

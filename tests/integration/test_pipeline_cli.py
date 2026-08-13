@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,45 @@ from tests.builders.pdf import minimal_pdf
 def test_default_recovery_budget_allows_deep_content_recovery() -> None:
     """The normal CLI path must not cut off a valid long-running recovery."""
     assert RecoveryConfig().per_file_seconds >= 300.0
+
+
+def test_cli_accepts_repeatable_jpeg_prior_library(tmp_path: Path) -> None:
+    parser = __import__("recover_tool.cli", fromlist=["_parser"])._parser()
+
+    arguments = parser.parse_args(
+        ["repair", "input.jpg", "--output", "out", "--jpeg-prior-library", str(tmp_path)]
+    )
+
+    assert arguments.jpeg_prior_library == [tmp_path]
+
+
+def test_cli_accepts_build_and_repeatable_jpeg_prior_pack(tmp_path: Path) -> None:
+    from recover_tool.cli import _parser
+
+    arguments = _parser().parse_args([
+        "repair", "input.jpg", "--output", "out", "--jpeg-prior-pack", str(tmp_path), "--jpeg-prior-pack", str(tmp_path),
+    ])
+    assert arguments.jpeg_prior_pack == [tmp_path, tmp_path]
+    build = _parser().parse_args([
+        "build-jpeg-prior-pack", str(tmp_path), "--output", str(tmp_path / "pack.json"), "--origin", "training_reference", "--license", "internal", "--source-name", "train",
+    ])
+    assert build.command == "build-jpeg-prior-pack"
+
+
+def test_cli_does_not_expose_same_content_eml_prior_library(tmp_path: Path) -> None:
+    from recover_tool.cli import _parser
+
+    with pytest.raises(SystemExit):
+        _parser().parse_args(
+            [
+                "repair",
+                "damaged.eml",
+                "--output",
+                "output",
+                "--eml-prior-library",
+                str(tmp_path),
+            ]
+        )
 
 
 def _damaged_jpeg() -> bytes:
@@ -136,8 +176,8 @@ def test_cli_reports_formal_version(capsys: pytest.CaptureFixture[str]):
         main(["--version"])
 
     assert exit_info.value.code == 0
-    assert __version__ == "3.0.0"
-    assert capsys.readouterr().out.strip() == "recover-tool 3.0.0"
+    assert __version__ == "4.0.0"
+    assert capsys.readouterr().out.strip() == "recover-tool 4.0.0"
 
 
 def test_random_filename_does_not_change_detection_or_repair(tmp_path: Path):
