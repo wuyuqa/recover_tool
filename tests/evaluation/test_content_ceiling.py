@@ -175,6 +175,34 @@ def test_manifest_marks_missing_output_with_source_visible_jpeg_as_below_ceiling
     assert "unpublished_source_artifact" in entry["reasons"]
 
 
+def test_jpeg_islands_are_individually_accounted_for_in_content_ceiling(tmp_path: Path) -> None:
+    first = baseline_jpeg(size=(2, 3), color=(10, 20, 30))
+    second = baseline_jpeg(size=(4, 5), color=(40, 50, 60))
+    source = b"prefix" + first + b"middle" + second + b"suffix"
+    _write(tmp_path / "input" / "50", source)
+    _write(tmp_path / "recover" / "50-1.jpg", first)
+    _write(tmp_path / "recover" / "50-2.jpg", second)
+    _write_audit(
+        tmp_path / "audit" / "50.audit.json",
+        "50",
+        source,
+        artifacts=[
+            {"kind": "image", "path": "50-1.jpg", "source_ranges": [[6, 6 + len(first)]]},
+            {"kind": "image", "path": "50-2.jpg", "source_ranges": [[12 + len(first), 12 + len(first) + len(second)]]},
+        ],
+    )
+
+    entry = analyze_content_ceiling(
+        tmp_path / "input", tmp_path / "audit", tmp_path / "recover"
+    )["entries"][0]
+
+    assert [artifact["fingerprint"] for artifact in entry["source_artifacts"]] == [
+        sha256(first).hexdigest(),
+        sha256(second).hexdigest(),
+    ]
+    assert entry["outcome"] == "at_ceiling"
+
+
 def test_malformed_mime_boundary_blocks_even_when_source_text_is_visible(tmp_path: Path) -> None:
     source = _two_part_eml()
     _write(tmp_path / "input" / "80", source)

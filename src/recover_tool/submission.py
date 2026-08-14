@@ -180,7 +180,8 @@ def _planned_entry(
     audit: Mapping[str, object],
     output_root: Path,
 ) -> tuple[dict[str, object], list[tuple[Path, str]]]:
-    file_type = manifest_entry.get("file_type")
+    raw_file_type = manifest_entry.get("file_type")
+    file_type = raw_file_type.lower() if isinstance(raw_file_type, str) else raw_file_type
     if not isinstance(file_type, str) or file_type not in _TYPE_DETAILS:
         raise ValueError(f"unsupported manifest file type: {file_type!r}")
     identifier = _source_identifier(source_name)
@@ -191,8 +192,6 @@ def _planned_entry(
         if isinstance(output_path, str) and output_path
         else None
     )
-    if main is None and extension != "jpg":
-        raise ValueError(f"missing published output: {source_name}")
     if main is not None:
         _validate_main(main, file_type)
     destination_main = _competition_name(identifier, extension)
@@ -290,6 +289,13 @@ def compile_submission_preview(
         audit = audits.get(source_name)
         if audit is None:
             continue
+        if not audit.get("output_path"):
+            raw_artifacts = audit.get("artifacts")
+            if not isinstance(raw_artifacts, list) or not any(
+                isinstance(artifact, Mapping) and artifact.get("kind") in {"image", "text"}
+                for artifact in raw_artifacts
+            ):
+                continue
         plan, copies = _planned_entry(source_name, entry, audit, output_root)
         identifier = int(plan["identifier"])
         if identifier in identifiers:

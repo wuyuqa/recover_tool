@@ -10,6 +10,7 @@ from typing import Any, Iterable, Mapping
 from recover_tool.core.model import FileType, RecoveredArtifacts
 from recover_tool.formats.eml.extract import extract_eml_artifacts
 from recover_tool.formats.eml.parse import parse_eml
+from recover_tool.formats.jpeg.extract import extract_jpeg_artifacts
 from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 from recover_tool.formats.pdf.extract import extract_pdf_artifacts
 from recover_tool.formats.pdf.parse import parse_pdf
@@ -61,16 +62,15 @@ def _artifact_record(
 
 def _source_artifact_records(data: bytes, file_type: FileType) -> list[dict[str, object]]:
     if file_type is FileType.JPEG:
-        if validate_jpeg_bytes(data).loadable:
-            return [
-                _artifact_record(
-                    name="source.jpg",
-                    kind="image",
-                    data=data,
-                    source_ranges=((0, len(data)),),
-                )
-            ]
-        return []
+        return [
+            _artifact_record(
+                name=f"source-{index}.jpg",
+                kind="image",
+                data=artifact.data,
+                source_ranges=artifact.source_ranges,
+            )
+            for index, artifact in enumerate(extract_jpeg_artifacts(data).images, start=1)
+        ]
 
     try:
         artifacts: RecoveredArtifacts

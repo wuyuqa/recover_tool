@@ -112,15 +112,45 @@ def test_compiler_publishes_multiple_verified_jpeg_artifacts_without_a_main_file
     ]
 
 
-def test_compiler_requires_a_main_file_for_non_jpeg_targets(tmp_path: Path) -> None:
+def test_compiler_accepts_canonical_uppercase_jpeg_manifest_type(tmp_path: Path) -> None:
     audit = tmp_path / "audit"
     outputs = tmp_path / "outputs"
-    _write(outputs / "08_20-1.jpg", baseline_jpeg())
-    _write_audit(audit, "08_20", None, [{"kind": "image", "path": "08_20-1.jpg"}])
+    preview = tmp_path / "preview"
+    image = baseline_jpeg()
+    _write(outputs / "50_20-1.jpg", image)
+    _write_audit(audit, "50_20", None, [{"kind": "image", "path": "50_20-1.jpg"}])
+    _write_manifest(audit, {"source_name": "50_20", "classification": "target", "file_type": "JPEG"})
+
+    result = compile_submission_preview(audit, outputs, preview, preview / "results.xlsx")
+
+    assert result["rows"][0]["恢复内容名称"] == "50-1.jpg"
+
+
+def test_compiler_skips_targets_without_a_main_file_or_content(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    _write_audit(audit, "08_20", None)
     _write_manifest(audit, {"source_name": "08_20", "classification": "target", "file_type": "pdf"})
 
-    with pytest.raises(ValueError, match="missing published output"):
-        compile_submission_preview(audit, outputs, tmp_path / "preview", tmp_path / "preview" / "results.xlsx")
+    result = compile_submission_preview(audit, outputs, tmp_path / "preview", tmp_path / "preview" / "results.xlsx")
+
+    assert result["rows"] == []
+    assert not (tmp_path / "preview" / "recover" / "08-1.jpg").exists()
+
+
+def test_compiler_publishes_verified_eml_content_without_a_main_file(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    image = baseline_jpeg()
+    _write(outputs / "80_6-1.jpg", image)
+    _write_audit(audit, "80_6", None, [{"kind": "image", "path": "80_6-1.jpg"}])
+    _write_manifest(audit, {"source_name": "80_6", "classification": "target", "file_type": "eml"})
+
+    result = compile_submission_preview(audit, outputs, tmp_path / "preview", tmp_path / "preview" / "results.xlsx")
+
+    assert result["rows"][0]["修复成功文件"] == ""
+    assert result["rows"][0]["恢复内容名称"] == "80-1.jpg"
 
 
 @pytest.mark.parametrize("classification", ("target", "confusion"))
