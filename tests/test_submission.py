@@ -126,7 +126,7 @@ def test_compiler_accepts_canonical_uppercase_jpeg_manifest_type(tmp_path: Path)
     assert result["rows"][0]["恢复内容名称"] == "50-1.jpg"
 
 
-def test_compiler_skips_targets_without_a_main_file_or_content(tmp_path: Path) -> None:
+def test_compiler_keeps_classified_target_without_a_main_file_or_content(tmp_path: Path) -> None:
     audit = tmp_path / "audit"
     outputs = tmp_path / "outputs"
     outputs.mkdir()
@@ -135,8 +135,34 @@ def test_compiler_skips_targets_without_a_main_file_or_content(tmp_path: Path) -
 
     result = compile_submission_preview(audit, outputs, tmp_path / "preview", tmp_path / "preview" / "results.xlsx")
 
-    assert result["rows"] == []
+    assert result["rows"] == [
+        {
+            "文件编号": "08",
+            "类型判定": "PDF",
+            "修复成功文件": "",
+            "恢复内容名称": "",
+        }
+    ]
     assert not (tmp_path / "preview" / "recover" / "08-1.jpg").exists()
+
+
+def test_compiler_keeps_classified_jpeg_without_a_main_file_or_content(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    outputs.mkdir()
+    _write_audit(audit, "09_20", None)
+    _write_manifest(audit, {"source_name": "09_20", "classification": "target", "file_type": "jpeg"})
+
+    result = compile_submission_preview(audit, outputs, tmp_path / "preview", tmp_path / "preview" / "results.xlsx")
+
+    assert result["rows"] == [
+        {
+            "文件编号": "09",
+            "类型判定": "JPG",
+            "修复成功文件": "",
+            "恢复内容名称": "",
+        }
+    ]
 
 
 def test_compiler_publishes_verified_eml_content_without_a_main_file(tmp_path: Path) -> None:

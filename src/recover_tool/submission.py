@@ -204,8 +204,6 @@ def _planned_entry(
         content_names = [destination_main]
     elif extension == "jpg":
         image_paths = [path for path, kind in artifacts if kind == "image"]
-        if not image_paths:
-            raise ValueError(f"JPEG target has neither a main file nor image artifacts: {source_name}")
         content_names = []
         for ordinal, image_path in enumerate(image_paths, start=1):
             image_name = _competition_name(identifier, "jpg", ordinal)
@@ -286,16 +284,7 @@ def compile_submission_preview(
     plans: list[tuple[dict[str, object], list[tuple[Path, str]]]] = []
     identifiers: set[int] = set()
     for source_name, entry in targets.items():
-        audit = audits.get(source_name)
-        if audit is None:
-            continue
-        if not audit.get("output_path"):
-            raw_artifacts = audit.get("artifacts")
-            if not isinstance(raw_artifacts, list) or not any(
-                isinstance(artifact, Mapping) and artifact.get("kind") in {"image", "text"}
-                for artifact in raw_artifacts
-            ):
-                continue
+        audit = audits.get(source_name, {})
         plan, copies = _planned_entry(source_name, entry, audit, output_root)
         identifier = int(plan["identifier"])
         if identifier in identifiers:
