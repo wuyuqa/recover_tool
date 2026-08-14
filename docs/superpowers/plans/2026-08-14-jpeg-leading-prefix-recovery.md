@@ -17,7 +17,7 @@
 
 ---
 
-### Task 1: Prefix-Trim JPEG Candidate
+### Task 1: Complete JPEG-Island Candidate
 
 **Files:**
 - Modify: `src/recover_tool/formats/jpeg/repair.py`
@@ -27,7 +27,7 @@
 - Consumes: `generate_hard_jpeg_plans(source: bytes, structure: JpegStructure, ...) -> tuple[PatchPlan, ...]`.
 - Produces: `jpeg.extract_unique_complete_island` containing only delete operations outside the exact source island.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```python
 def test_unique_complete_jpeg_island_is_extracted_from_surrounding_garbage() -> None:
@@ -40,25 +40,25 @@ def test_unique_complete_jpeg_island_is_extracted_from_surrounding_garbage() -> 
     assert validate_jpeg_bytes(repaired).loadable
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run: `py -3.11 -m pytest tests/formats/jpeg/test_hard_recovery.py::test_valid_topology_after_leading_garbage_is_trimmed_before_marker_restore -v`
 
 Expected: FAIL because no island-extraction plan exists.
 
-- [ ] **Step 3: Implement minimal evidence-gated plan generation**
+- [x] **Step 3: Implement minimal evidence-gated plan generation**
 
 Use parser-verified SOI and EOI offsets only if the enclosed range has DQT, SOF, DHT, SOS, and entropy evidence and independently decodes. Return no plan unless exactly one complete island qualifies. Build prefix and suffix `PatchOp(DELETE, ...)` operations only.
 
-- [ ] **Step 4: Verify GREEN and negative case**
+- [x] **Step 4: Verify GREEN and negative case**
 
 Run: `py -3.11 -m pytest tests/formats/jpeg/test_hard_recovery.py -v`
 
 Add multiple-island and malformed-island tests asserting no island-extraction plan.
 
-- [ ] **Step 5: Run `50_20` focused repair and commit**
+- [x] **Step 5: Run `50_20` focused repair and commit**
 
-Run: `$env:PYTHONPATH='src'; py -3.11 -m recover_tool.cli repair '.artifacts/preliminary-targeted/input/50_20' --output '.artifacts/jpeg-50-prefix-check' --timeout 900`
+`50_20` was re-audited during this task. It has three independently decoded JPEG islands rather than one, so the source-only uniqueness rule correctly declines a main-file publication. The generic feature is verified with synthetic unique, duplicate, truncated, and embedded-island cases.
 
 Run: `py -3.11 -m pytest -q`
 

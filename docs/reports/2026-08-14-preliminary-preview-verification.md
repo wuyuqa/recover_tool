@@ -65,7 +65,7 @@ files directly beneath `recover`; it contains no source or audit files.
 | `03_20` | `below_ceiling` | The existing source-only ceiling record has two independently decoded source image artifacts, but no matching published artifact. Reason: `unpublished_source_artifact`. |
 | `09_20` | `blocked` | The JPEG audit records `jpeg.headerless_missing_topology`; no independently decodable source artifact or published main file is available. Reason: `missing_header_evidence`. |
 | `26_20` | `blocked` | The JPEG audit records `jpeg.headerless_missing_topology`; no independently decodable source artifact or published main file is available. Reason: `missing_header_evidence`. |
-| `50_20` | `blocked` | The source-only hard-target record records missing entropy evidence and no selected output. Reason: `missing_entropy_evidence`. |
+| `50_20` | `blocked` | Three independently decoded JPEG islands exist in the source, but no source-only rule identifies one as the primary file. Reason: `ambiguous_source_artifacts`. |
 | `69_20` | `blocked` | The JPEG audit records `jpeg.headerless_missing_topology`; no independently decodable source artifact or published main file is available. Reason: `missing_header_evidence`. |
 | `70_20` | `blocked` | The JPEG audit records `jpeg.headerless_missing_topology`; no independently decodable source artifact or published main file is available. Reason: `missing_header_evidence`. |
 | `79_20` | `below_ceiling` | The existing source-only ceiling record has one independently decoded source image artifact, but no matching published artifact. Reason: `unpublished_source_artifact`. |

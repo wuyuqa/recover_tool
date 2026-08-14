@@ -5029,6 +5029,66 @@ def _progressive_verified_prefix_plan(
     return replace(plan, assumptions=plan.assumptions + (f"output_sha256={sha256(preview).hexdigest()}",))
 
 
+def _unique_complete_jpeg_island_plan(data: bytes, structure: JpegStructure) -> PatchPlan | None:
+    """Retain one independently decodable JPEG island surrounded by non-image bytes."""
+    del structure
+    from recover_tool.formats.pdf.detect import detect_pdf
+
+    if b"%PDF-" in data or detect_pdf(data).score >= 0.70:
+        return None
+    soi_offsets = tuple(offset for offset in range(len(data) - 1) if data[offset : offset + 2] == b"\xff\xd8")
+    eoi_offsets = tuple(offset + 2 for offset in range(len(data) - 1) if data[offset : offset + 2] == b"\xff\xd9")
+    if not soi_offsets or any(not any(end > start for end in eoi_offsets) for start in soi_offsets):
+        return None
+    qualifying: list[tuple[int, int]] = []
+    required_markers = {0xD8, 0xD9, 0xDB, 0xC4, 0xDA}
+
+    for start in soi_offsets:
+        end = next((offset for offset in eoi_offsets if offset > start), None)
+        if end is None or (start == 0 and end == len(data)):
+            continue
+        island = data[start:end]
+        island_structure = parse_jpeg(island)
+        markers = {segment.marker for segment in island_structure.segments}
+        if (
+            len(tuple(segment for segment in island_structure.segments if segment.marker == 0xD8)) != 1
+            or len(tuple(segment for segment in island_structure.segments if segment.marker == 0xD9)) != 1
+            or not required_markers <= markers
+            or island_structure.issues
+            or not any(frame.valid for frame in island_structure.frames)
+            or not any(scan.valid and scan.entropy_end > scan.entropy_start for scan in island_structure.scans)
+        ):
+            continue
+        from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
+
+        if validate_jpeg_bytes(island).loadable:
+            qualifying.append((start, end))
+
+    if (
+        len(qualifying) != 1
+        or len(qualifying) != len(soi_offsets)
+        or qualifying[0][0] != soi_offsets[0]
+    ):
+        return None
+    start, end = qualifying[0]
+    operations: list[PatchOp] = []
+    if start:
+        operations.append(PatchOp(PatchOpKind.DELETE, 0, start, b"", "discard bytes before the unique complete JPEG island"))
+    if end < len(data):
+        operations.append(
+            PatchOp(PatchOpKind.DELETE, end, len(data) - end, b"", "discard bytes after the unique complete JPEG island")
+        )
+    return _plan(
+        tuple(operations),
+        (
+            "unique complete JPEG island independently parsed and decoded",
+            f"source_island_range={start}:{end}",
+        ),
+        "jpeg.extract_unique_complete_island",
+        len(data),
+    )
+
+
 def generate_hard_jpeg_plans(
     data: bytes,
     structure: JpegStructure,
@@ -5041,6 +5101,11 @@ def generate_hard_jpeg_plans(
     if max_candidates <= 0:
         return ()
     candidate_limit = min(max_candidates, _MAX_HARD_PLAN_CANDIDATES)
+
+    island_plan = _unique_complete_jpeg_island_plan(data, structure)
+    if island_plan is not None:
+        return (island_plan,)
+
     prior_plans = _prior_headerless_plans(data, structure, jpeg_priors, limit=candidate_limit)
     if prior_plans:
         return prior_plans

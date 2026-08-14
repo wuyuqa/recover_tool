@@ -262,6 +262,111 @@ def test_loadable_basic_marker_repair_skips_coefficient_recovery(monkeypatch):
     assert [plan.name for plan in plans] == ["jpeg.exact_marker_repair"]
 
 
+def test_unique_complete_jpeg_island_is_extracted_from_surrounding_garbage() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = b"garbage-prefix" + clean + b"garbage-suffix"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    plan = next(plan for plan in plans if plan.name == "jpeg.extract_unique_complete_island")
+    repaired = apply_patch_plan(damaged, plan)
+    assert repaired == clean
+    assert validate_jpeg_bytes(repaired).loadable
+
+
+def test_multiple_complete_jpeg_islands_are_not_extracted() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = b"prefix" + clean + b"middle" + clean + b"suffix"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.extract_unique_complete_island" for plan in plans)
+
+
+def test_truncated_jpeg_island_is_not_extracted() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = b"prefix" + clean[:-2] + b"suffix"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.extract_unique_complete_island" for plan in plans)
+
+
+def test_leading_soi_source_does_not_extract_an_embedded_jpeg_island() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = b"\xff\xd8not-a-complete-outer-jpeg" + clean + b"suffix"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.extract_unique_complete_island" for plan in plans)
+
+
+def test_preceding_malformed_soi_does_not_allow_an_embedded_jpeg_island() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = b"garbage-prefix\xff\xd8malformed-outer" + clean + b"suffix"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.extract_unique_complete_island" for plan in plans)
+
+
+def test_pdf_signature_after_a_garbage_prefix_does_not_allow_jpeg_extraction() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = b"garbage-prefix%PDF-1.7\nstream\n" + clean + b"\nendstream"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.extract_unique_complete_island" for plan in plans)
+
+
+def test_complete_jpeg_with_a_trailing_garbage_suffix_is_extracted() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = clean + b"garbage-suffix"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    plan = next(plan for plan in plans if plan.name == "jpeg.extract_unique_complete_island")
+    assert apply_patch_plan(damaged, plan) == clean
+
+
+def test_pdf_object_graph_without_a_header_does_not_allow_jpeg_extraction() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = (
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R "
+        b"/Resources << /XObject << /Im0 5 0 R >> >> >> endobj\n"
+        b"4 0 obj << /Length 7 >> stream\n/Im0 Do\nendstream endobj\n"
+        b"5 0 obj << /Type /XObject /Subtype /Image /Filter /DCTDecode /Length "
+        + str(len(clean)).encode("ascii")
+        + b" >> stream\n"
+        + clean
+        + b"\nendstream endobj\n"
+    )
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.extract_unique_complete_island" for plan in plans)
+
+
+def test_complete_jpeg_before_a_truncated_island_is_not_extracted() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = b"prefix" + clean + b"middle\xff\xd8truncated-island"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.extract_unique_complete_island" for plan in plans)
+
+
+def test_complete_jpeg_before_a_malformed_eoi_terminated_island_is_not_extracted() -> None:
+    clean = _pattern_jpeg(progressive=False)
+    damaged = b"prefix" + clean + b"middle\xff\xd8truncated-island\xff\xd9"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged))
+
+    assert all(plan.name != "jpeg.extract_unique_complete_island" for plan in plans)
+
+
 def test_headerless_plan_deduplication_uses_executable_patch_bytes() -> None:
     operation = jpeg_repair.PatchOp(
         PatchOpKind.REPLACE,

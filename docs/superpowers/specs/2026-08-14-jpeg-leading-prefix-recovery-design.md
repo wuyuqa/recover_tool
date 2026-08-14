@@ -3,16 +3,18 @@
 ## Goal
 
 Recover JPEG files that contain exactly one complete source-derived JPEG island
-surrounded by unrelated prefix or suffix bytes. The first target is preliminary
-sample `50_20`.
+surrounded by unrelated prefix or suffix bytes. The repair must reject sources
+that contain several independently decodable islands, because source evidence
+alone cannot prove which one is the intended primary image.
 
 ## Evidence
 
-`50_20` contains a complete JPEG island at offsets `1156..1646`: SOI, APP, DQT,
-SOF, DHT, SOS, source entropy, and EOI all survive. The source has 1156 bytes of
-unrelated prefix data and 42420 bytes of unrelated suffix data. The existing
-exact-marker candidate treats the entire source as one JPEG and fails independent
-image decoding.
+Direct raw-marker enumeration supersedes the earlier single-island observation
+for preliminary sample `50_20`: it contains three independently parsed and
+decoded JPEG islands at `1156..1646`, `1696..12453`, and `17465..20809`.
+Consequently it is a negative safety case for this feature, not a valid automatic
+publication target. An earlier audit stopped at the first EOI and incorrectly
+classified the remaining bytes as unrelated suffix data.
 
 ## Recovery Rule
 
