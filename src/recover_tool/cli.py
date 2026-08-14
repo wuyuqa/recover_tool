@@ -94,6 +94,13 @@ def _parser() -> argparse.ArgumentParser:
     ceiling_command.add_argument("--output", type=Path, required=True)
     ceiling_command.add_argument("--reference", type=Path)
     ceiling_command.add_argument("--report", type=Path, required=True)
+
+    preview_command = commands.add_parser("compile-submission-preview")
+    preview_command.add_argument("--audit", type=Path, required=True)
+    preview_command.add_argument("--output", type=Path, required=True)
+    preview_command.add_argument("--destination", type=Path, required=True)
+    preview_command.add_argument("--workbook", type=Path, required=True)
+    preview_command.add_argument("--manifest", type=Path, required=True)
     return parser
 
 
@@ -147,6 +154,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "command": "content-ceiling",
                     "entry_count": len(manifest["entries"]),
                     "report_path": arguments.report,
+                }
+            )
+        )
+        return 0
+    if arguments.command == "compile-submission-preview":
+        compiler = importlib.import_module("recover_tool.submission")
+        preview = compiler.compile_submission_preview(
+            arguments.audit,
+            arguments.output,
+            arguments.destination,
+            arguments.workbook,
+            arguments.manifest,
+        )
+        print(
+            serialize_audit(
+                {
+                    "command": "compile-submission-preview",
+                    "row_count": len(preview["rows"]),
+                    "destination": arguments.destination,
+                    "workbook": arguments.workbook,
                 }
             )
         )

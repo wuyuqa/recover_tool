@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from openpyxl import load_workbook
+
+from recover_tool.cli import main
+from recover_tool.submission import compile_submission_preview
+from tests.builders.jpeg import baseline_jpeg
+from tests.builders.pdf import minimal_pdf
+
+
+HEADERS = ("文件编号", "类型判定", "修复成功文件", "恢复内容名称")
+
+
+def _write(path: Path, data: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _write_audit(
+    audit_dir: Path,
+    source_name: str,
+    output_name: str,
+    artifacts: list[dict[str, object]] | None = None,
+) -> None:
+    _write(
+        audit_dir / f"{source_name}.audit.json",
+        json.dumps(
+            {
+                "source_path": source_name,
+                "output_path": output_name,
+                "artifacts": artifacts or [],
+            }
+        ).encode("utf-8"),
+    )
+
+
+def _write_manifest(audit_dir: Path, *entries: dict[str, object]) -> Path:
+    path = audit_dir / "content-ceiling.json"
+    _write(path, json.dumps({"schema_version": 1, "entries": list(entries)}).encode("utf-8"))
+    return path
+
+
+def test_compiler_uses_direct_jpeg_as_only_content_artifact(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    preview = tmp_path / "preview"
+    workbook = preview / "results.xlsx"
+    _write(outputs / "09_6.jpg", baseline_jpeg())
+    _write_audit(audit, "09_6", "09_6.jpg", [{"kind": "image", "path": "09_6.jpg"}])
+    _write_manifest(audit, {"source_name": "09_6", "classification": "target", "file_type": "jpeg"})
+
+    result = compile_submission_preview(audit, outputs, preview, workbook)
+
+    assert (preview / "recover" / "09.jpg").is_file()
+    assert not (preview / "recover" / "09-1.jpg").exists()
+    assert result["rows"] == [
+        {
+            "文件编号": "09",
+            "类型判定": "JPG",
+            "修复成功文件": "09.jpg",
+            "恢复内容名称": "09.jpg",
+        }
+    ]
+    saved = load_workbook(workbook, read_only=True).active
+    assert tuple(next(saved.iter_rows(values_only=True))) == HEADERS
+    assert tuple(next(saved.iter_rows(min_row=2, values_only=True))) == ("09", "JPG", "09.jpg", "09.jpg")
+
+
+@pytest.mark.parametrize("classification", ("target", "confusion"))
+def test_compiler_rejects_missing_artifact_and_confusion_entry(
+    tmp_path: Path, classification: str
+) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    preview = tmp_path / "preview"
+    _write(
+        outputs / "10_6.eml",
+        b"From: sender@example.test\r\nTo: recipient@example.test\r\n\r\nHello\r\n",
+    )
+    _write_audit(
+        audit,
+        "10_6",
+        "10_6.eml",
+        [{"kind": "text", "path": "10_6.txt"}],
+    )
+    _write_manifest(
+        audit,
+        {"source_name": "10_6", "classification": classification, "file_type": "eml"},
+    )
+
+    with pytest.raises(ValueError, match="missing artifact|confusion"):
+        compile_submission_preview(audit, outputs, preview, preview / "results.xlsx")
+
+
+def test_compiler_copies_validated_pdf_eml_and_content_artifacts(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    preview = tmp_path / "preview"
+    _write(outputs / "01_6.pdf", minimal_pdf())
+    _write(outputs / "01_6.txt", b"PDF text\n")
+    _write(outputs / "02_6.eml", b"From: sender@example.test\r\nTo: recipient@example.test\r\n\r\nHello\r\n")
+    _write(outputs / "02_6-1.jpg", baseline_jpeg(color=(10, 20, 30)))
+    _write_audit(audit, "01_6", "01_6.pdf", [{"kind": "text", "path": "01_6.txt"}])
+    _write_audit(audit, "02_6", "02_6.eml", [{"kind": "image", "path": "02_6-1.jpg"}])
+    _write_manifest(
+        audit,
+        {"source_name": "01_6", "classification": "target", "file_type": "pdf"},
+        {"source_name": "02_6", "classification": "target", "file_type": "eml"},
+    )
+
+    result = compile_submission_preview(audit, outputs, preview, preview / "results.xlsx")
+
+    assert (preview / "recover" / "01.pdf").is_file()
+    assert (preview / "recover" / "01.txt").read_text(encoding="utf-8") == "PDF text\n"
+    assert (preview / "recover" / "02.eml").is_file()
+    assert (preview / "recover" / "02-1.jpg").is_file()
+    assert [row["恢复内容名称"] for row in result["rows"]] == ["01.txt", "02-1.jpg"]
+
+
+def test_compiler_requires_an_empty_destination(tmp_path: Path) -> None:
+    destination = tmp_path / "preview"
+    _write(destination / "old.txt", b"do not overwrite")
+
+    with pytest.raises(ValueError, match="destination.*non-empty"):
+        compile_submission_preview(tmp_path / "audit", tmp_path / "outputs", destination, destination / "results.xlsx")
+
+
+def test_compiler_rejects_a_published_pdf_that_cannot_be_parsed(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    _write(outputs / "03_20.pdf", b"%PDF-not-a-document")
+    _write_audit(audit, "03_20", "03_20.pdf")
+    _write_manifest(audit, {"source_name": "03_20", "classification": "target", "file_type": "pdf"})
+
+    with pytest.raises(ValueError, match="invalid PDF"):
+        compile_submission_preview(audit, outputs, tmp_path / "preview", tmp_path / "preview" / "results.xlsx")
+
+
+def test_cli_compiles_with_an_explicit_manifest(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    preview = tmp_path / "preview"
+    _write(outputs / "09_6.jpg", baseline_jpeg())
+    _write_audit(audit, "09_6", "09_6.jpg")
+    manifest = _write_manifest(
+        audit, {"source_name": "09_6", "classification": "target", "file_type": "jpeg"}
+    )
+
+    status = main(
+        [
+            "compile-submission-preview",
+            "--audit",
+            str(audit),
+            "--output",
+            str(outputs),
+            "--destination",
+            str(preview),
+            "--workbook",
+            str(preview / "results.xlsx"),
+            "--manifest",
+            str(manifest),
+        ]
+    )
+
+    assert status == 0
+    assert (preview / "recover" / "09.jpg").is_file()
