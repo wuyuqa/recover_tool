@@ -185,14 +185,33 @@ def _planned_entry(
         raise ValueError(f"unsupported manifest file type: {file_type!r}")
     identifier = _source_identifier(source_name)
     extension, workbook_type = _TYPE_DETAILS[file_type]
-    main = _output_file(output_root, audit.get("output_path"), "published output")
-    _validate_main(main, file_type)
+    output_path = audit.get("output_path")
+    main = (
+        _output_file(output_root, output_path, "published output")
+        if isinstance(output_path, str) and output_path
+        else None
+    )
+    if main is None and extension != "jpg":
+        raise ValueError(f"missing published output: {source_name}")
+    if main is not None:
+        _validate_main(main, file_type)
     destination_main = _competition_name(identifier, extension)
     artifacts = _artifact_paths(audit, output_root)
 
-    copies: list[tuple[Path, str]] = [(main, destination_main)]
-    if extension == "jpg":
+    copies: list[tuple[Path, str]] = []
+    if main is not None:
+        copies.append((main, destination_main))
+    if extension == "jpg" and main is not None:
         content_names = [destination_main]
+    elif extension == "jpg":
+        image_paths = [path for path, kind in artifacts if kind == "image"]
+        if not image_paths:
+            raise ValueError(f"JPEG target has neither a main file nor image artifacts: {source_name}")
+        content_names = []
+        for ordinal, image_path in enumerate(image_paths, start=1):
+            image_name = _competition_name(identifier, "jpg", ordinal)
+            copies.append((image_path, image_name))
+            content_names.append(image_name)
     else:
         text_paths = [path for path, kind in artifacts if kind == "text"]
         image_paths = [path for path, kind in artifacts if kind == "image"]
@@ -215,7 +234,7 @@ def _planned_entry(
             "row": {
                 "文件编号": f"{identifier:02d}",
                 "类型判定": workbook_type,
-                "修复成功文件": destination_main,
+                "修复成功文件": destination_main if main is not None else "",
                 "恢复内容名称": "\n".join(content_names),
             },
         },
@@ -269,7 +288,7 @@ def compile_submission_preview(
     identifiers: set[int] = set()
     for source_name, entry in targets.items():
         audit = audits.get(source_name)
-        if audit is None or not audit.get("output_path"):
+        if audit is None:
             continue
         plan, copies = _planned_entry(source_name, entry, audit, output_root)
         identifier = int(plan["identifier"])

@@ -50,6 +50,7 @@ from recover_tool.formats.eml.extract import extract_eml_artifacts
 from recover_tool.formats.eml.parse import parse_eml
 from recover_tool.formats.eml.repair import diagnose_eml, generate_eml_plans
 from recover_tool.formats.jpeg.detect import detect_jpeg
+from recover_tool.formats.jpeg.extract import extract_jpeg_artifacts
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.repair import diagnose_jpeg, generate_hard_jpeg_plans
 from recover_tool.formats.jpeg.priors import JpegPrior, build_jpeg_prior_index, load_jpeg_prior_pack
@@ -404,11 +405,8 @@ def _extract_artifacts(
         return extract_eml_artifacts(data, structure)
     if file_type is FileType.PDF:
         return extract_pdf_artifacts(data, structure)
-    if file_type is FileType.JPEG and validate_jpeg_bytes(data).loadable:
-        return RecoveredArtifacts(
-            "",
-            (RecoveredArtifact("image", data, "image/jpeg", ((0, len(data)),)),),
-        )
+    if file_type is FileType.JPEG:
+        return extract_jpeg_artifacts(data)
     return RecoveredArtifacts("", ())
 
 

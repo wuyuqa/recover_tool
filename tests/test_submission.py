@@ -24,7 +24,7 @@ def _write(path: Path, data: bytes) -> Path:
 def _write_audit(
     audit_dir: Path,
     source_name: str,
-    output_name: str,
+    output_name: str | None,
     artifacts: list[dict[str, object]] | None = None,
 ) -> None:
     _write(
@@ -77,6 +77,50 @@ def test_compiler_uses_direct_jpeg_as_only_content_artifact(tmp_path: Path) -> N
     saved = load_workbook(workbook, read_only=True).active
     assert tuple(next(saved.iter_rows(values_only=True))) == HEADERS
     assert tuple(next(saved.iter_rows(min_row=2, values_only=True))) == ("09", "JPG", "09.jpg", "09.jpg")
+
+
+def test_compiler_publishes_multiple_verified_jpeg_artifacts_without_a_main_file(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    preview = tmp_path / "preview"
+    first = baseline_jpeg(color=(10, 20, 30))
+    second = baseline_jpeg(color=(40, 50, 60))
+    _write(outputs / "50_20-1.jpg", first)
+    _write(outputs / "50_20-2.jpg", second)
+    _write_audit(
+        audit,
+        "50_20",
+        None,
+        [
+            {"kind": "image", "path": "50_20-1.jpg"},
+            {"kind": "image", "path": "50_20-2.jpg"},
+        ],
+    )
+    _write_manifest(audit, {"source_name": "50_20", "classification": "target", "file_type": "jpeg"})
+
+    result = compile_submission_preview(audit, outputs, preview, preview / "results.xlsx")
+
+    assert (preview / "recover" / "50-1.jpg").read_bytes() == first
+    assert (preview / "recover" / "50-2.jpg").read_bytes() == second
+    assert result["rows"] == [
+        {
+            "文件编号": "50",
+            "类型判定": "JPG",
+            "修复成功文件": "",
+            "恢复内容名称": "50-1.jpg\n50-2.jpg",
+        }
+    ]
+
+
+def test_compiler_requires_a_main_file_for_non_jpeg_targets(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    _write(outputs / "08_20-1.jpg", baseline_jpeg())
+    _write_audit(audit, "08_20", None, [{"kind": "image", "path": "08_20-1.jpg"}])
+    _write_manifest(audit, {"source_name": "08_20", "classification": "target", "file_type": "pdf"})
+
+    with pytest.raises(ValueError, match="missing published output"):
+        compile_submission_preview(audit, outputs, tmp_path / "preview", tmp_path / "preview" / "results.xlsx")
 
 
 @pytest.mark.parametrize("classification", ("target", "confusion"))
