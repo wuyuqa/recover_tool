@@ -338,6 +338,9 @@ def test_dct_stream_with_trailing_bytes_extracts_the_decodable_source_payload() 
     artifacts = extract_pdf_artifacts(source, parse_pdf(source))
 
     assert [artifact.data for artifact in artifacts.images] == [jpeg]
+    start, end = artifacts.images[0].source_ranges[0]
+    assert source[start:end] == jpeg
+    assert end - start == len(jpeg)
 
 
 def _pdf_with_unlinked_valid_and_truncated_dct() -> bytes:
@@ -371,7 +374,22 @@ def test_extracts_valid_unlinked_dct_stream_without_publishing_invalid_payload()
 
     assert len(artifacts.images) == 1
     assert artifacts.images[0].data.startswith(b"\xff\xd8")
+    start, end = artifacts.images[0].source_ranges[0]
+    assert source[start:end] == artifacts.images[0].data
+    assert end - start == len(artifacts.images[0].data)
     assert any(warning.startswith("invalid_image_stream:") for warning in artifacts.warnings)
+
+
+def test_dct_image_with_unsupported_metadata_has_an_object_qualified_warning() -> None:
+    source = _pdf_with_image(baseline_jpeg(), b"/DCTDecode").replace(
+        b"/BitsPerComponent 8",
+        b"/BitsPerComponent 16",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.images == ()
+    assert artifacts.warnings == ("invalid_image_stream:3 0",)
 
 
 def test_text_without_active_usable_font_is_not_extracted() -> None:

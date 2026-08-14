@@ -543,20 +543,33 @@ def _extract_images(
         ):
             warnings.append("ambiguous_image_stream")
             continue
-        payload = data[stream.data_offset : stream.data_end_offset]
+        stream_payload = data[stream.data_offset : stream.data_end_offset]
+        payload = stream_payload
+        source_range = (stream.data_offset, stream.data_end_offset)
+        payload_is_source = True
         is_dct = bool(stream.filters and stream.filters[-1:] == (b"DCTDecode",))
         if is_dct and stream.decoded is not None:
             payload = stream.decoded
+            payload_is_source = False
         elif stream.filters == (b"ASCII85Decode", b"DCTDecode"):
             try:
                 payload = base64.a85decode(payload.strip(), adobe=True)
+                payload_is_source = False
             except (ValueError, base64.binascii.Error):
                 payload = b""
+                payload_is_source = False
         if is_dct:
-            payload = _validated_dct_payload(payload)
-            if payload is None:
+            validated_payload = _validated_dct_payload(payload)
+            if validated_payload is None:
                 warnings.append(f"invalid_image_stream:{_object_identity(image)}")
                 continue
+            if payload_is_source and validated_payload != stream_payload:
+                start = stream_payload.find(validated_payload)
+                source_range = (
+                    stream.data_offset + start,
+                    stream.data_offset + start + len(validated_payload),
+                )
+            payload = validated_payload
         dictionary = dict(image.dictionary)
         colorspace = dictionary.get(b"ColorSpace")
         if isinstance(colorspace, tuple):
@@ -570,11 +583,19 @@ def _extract_images(
             filters=(b"DCTDecode",) if stream.filters and stream.filters[-1:] == (b"DCTDecode",) else stream.filters,
         )
         if result is None:
-            warnings.append("invalid_image_stream")
+            warnings.append(
+                f"invalid_image_stream:{_object_identity(image)}"
+                if is_dct
+                else "invalid_image_stream"
+            )
             continue
         payload, media_type = result
         if media_type == "image/jpeg" and not validate_jpeg_bytes(payload).loadable:
-            warnings.append("invalid_image_stream")
+            warnings.append(
+                f"invalid_image_stream:{_object_identity(image)}"
+                if is_dct
+                else "invalid_image_stream"
+            )
             continue
         digest = sha256(payload).digest()
         if digest in digests:
@@ -592,7 +613,7 @@ def _extract_images(
                 "image",
                 payload,
                 media_type,
-                ((stream.data_offset, stream.data_end_offset),),
+                (source_range,),
             )
         )
         if (image.number, image.generation) not in reachable_keys:
