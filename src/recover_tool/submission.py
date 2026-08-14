@@ -23,6 +23,7 @@ _TYPE_DETAILS = {
     "pdf": ("pdf", "PDF"),
     "eml": ("eml", "EML"),
 }
+_FORMAL_DATASET_ROOT = Path(__file__).resolve().parents[2] / "初赛数据集"
 
 
 def _competition_name(identifier: int, kind: str, ordinal: int | None = None) -> str:
@@ -223,18 +224,18 @@ def _planned_entry(
 
 
 def _validate_destination(destination: Path, workbook: Path) -> None:
-    if destination.exists() and any(destination.iterdir()):
-        raise ValueError(f"destination is non-empty: {destination}")
     destination_root = destination.resolve()
     workbook_path = workbook.resolve()
-    if workbook_path.parent != destination_root:
-        raise ValueError("workbook must be directly inside the destination")
-
-    protected_root = (Path.cwd() / "初赛数据集").resolve()
+    protected_root = _FORMAL_DATASET_ROOT.resolve()
     if destination_root in {protected_root, protected_root / "recover"}:
         raise ValueError("destination must not be the preliminary competition dataset")
     if workbook_path == protected_root / "results.xlsx":
         raise ValueError("workbook must not be the preliminary competition results.xlsx")
+
+    if destination.exists() and any(destination.iterdir()):
+        raise ValueError(f"destination is non-empty: {destination}")
+    if workbook_path.parent != destination_root:
+        raise ValueError("workbook must be directly inside the destination")
 
 
 def compile_submission_preview(

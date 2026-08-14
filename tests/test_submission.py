@@ -45,6 +45,14 @@ def _write_manifest(audit_dir: Path, *entries: dict[str, object]) -> Path:
     return path
 
 
+def _formal_dataset_snapshot(root: Path) -> dict[Path, tuple[int, int]]:
+    return {
+        path.relative_to(root): (path.stat().st_size, path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
 def test_compiler_uses_direct_jpeg_as_only_content_artifact(tmp_path: Path) -> None:
     audit = tmp_path / "audit"
     outputs = tmp_path / "outputs"
@@ -128,6 +136,51 @@ def test_compiler_requires_an_empty_destination(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="destination.*non-empty"):
         compile_submission_preview(tmp_path / "audit", tmp_path / "outputs", destination, destination / "results.xlsx")
+
+
+def test_compiler_rejects_formal_dataset_paths_from_external_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    formal_dataset = Path(__file__).resolve().parents[1] / "初赛数据集"
+    before = _formal_dataset_snapshot(formal_dataset)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="preliminary competition dataset"):
+        compile_submission_preview(
+            tmp_path / "audit",
+            tmp_path / "outputs",
+            formal_dataset,
+            formal_dataset / "results.xlsx",
+        )
+
+    assert _formal_dataset_snapshot(formal_dataset) == before
+
+
+def test_cli_rejects_formal_dataset_paths_from_external_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    formal_dataset = Path(__file__).resolve().parents[1] / "初赛数据集"
+    before = _formal_dataset_snapshot(formal_dataset)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="preliminary competition dataset"):
+        main(
+            [
+                "compile-submission-preview",
+                "--audit",
+                str(tmp_path / "audit"),
+                "--output",
+                str(tmp_path / "outputs"),
+                "--destination",
+                str(formal_dataset),
+                "--workbook",
+                str(formal_dataset / "results.xlsx"),
+                "--manifest",
+                str(tmp_path / "content-ceiling.json"),
+            ]
+        )
+
+    assert _formal_dataset_snapshot(formal_dataset) == before
 
 
 def test_compiler_rejects_a_published_pdf_that_cannot_be_parsed(tmp_path: Path) -> None:
