@@ -401,6 +401,33 @@ def test_headerless_single_ac_dht_source_gets_a_baseline_candidate() -> None:
     assert plans[0].name == "jpeg.headerless_baseline_recovery"
 
 
+def test_headerless_recovery_accepts_a_surviving_ac1_table() -> None:
+    clean = _pattern_jpeg(progressive=False, size=(31, 19))
+    structure = parse_jpeg(clean)
+    frame_offset = structure.frames[0].offset
+    entropy = structure.scans[0]
+    ac0 = jpeg_repair._surviving_huffman_tables(structure)[(1, 0)]
+    ac1_segment = jpeg_repair._serialize_segment(
+        0xC4,
+        b"\x11" + bytes(ac0.counts) + bytes(ac0.symbols),
+    )
+    assert ac1_segment is not None
+    # The removed SOS may have selected table 1 for the Y component.  The
+    # retained table has identical codewords to the original AC0 table, so
+    # the entropy remains source-consistent under that deleted selection.
+    damaged = clean[:frame_offset] + ac1_segment + clean[entropy.entropy_start : entropy.entropy_end] + b"\xff\xd9"
+
+    plans = jpeg_repair._headerless_partial_grayscale_plans(
+        damaged,
+        parse_jpeg(damaged),
+        limit=1,
+    )
+
+    assert plans
+    repaired = apply_patch_plan(damaged, plans[0])
+    assert validate_jpeg_bytes(repaired).loadable
+
+
 def test_explicit_prior_recovers_matching_headerless_entropy() -> None:
     from recover_tool.formats.jpeg.priors import _prior_from_bytes
 

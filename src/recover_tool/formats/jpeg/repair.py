@@ -2649,9 +2649,13 @@ def _headerless_partial_grayscale_plans(
     from recover_tool.formats.jpeg.huffman_inference import _entropy_bits, infer_canonical_dc_tables, infer_dc_anchored_prefixes
 
     surviving = _surviving_huffman_tables(structure, before_offset=entropy_start)
-    ac_table = surviving.get((1, 0))
-    if ac_table is None:
+    ac_entries = tuple(sorted((table_id, table) for (table_class, table_id), table in surviving.items() if table_class == 1))
+    if not ac_entries:
         return ()
+    # A deleted SOS can legally select AC1 for a single-component scan.  AC0
+    # remains the preferred interpretation, but do not discard the only
+    # source-retained AC table merely because its identifier is one.
+    ac_table_id, ac_table = next((entry for entry in ac_entries if entry[0] == 0), ac_entries[0])
     raw_entropy = data[entropy_start : len(data) - 2]
     logical_bits = _entropy_bits(raw_entropy)
     if logical_bits is None:
@@ -2738,7 +2742,7 @@ def _headerless_partial_grayscale_plans(
         0,
         0,
         0,
-        (JpegScanComponent(1, 0, 0),),
+        (JpegScanComponent(1, 0, ac_table_id),),
         0,
         63,
         0,
@@ -2766,7 +2770,7 @@ def _headerless_partial_grayscale_plans(
             if cutoff <= 0 or cutoff > len(logical_bits):
                 continue
             packed = _pack_logical_entropy_prefix(logical_bits[:cutoff])
-            tables = {(0, 0): dc_table, (1, 0): ac_table}
+            tables = {(0, 0): dc_table, (1, ac_table_id): ac_table}
             try:
                 grid = decode_scan_coefficients(packed, frame, scan, tables, None)
             except (KeyError, ValueError):
@@ -2785,7 +2789,7 @@ def _headerless_partial_grayscale_plans(
                 + frame.width.to_bytes(2, "big")
                 + b"\x01\x01\x11\x00"
             )
-            scan_payload = b"\x01\x01\x00\x00\x3f\x00"
+            scan_payload = bytes((1, 1, ac_table_id, 0, 63, 0))
             dht_payload = b"\x00" + bytes(dc_table.counts) + bytes(dc_table.symbols)
             dht = _serialize_segment(0xC4, dht_payload)
             sof = _serialize_segment(0xC0, frame_payload)
@@ -2813,7 +2817,7 @@ def _headerless_partial_grayscale_plans(
                 (
                     "headerless baseline preview; missing chroma and later MCU data discarded",
                     f"{recovered_blocks} complete Y blocks decoded with an inferred DC table",
-                    "AC0 Huffman table copied from the damaged source",
+                    f"AC{ac_table_id} Huffman table copied from the damaged source",
                     f"logical_entropy_cutoff_bits={cutoff}",
                 ),
                 "jpeg.headerless_partial_grayscale_recovery",
