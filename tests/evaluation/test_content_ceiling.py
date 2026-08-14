@@ -127,6 +127,41 @@ def test_headerless_jpeg_audit_is_blocked_for_missing_header_evidence(tmp_path: 
     assert entry["reasons"] == ["missing_header_evidence"]
 
 
+def test_nondecodable_jpeg_without_audit_uses_generic_source_evidence_reason(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path / "input" / "09", baseline_jpeg()[2:-2])
+
+    entry = analyze_content_ceiling(
+        tmp_path / "input", tmp_path / "audit", tmp_path / "recover"
+    )["entries"][0]
+
+    assert entry["outcome"] == "blocked"
+    assert entry["reasons"] == ["no_source_decodable_artifact"]
+
+
+def test_missing_soi_and_eoi_audit_does_not_claim_missing_entropy(
+    tmp_path: Path,
+) -> None:
+    source = baseline_jpeg()[2:-2]
+    _write(tmp_path / "input" / "50", source)
+    _write_audit(tmp_path / "audit" / "50.audit.json", "50", source)
+    audit_path = tmp_path / "audit" / "50.audit.json"
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    audit["issues"] = [
+        {"category": "jpeg.missing_soi"},
+        {"category": "jpeg.missing_eoi"},
+    ]
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
+
+    entry = analyze_content_ceiling(
+        tmp_path / "input", tmp_path / "audit", tmp_path / "recover"
+    )["entries"][0]
+
+    assert entry["outcome"] == "blocked"
+    assert entry["reasons"] == ["no_source_decodable_artifact"]
+
+
 def test_manifest_marks_missing_output_with_source_visible_jpeg_as_below_ceiling(
     tmp_path: Path,
 ) -> None:

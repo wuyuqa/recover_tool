@@ -249,7 +249,7 @@ def _blocked_reasons(
     if file_type is FileType.JPEG:
         if "jpeg.headerless_missing_topology" in categories:
             reasons.add("missing_header_evidence")
-        else:
+        elif "jpeg.missing_entropy" in categories:
             reasons.add("missing_entropy_evidence")
     elif file_type is FileType.PDF and any(
         warning.startswith("invalid_image_stream") for warning in warning_codes
