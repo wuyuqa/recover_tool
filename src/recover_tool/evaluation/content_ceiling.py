@@ -84,9 +84,7 @@ def _source_artifact_records(data: bytes, file_type: FileType) -> list[dict[str,
         return []
 
     records: list[dict[str, object]] = []
-    text_chunks = artifacts.text_chunks
-    if not text_chunks and artifacts.text and artifacts.text_source_ranges:
-        text_chunks = ()
+    if artifacts.text and artifacts.text_source_ranges:
         records.append(
             _artifact_record(
                 name="source.txt",
@@ -95,16 +93,6 @@ def _source_artifact_records(data: bytes, file_type: FileType) -> list[dict[str,
                 source_ranges=artifacts.text_source_ranges,
             )
         )
-    for index, chunk in enumerate(text_chunks, start=1):
-        if chunk.text and chunk.source_ranges:
-            records.append(
-                _artifact_record(
-                    name=f"source-{index}.txt",
-                    kind="text",
-                    data=chunk.text.encode("utf-8"),
-                    source_ranges=chunk.source_ranges,
-                )
-            )
     for index, artifact in enumerate(artifacts.images, start=1):
         if artifact.data and artifact.source_ranges and validate_jpeg_bytes(artifact.data).loadable:
             records.append(
@@ -118,8 +106,8 @@ def _source_artifact_records(data: bytes, file_type: FileType) -> list[dict[str,
     return records
 
 
-def _read_audits(audit_dir: Path) -> dict[str, Mapping[str, object]]:
-    audits: dict[str, Mapping[str, object]] = {}
+def _read_audits(audit_dir: Path) -> dict[str, tuple[Mapping[str, object], ...]]:
+    audits: dict[str, list[Mapping[str, object]]] = {}
     for path in _regular_files(audit_dir):
         if path.suffix.lower() != ".json":
             continue
@@ -131,8 +119,19 @@ def _read_audits(audit_dir: Path) -> dict[str, Mapping[str, object]]:
             continue
         source_path = payload.get("source_path")
         if isinstance(source_path, str):
-            audits.setdefault(Path(source_path).name, payload)
-    return audits
+            audits.setdefault(Path(source_path).name, []).append(payload)
+    return {source_name: tuple(records) for source_name, records in audits.items()}
+
+
+def _matching_audit(
+    candidates: tuple[Mapping[str, object], ...], source_sha256: str
+) -> Mapping[str, object] | None:
+    matches = [
+        audit
+        for audit in candidates
+        if audit.get("source_sha256") == source_sha256
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _published_file_record(path: Path, kind: str, source_ranges: object) -> dict[str, object] | None:
@@ -279,7 +278,7 @@ def analyze_content_ceiling(
         detection, _ = _detect(source)
         file_type = detection.selected or FileType.UNKNOWN
         source_artifacts = _source_artifact_records(source, file_type)
-        audit = audits.get(source_path.name)
+        audit = _matching_audit(audits.get(source_path.name, ()), _fingerprint(source))
         published_artifacts = _published_artifact_records(audit, output_dir, file_type)
         outcome, reasons = _outcome(source_artifacts, published_artifacts, file_type)
         entries.append(

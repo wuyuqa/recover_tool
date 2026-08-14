@@ -122,8 +122,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(serialize_audit({"command": "repair", "outcome": _outcome_payload(outcome)}))
         return 0 if outcome.output_path is not None else 1
     if arguments.command == "content-ceiling":
-        if arguments.report.resolve().is_relative_to(arguments.path.resolve()):
-            raise ValueError("report path must not be beneath input directory")
+        scanned_roots = (
+            arguments.path,
+            arguments.audit,
+            arguments.output,
+            arguments.reference,
+        )
+        if any(
+            root is not None and arguments.report.resolve().is_relative_to(root.resolve())
+            for root in scanned_roots
+        ):
+            raise ValueError("report path must not be beneath a scanned directory")
         analyzer = importlib.import_module("recover_tool.evaluation.content_ceiling")
         manifest = analyzer.analyze_content_ceiling(
             arguments.path,

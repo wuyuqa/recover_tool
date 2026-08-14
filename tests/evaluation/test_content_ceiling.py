@@ -1,18 +1,63 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from recover_tool.cli import main
 from recover_tool.evaluation.content_ceiling import analyze_content_ceiling
+from tests.builders.jpeg import baseline_jpeg
 
 
 def _write(path: Path, data: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return path
+
+
+def _write_audit(
+    path: Path,
+    source_name: str,
+    source: bytes,
+    *,
+    artifacts: list[dict[str, object]] | None = None,
+    output_path: str | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "source_path": source_name,
+                "source_sha256": sha256(source).hexdigest(),
+                "artifacts": artifacts or [],
+                "output_path": output_path,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _two_part_eml() -> bytes:
+    return (
+        b"From: sender@example.test\r\n"
+        b"To: recipient@example.test\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=outer\r\n"
+        b"\r\n"
+        b"--outer\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n"
+        b"Content-Transfer-Encoding: 7bit\r\n"
+        b"\r\n"
+        b"first\r\n"
+        b"--outer\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n"
+        b"Content-Transfer-Encoding: 7bit\r\n"
+        b"\r\n"
+        b"second\r\n"
+        b"--outer--\r\n"
+    )
 
 
 def test_unique_deletion_only_reference_is_recorded(tmp_path: Path) -> None:
@@ -41,6 +86,61 @@ def test_multiple_delete_only_references_are_not_content_evidence(tmp_path: Path
     assert "reference_name" not in entry["reference_proof"]
 
 
+def test_published_artifacts_require_matching_audited_source_sha256(tmp_path: Path) -> None:
+    source = baseline_jpeg()
+    _write(tmp_path / "input" / "09", source)
+    _write(tmp_path / "recover" / "09.jpg", source)
+    _write_audit(
+        tmp_path / "audit" / "09.audit.json",
+        "09",
+        baseline_jpeg(color=(40, 50, 60)),
+        output_path="09.jpg",
+    )
+
+    entry = analyze_content_ceiling(
+        tmp_path / "input", tmp_path / "audit", tmp_path / "recover"
+    )["entries"][0]
+
+    assert entry["published_artifacts"] == []
+    assert entry["outcome"] == "below_ceiling"
+
+
+def test_duplicate_audit_records_are_not_used_for_source_artifact_matching(tmp_path: Path) -> None:
+    source = baseline_jpeg()
+    _write(tmp_path / "input" / "09", source)
+    _write(tmp_path / "recover" / "09.jpg", source)
+    _write_audit(tmp_path / "audit" / "first.audit.json", "09", source, output_path="09.jpg")
+    _write_audit(tmp_path / "audit" / "second.audit.json", "09", source, output_path="09.jpg")
+
+    entry = analyze_content_ceiling(
+        tmp_path / "input", tmp_path / "audit", tmp_path / "recover"
+    )["entries"][0]
+
+    assert entry["published_artifacts"] == []
+    assert entry["outcome"] == "below_ceiling"
+
+
+def test_multi_part_source_text_matches_single_published_text_artifact(tmp_path: Path) -> None:
+    source = _two_part_eml()
+    _write(tmp_path / "input" / "09", source)
+    _write(tmp_path / "recover" / "09.txt", b"first\r\nsecond\r\n")
+    _write_audit(
+        tmp_path / "audit" / "09.audit.json",
+        "09",
+        source,
+        artifacts=[{"kind": "text", "path": "09.txt", "source_ranges": [[1, 2], [3, 4]]}],
+    )
+
+    entry = analyze_content_ceiling(
+        tmp_path / "input", tmp_path / "audit", tmp_path / "recover"
+    )["entries"][0]
+
+    assert [artifact["fingerprint"] for artifact in entry["source_artifacts"]] == [
+        sha256(b"first\r\nsecond\r\n").hexdigest()
+    ]
+    assert entry["outcome"] == "at_ceiling"
+
+
 def test_cli_writes_report_outside_input_and_returns_zero_for_blocked_entry(
     tmp_path: Path,
 ) -> None:
@@ -65,20 +165,28 @@ def test_cli_writes_report_outside_input_and_returns_zero_for_blocked_entry(
     assert json.loads(report.read_text(encoding="utf-8"))["entries"][0]["outcome"] == "blocked"
 
 
-def test_cli_rejects_report_beneath_input_directory(tmp_path: Path) -> None:
+@pytest.mark.parametrize("report_tree", ("input", "audit", "recover", "reference"))
+def test_cli_rejects_report_beneath_any_scanned_directory(
+    tmp_path: Path, report_tree: str
+) -> None:
     input_dir = tmp_path / "input"
     _write(input_dir / "09", b"ACE")
+    audit_dir = tmp_path / "audit"
+    output_dir = tmp_path / "recover"
+    reference_dir = tmp_path / "reference"
 
-    with pytest.raises(ValueError, match="report path must not be beneath input"):
+    with pytest.raises(ValueError, match="report path must not be beneath a scanned directory"):
         main(
             [
                 "content-ceiling",
                 str(input_dir),
                 "--audit",
-                str(tmp_path / "audit"),
+                str(audit_dir),
                 "--output",
-                str(tmp_path / "recover"),
+                str(output_dir),
+                "--reference",
+                str(reference_dir),
                 "--report",
-                str(input_dir / "report.json"),
+                str(tmp_path / report_tree / "report.json"),
             ]
         )
