@@ -2624,6 +2624,7 @@ def _headerless_partial_grayscale_plans(
     limit: int = 3,
     smoothness_first: bool = False,
     beam_states: int = 32,
+    _ac_table_override: HuffmanTable | None = None,
 ) -> tuple[PatchPlan, ...]:
     """Publish strictly validated first-MCU grayscale previews for headerless JPEGs."""
     if (
@@ -2650,12 +2651,20 @@ def _headerless_partial_grayscale_plans(
 
     surviving = _surviving_huffman_tables(structure, before_offset=entropy_start)
     ac_entries = tuple(sorted((table_id, table) for (table_class, table_id), table in surviving.items() if table_class == 1))
-    if not ac_entries:
-        return ()
-    # A deleted SOS can legally select AC1 for a single-component scan.  AC0
-    # remains the preferred interpretation, but do not discard the only
-    # source-retained AC table merely because its identifier is one.
-    ac_table_id, ac_table = next((entry for entry in ac_entries if entry[0] == 0), ac_entries[0])
+    generic_prior = _ac_table_override is not None
+    if _ac_table_override is not None:
+        ac_table_id, ac_table = 0, _ac_table_override
+    elif ac_entries:
+        # A deleted SOS can legally select AC1 for a single-component scan.
+        # AC0 remains preferred, but a source-retained AC1 is still a valid
+        # table-id hypothesis for a deleted scan header.
+        ac_table_id, ac_table = next((entry for entry in ac_entries if entry[0] == 0), ac_entries[0])
+    else:
+        from recover_tool.formats.jpeg.coefficients import build_huffman_table
+
+        ac_table_id = 0
+        ac_table = build_huffman_table(_ANNEX_K_TABLE_DEFINITIONS[(1, 0)])
+        generic_prior = True
     raw_entropy = data[entropy_start : len(data) - 2]
     logical_bits = _entropy_bits(raw_entropy)
     if logical_bits is None:
@@ -2791,6 +2800,8 @@ def _headerless_partial_grayscale_plans(
             )
             scan_payload = bytes((1, 1, ac_table_id, 0, 63, 0))
             dht_payload = b"\x00" + bytes(dc_table.counts) + bytes(dc_table.symbols)
+            if generic_prior:
+                dht_payload += b"\x10" + bytes(ac_table.counts) + bytes(ac_table.symbols)
             dht = _serialize_segment(0xC4, dht_payload)
             sof = _serialize_segment(0xC0, frame_payload)
             sos = _serialize_segment(0xDA, scan_payload)
@@ -2817,10 +2828,14 @@ def _headerless_partial_grayscale_plans(
                 (
                     "headerless baseline preview; missing chroma and later MCU data discarded",
                     f"{recovered_blocks} complete Y blocks decoded with an inferred DC table",
-                    f"AC{ac_table_id} Huffman table copied from the damaged source",
+                    "Annex-K AC0 Huffman table used as a generic prior"
+                    if generic_prior
+                    else f"AC{ac_table_id} Huffman table copied from the damaged source",
                     f"logical_entropy_cutoff_bits={cutoff}",
                 ),
-                "jpeg.headerless_partial_grayscale_recovery",
+                "jpeg.headerless_generic_prior_recovery"
+                if generic_prior
+                else "jpeg.headerless_partial_grayscale_recovery",
                 len(data),
             )
             if preview in seen_outputs:
@@ -2829,7 +2844,18 @@ def _headerless_partial_grayscale_plans(
             plans.append(plan)
             if len(plans) >= limit:
                 return tuple(plans)
-    return tuple(plans)
+    if plans or generic_prior or ac_table_id == 0 and (1, 0) in surviving:
+        return tuple(plans)
+    from recover_tool.formats.jpeg.coefficients import build_huffman_table
+
+    return _headerless_partial_grayscale_plans(
+        data,
+        structure,
+        limit=limit,
+        smoothness_first=smoothness_first,
+        beam_states=beam_states,
+        _ac_table_override=build_huffman_table(_ANNEX_K_TABLE_DEFINITIONS[(1, 0)]),
+    )
 
 
 def _prior_progressive_missing_first_sos_plans(
@@ -5432,7 +5458,11 @@ def generate_hard_jpeg_plans(
         )
         if resync_plans or baseline_420 or baseline_prefixes or partial_grayscale or resized_previews:
             combined = _deduplicate_patch_plans(
-                (*plans, *resync_plans, *resized_previews, *partial_grayscale, *baseline_420, *baseline_prefixes)
+                # Keep coefficient-prefix candidates ahead of canvas-only
+                # previews.  The latter are useful fallbacks, but can hide a
+                # source-bit-preserving generic-prior prefix under a small
+                # candidate limit.
+                (*plans, *partial_grayscale, *baseline_420, *baseline_prefixes, *resync_plans, *resized_previews)
             )
             return combined[:candidate_limit]
         return tuple(plans)

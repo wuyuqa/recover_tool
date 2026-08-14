@@ -428,6 +428,29 @@ def test_headerless_recovery_accepts_a_surviving_ac1_table() -> None:
     assert validate_jpeg_bytes(repaired).loadable
 
 
+def test_headerless_real_sample_uses_generic_ac_prior_when_ac0_is_missing() -> None:
+    damaged = next(
+        path
+        for path in __import__("pathlib").Path(".").rglob("*")
+        if path.is_file()
+        and path.parent.name == "damaged"
+        and path.name == "09_20"
+    ).read_bytes()
+
+    plans = jpeg_repair._headerless_partial_grayscale_plans(
+        damaged,
+        parse_jpeg(damaged),
+        limit=1,
+    )
+
+    assert plans
+    assert any("generic" in assumption for assumption in plans[0].assumptions)
+    repaired = apply_patch_plan(damaged, plans[0])
+    metrics = validate_jpeg_bytes(repaired).metrics
+    assert validate_jpeg_bytes(repaired).loadable
+    assert metrics["preserved_mcus"] > 0
+
+
 def test_explicit_prior_recovers_matching_headerless_entropy() -> None:
     from recover_tool.formats.jpeg.priors import _prior_from_bytes
 
