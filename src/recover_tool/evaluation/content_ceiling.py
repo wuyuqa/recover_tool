@@ -222,11 +222,60 @@ def _reference_proof(source: bytes, reference_dir: Path | None) -> dict[str, obj
     }
 
 
+def _audit_issue_categories(audit: Mapping[str, object] | None) -> set[str]:
+    if audit is None:
+        return set()
+    issues = audit.get("issues")
+    if not isinstance(issues, list):
+        return set()
+    return {
+        category
+        for issue in issues
+        if isinstance(issue, Mapping)
+        and isinstance((category := issue.get("category")), str)
+    }
+
+
+def _blocked_reasons(
+    file_type: FileType, audit: Mapping[str, object] | None
+) -> list[str]:
+    categories = _audit_issue_categories(audit)
+    warnings = audit.get("warnings") if audit is not None else None
+    warning_codes = {
+        warning for warning in warnings if isinstance(warning, str)
+    } if isinstance(warnings, list) else set()
+
+    reasons: set[str] = set()
+    if file_type is FileType.JPEG:
+        if "jpeg.headerless_missing_topology" in categories:
+            reasons.add("missing_header_evidence")
+        else:
+            reasons.add("missing_entropy_evidence")
+    elif file_type is FileType.PDF and any(
+        warning.startswith("invalid_image_stream") for warning in warning_codes
+    ):
+        reasons.add("absent_image_payload")
+    elif file_type is FileType.EML and categories.intersection(
+        {"eml.missing_multipart_content_type", "eml.missing_header_body_separator", "eml.unclosed_boundary", "eml.impossible_boundary_nesting"}
+    ):
+        reasons.add("malformed_mime_boundary")
+
+    if not reasons:
+        reasons.add("no_source_decodable_artifact")
+    if file_type is FileType.UNKNOWN:
+        reasons.add("unrecognized_source_type")
+    return sorted(reasons)
+
+
 def _outcome(
     source_artifacts: Iterable[Mapping[str, object]],
     published_artifacts: Iterable[Mapping[str, object]],
     file_type: FileType,
+    audit: Mapping[str, object] | None,
 ) -> tuple[str, list[str]]:
+    evidence_reasons = _blocked_reasons(file_type, audit)
+    if evidence_reasons == ["malformed_mime_boundary"]:
+        return "blocked", evidence_reasons
     source_fingerprints = {
         record["fingerprint"]
         for record in source_artifacts
@@ -238,10 +287,7 @@ def _outcome(
         if record.get("decodable") is True and isinstance(record.get("fingerprint"), str)
     }
     if not source_fingerprints:
-        reasons = ["no_source_decodable_artifact"]
-        if file_type is FileType.UNKNOWN:
-            reasons.append("unrecognized_source_type")
-        return "blocked", sorted(reasons)
+        return "blocked", evidence_reasons
     if source_fingerprints <= published_fingerprints:
         return "at_ceiling", []
     return "below_ceiling", ["unpublished_source_artifact"]
@@ -280,7 +326,7 @@ def analyze_content_ceiling(
         source_artifacts = _source_artifact_records(source, file_type)
         audit = _matching_audit(audits.get(source_path.name, ()), _fingerprint(source))
         published_artifacts = _published_artifact_records(audit, output_dir, file_type)
-        outcome, reasons = _outcome(source_artifacts, published_artifacts, file_type)
+        outcome, reasons = _outcome(source_artifacts, published_artifacts, file_type, audit)
         entries.append(
             {
                 "source_name": source_name,
