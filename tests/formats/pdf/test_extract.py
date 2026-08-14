@@ -331,13 +331,47 @@ def test_unbalanced_array_form_warns_without_promoting_nested_image() -> None:
     assert artifacts.warnings == ("invalid_form_stream",)
 
 
-def test_dct_stream_with_trailing_bytes_fails_strict_buffer_check() -> None:
-    source = _pdf_with_image(baseline_jpeg() + b"trailing", b"/DCTDecode")
+def test_dct_stream_with_trailing_bytes_extracts_the_decodable_source_payload() -> None:
+    jpeg = baseline_jpeg()
+    source = _pdf_with_image(jpeg + b"trailing", b"/DCTDecode")
 
     artifacts = extract_pdf_artifacts(source, parse_pdf(source))
 
-    assert artifacts.images == ()
-    assert "invalid_jpeg_stream" in artifacts.warnings
+    assert [artifact.data for artifact in artifacts.images] == [jpeg]
+
+
+def _pdf_with_unlinked_valid_and_truncated_dct() -> bytes:
+    valid_jpeg = baseline_jpeg(color=(15, 25, 35))
+    valid_image_payload = b"parser-boundary" + valid_jpeg + b"residue"
+    truncated_image_payload = baseline_jpeg(color=(45, 55, 65))[:-2]
+
+    def image_object(number: int, payload: bytes) -> bytes:
+        return (
+            str(number).encode("ascii")
+            + b" 0 obj << /Type /XObject /Subtype /Image /Width 16 /Height 16 "
+            b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "
+            + str(len(payload)).encode("ascii")
+            + b" >>\nstream\n"
+            + payload
+            + b"\nendstream\nendobj\n"
+        )
+
+    return _pdf_with_resources(
+        b"BT /F1 12 Tf (page) Tj ET",
+        b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+        image_object(3, valid_image_payload),
+        image_object(4, truncated_image_payload),
+    )
+
+
+def test_extracts_valid_unlinked_dct_stream_without_publishing_invalid_payload() -> None:
+    source = _pdf_with_unlinked_valid_and_truncated_dct()
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert len(artifacts.images) == 1
+    assert artifacts.images[0].data.startswith(b"\xff\xd8")
+    assert any(warning.startswith("invalid_image_stream:") for warning in artifacts.warnings)
 
 
 def test_text_without_active_usable_font_is_not_extracted() -> None:
@@ -376,4 +410,4 @@ def test_extracts_complete_unlinked_image_xobject_with_provenance() -> None:
 
     assert [artifact.data for artifact in artifacts.images] == [jpeg]
     assert artifacts.images[0].source_ranges
-    assert "unlinked_image_xobject" in artifacts.warnings
+    assert "unlinked_image_xobject:3 0" in artifacts.warnings

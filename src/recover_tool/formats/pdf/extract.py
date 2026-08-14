@@ -31,6 +31,21 @@ _MAX_WARNING_XOBJECTS = 4096
 _SUPPORTED_CONTENT_FILTERS = frozenset({b"ASCII85Decode", b"FlateDecode"})
 
 
+def _jpeg_decodes(payload: bytes) -> bool:
+    return validate_jpeg_bytes(payload).loadable
+
+
+def _validated_dct_payload(stream_data: bytes) -> bytes | None:
+    start = stream_data.find(b"\xff\xd8")
+    end = stream_data.rfind(b"\xff\xd9")
+    candidate = stream_data[start : end + 2] if start >= 0 and end > start else b""
+    return candidate if candidate and _jpeg_decodes(candidate) else None
+
+
+def _object_identity(image: PdfObject) -> str:
+    return f"{image.number} {image.generation}"
+
+
 def _decode_pdf_image(
     payload: bytes,
     *,
@@ -529,13 +544,19 @@ def _extract_images(
             warnings.append("ambiguous_image_stream")
             continue
         payload = data[stream.data_offset : stream.data_end_offset]
-        if stream.filters and stream.filters[-1:] == (b"DCTDecode",) and stream.decoded is not None:
+        is_dct = bool(stream.filters and stream.filters[-1:] == (b"DCTDecode",))
+        if is_dct and stream.decoded is not None:
             payload = stream.decoded
         elif stream.filters == (b"ASCII85Decode", b"DCTDecode"):
             try:
                 payload = base64.a85decode(payload.strip(), adobe=True)
             except (ValueError, base64.binascii.Error):
                 payload = b""
+        if is_dct:
+            payload = _validated_dct_payload(payload)
+            if payload is None:
+                warnings.append(f"invalid_image_stream:{_object_identity(image)}")
+                continue
         dictionary = dict(image.dictionary)
         colorspace = dictionary.get(b"ColorSpace")
         if isinstance(colorspace, tuple):
@@ -549,11 +570,11 @@ def _extract_images(
             filters=(b"DCTDecode",) if stream.filters and stream.filters[-1:] == (b"DCTDecode",) else stream.filters,
         )
         if result is None:
-            warnings.append("invalid_jpeg_stream" if stream.filters == (b"DCTDecode",) else "invalid_image_stream")
+            warnings.append("invalid_image_stream")
             continue
         payload, media_type = result
         if media_type == "image/jpeg" and not validate_jpeg_bytes(payload).loadable:
-            warnings.append("invalid_jpeg_stream")
+            warnings.append("invalid_image_stream")
             continue
         digest = sha256(payload).digest()
         if digest in digests:
@@ -575,7 +596,7 @@ def _extract_images(
             )
         )
         if (image.number, image.generation) not in reachable_keys:
-            warnings.append("unlinked_image_xobject")
+            warnings.append(f"unlinked_image_xobject:{_object_identity(image)}")
     return tuple(images)
 
 
