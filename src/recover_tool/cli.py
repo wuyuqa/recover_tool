@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 from pathlib import Path
 from typing import Any, Sequence
 
 from recover_tool import __version__
-from recover_tool.core.audit import serialize_audit
+from recover_tool.core.audit import serialize_audit, write_audit
 from recover_tool.pipeline import (
     RecoveryConfig,
     RecoveryOutcome,
@@ -86,6 +87,13 @@ def _parser() -> argparse.ArgumentParser:
     batch_command.add_argument("--max-candidates", type=_positive_int, default=_DEFAULTS.max_candidates)
     batch_command.add_argument("--jpeg-prior-library", type=Path, action="append", default=[])
     batch_command.add_argument("--jpeg-prior-pack", type=Path, action="append", default=[])
+
+    ceiling_command = commands.add_parser("content-ceiling")
+    ceiling_command.add_argument("path", type=Path)
+    ceiling_command.add_argument("--audit", type=Path, required=True)
+    ceiling_command.add_argument("--output", type=Path, required=True)
+    ceiling_command.add_argument("--reference", type=Path)
+    ceiling_command.add_argument("--report", type=Path, required=True)
     return parser
 
 
@@ -113,6 +121,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         outcome = recover_one(arguments.path, arguments.output, config)
         print(serialize_audit({"command": "repair", "outcome": _outcome_payload(outcome)}))
         return 0 if outcome.output_path is not None else 1
+    if arguments.command == "content-ceiling":
+        if arguments.report.resolve().is_relative_to(arguments.path.resolve()):
+            raise ValueError("report path must not be beneath input directory")
+        analyzer = importlib.import_module("recover_tool.evaluation.content_ceiling")
+        manifest = analyzer.analyze_content_ceiling(
+            arguments.path,
+            arguments.audit,
+            arguments.output,
+            arguments.reference,
+        )
+        write_audit(arguments.report, manifest)
+        print(
+            serialize_audit(
+                {
+                    "command": "content-ceiling",
+                    "entry_count": len(manifest["entries"]),
+                    "report_path": arguments.report,
+                }
+            )
+        )
+        return 0
 
     config = RecoveryConfig(
         per_file_seconds=arguments.timeout,
