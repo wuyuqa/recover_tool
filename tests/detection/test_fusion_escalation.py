@@ -278,10 +278,10 @@ def test_rank_candidates_prefers_higher_entropy_fidelity():
     assert rank_candidates(source, (low, high))[0].plan.name == "high"
 
 
-def test_rank_candidates_prefers_verified_full_canvas_preview_for_headerless_jpeg():
+def test_rank_candidates_prefers_source_preserving_prefix_over_resized_headerless_preview():
     source = ValidationResult(True, 1.0, 1.0, (), {})
     partial = CandidateResult(
-        plan("jpeg.headerless_partial_grayscale_recovery"),
+        plan("jpeg.headerless_partial_grayscale_recovery", preservation=0.25),
         Path("partial"),
         ValidationResult(
             True,
@@ -293,7 +293,7 @@ def test_rank_candidates_prefers_verified_full_canvas_preview_for_headerless_jpe
         0.0,
     )
     resized = CandidateResult(
-        plan("jpeg.headerless_resized_preview"),
+        plan("jpeg.headerless_resized_preview", preservation=0.0),
         Path("resized"),
         ValidationResult(
             True,
@@ -305,4 +305,4 @@ def test_rank_candidates_prefers_verified_full_canvas_preview_for_headerless_jpe
         0.0,
     )
 
-    assert rank_candidates(source, (partial, resized))[0].plan.name == "jpeg.headerless_resized_preview"
+    assert rank_candidates(source, (partial, resized))[0].plan.name == "jpeg.headerless_partial_grayscale_recovery"

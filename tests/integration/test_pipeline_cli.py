@@ -176,8 +176,8 @@ def test_cli_reports_formal_version(capsys: pytest.CaptureFixture[str]):
         main(["--version"])
 
     assert exit_info.value.code == 0
-    assert __version__ == "4.0.0"
-    assert capsys.readouterr().out.strip() == "recover-tool 4.0.0"
+    assert __version__ == "5.0.0"
+    assert capsys.readouterr().out.strip() == "recover-tool 5.0.0"
 
 
 def test_random_filename_does_not_change_detection_or_repair(tmp_path: Path):

@@ -12,7 +12,7 @@ from tests.builders.jpeg import baseline_jpeg
 from tests.builders.pdf import minimal_pdf
 
 
-HEADERS = ("文件编号", "类型判定", "修复成功文件", "恢复内容名称")
+HEADERS = ("文件编号", "类型判定", "文件名", "恢复内容名")
 
 
 def _write(path: Path, data: bytes) -> Path:
@@ -70,11 +70,15 @@ def test_compiler_uses_direct_jpeg_as_only_content_artifact(tmp_path: Path) -> N
         {
             "文件编号": "09",
             "类型判定": "JPG",
-            "修复成功文件": "09.jpg",
-            "恢复内容名称": "09.jpg",
+            "文件名": "09.jpg",
+            "恢复内容名": "09.jpg",
         }
     ]
-    saved = load_workbook(workbook, read_only=True).active
+    saved = load_workbook(workbook, read_only=False).active
+    assert saved.title == "Sheet1"
+    assert saved.column_dimensions["A"].width == 12.0
+    assert saved.column_dimensions["C"].width == 18.0
+    assert saved.column_dimensions["D"].width == 65.0
     assert tuple(next(saved.iter_rows(values_only=True))) == HEADERS
     assert tuple(next(saved.iter_rows(min_row=2, values_only=True))) == ("09", "JPG", "09.jpg", "09.jpg")
 
@@ -106,8 +110,8 @@ def test_compiler_publishes_multiple_verified_jpeg_artifacts_without_a_main_file
         {
             "文件编号": "50",
             "类型判定": "JPG",
-            "修复成功文件": "",
-            "恢复内容名称": "50-1.jpg\n50-2.jpg",
+            "文件名": "",
+            "恢复内容名": "50-1.jpg\n50-2.jpg",
         }
     ]
 
@@ -123,7 +127,7 @@ def test_compiler_accepts_canonical_uppercase_jpeg_manifest_type(tmp_path: Path)
 
     result = compile_submission_preview(audit, outputs, preview, preview / "results.xlsx")
 
-    assert result["rows"][0]["恢复内容名称"] == "50-1.jpg"
+    assert result["rows"][0]["恢复内容名"] == "50-1.jpg"
 
 
 def test_compiler_keeps_classified_target_without_a_main_file_or_content(tmp_path: Path) -> None:
@@ -139,8 +143,8 @@ def test_compiler_keeps_classified_target_without_a_main_file_or_content(tmp_pat
         {
             "文件编号": "08",
             "类型判定": "PDF",
-            "修复成功文件": "",
-            "恢复内容名称": "",
+            "文件名": "",
+            "恢复内容名": "",
         }
     ]
     assert not (tmp_path / "preview" / "recover" / "08-1.jpg").exists()
@@ -159,8 +163,8 @@ def test_compiler_keeps_classified_jpeg_without_a_main_file_or_content(tmp_path:
         {
             "文件编号": "09",
             "类型判定": "JPG",
-            "修复成功文件": "",
-            "恢复内容名称": "",
+            "文件名": "",
+            "恢复内容名": "",
         }
     ]
 
@@ -175,8 +179,8 @@ def test_compiler_publishes_verified_eml_content_without_a_main_file(tmp_path: P
 
     result = compile_submission_preview(audit, outputs, tmp_path / "preview", tmp_path / "preview" / "results.xlsx")
 
-    assert result["rows"][0]["修复成功文件"] == ""
-    assert result["rows"][0]["恢复内容名称"] == "80-1.jpg"
+    assert result["rows"][0]["文件名"] == ""
+    assert result["rows"][0]["恢复内容名"] == "80-1.jpg"
 
 
 @pytest.mark.parametrize("classification", ("target", "confusion"))
@@ -227,7 +231,7 @@ def test_compiler_copies_validated_pdf_eml_and_content_artifacts(tmp_path: Path)
     assert (preview / "recover" / "01.txt").read_text(encoding="utf-8") == "PDF text\n"
     assert (preview / "recover" / "02.eml").is_file()
     assert (preview / "recover" / "02-1.jpg").is_file()
-    assert [row["恢复内容名称"] for row in result["rows"]] == ["01.txt", "02-1.jpg"]
+    assert [row["恢复内容名"] for row in result["rows"]] == ["01.txt", "02-1.jpg"]
 
 
 def test_compiler_requires_an_empty_destination(tmp_path: Path) -> None:

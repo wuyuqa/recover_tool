@@ -1,25 +1,44 @@
-# 受损文件恢复工具 4.0
+# RecoverTool 5.0 暂行正式版
 
 这是新智砺剑竞赛的受损文件识别、诊断、候选修复和结果审计工具。输入可以是 `JPEG`、`PDF`、`EML` 或未知二进制文件。工具先判断类型，再生成多个可验证的修复候选，最后按结构完整性、内容保留度和源数据证据排序并发布最佳候选。
 
+5.0 的优化目标直接对应竞赛得分：尽可能正确识别类型；尽可能发布可打开且比受损源更完整的修复文件；尽可能提取有源数据证据的文本和图片内容。局部恢复只要能带来真实得分就会保留，但会在 audit 中明确标注覆盖范围，不会把局部灰度图、短熵前缀或推测内容描述为完整恢复。候选排序同时考虑可加载性、结构改善、源字节/熵/系数覆盖和 artifact 产出，避免只优化“能打开”而牺牲内容分。
+
 ## 当前进展
 
-当前版本：`4.0.0`
+当前版本：`5.0.0`
 
-最近一次完整门禁实测（2026-08-09）：
+最近一次训练集完整门禁实测（2026-08-14）：
 
 | 指标 | 结果 |
 | --- | ---: |
-| 内容分 | `455.3191 / 600` |
-| 技术总分 | `645.3191 / 800` |
+| 默认路径内容分 | `490.1887 / 600` |
+| 默认路径技术总分 | `680.1887 / 800` |
+| 显式训练结构先验内容分 | `516.2338 / 600` |
+| 显式训练结构先验技术总分 | `706.2338 / 800` |
 | 类型分 | `100 / 100` |
 | 修复分 | `90 / 100` |
 | 文本分 | `163.2889 / 200` |
-| 图像分 | `292.0302 / 400` |
-| 全量测试 | `541 passed` |
-| JPEG 测试 | `175 passed` |
+| 默认路径图像分 | `326.8998 / 400` |
+| 显式训练结构先验图像分 | `352.9449 / 400` |
+| JPEG 回归 | `248 passed` |
 
-23/46 是当前最难的无 SOF/SOS/DHT 完整拓扑 JPEG：
+5.0 增加了内容无关的离线 JPEG 结构先验包、源可见 DHT 硬约束、DQT 归一化匹配、联合编码器表优先搜索，以及完整熵流验证。候选枚举阶段使用轻量“表组合 + 拓扑”对象，只有通过完整熵验证的候选才构造正式 JPEG header。
+
+初赛数据集没有 reference，因此不能计算真实内容匹配分。当前本地结果只报告可核验事实：
+
+| 初赛项目 | 结果 |
+| --- | ---: |
+| 输入文件 | `90` |
+| 真实目标 / 混淆文件 | `60 / 30` |
+| 已识别目标类型 | `60 / 60` |
+| 已发布主修复文件 | `52 / 60` |
+| 审计记录 | `90 / 90` |
+| 提取 artifact | `63` |
+
+尚未发布主修复文件的目标为 `03、09、26、50、69、70、79、80`。部分样本仍有可提交的文本或图片 artifact；工具不会把短熵前缀或灰度预览冒充完整 RGB JPEG。
+
+23/46 以及初赛 09/26/69/70 是当前最难的无 SOF/SOS/DHT 完整拓扑 JPEG：
 
 - 已完成 AC1 跨 MCU 边界筛选、源符号约束和 canonical 表候选推断。
 - 已加入 4:2:0 几何候选和无拓扑 JPEG 的全画布预览候选。
@@ -28,7 +47,7 @@
 
 当前门禁尚未完全通过。硬失败只剩样本 `03`；严格内容门禁仍会列出所有内容率低于 `1.0` 的样本，这是评分器按参考内容逐样本统计的结果，不代表文件无法加载。
 
-完整报告：`.artifacts/current-gate-headerless-resized-final.json`
+训练集报告：`.artifacts/gate-official-baseline.json`、`.artifacts/gate-training-prior-final.json`。
 
 ## 环境准备
 
@@ -79,26 +98,64 @@ py -3.11 -m recover_tool.cli repair `
 
 输出目录通常包含：
 
-- `*_N-1.jpg`、`*_N.pdf` 或 `*_N.eml`：最终发布的修复文件。
-- `*_N.jpg`/`*.pdf`/`*.eml`：兼容保留文件名的副本（若该流程生成）。
+- `<输入文件名>.jpg`、`.pdf` 或 `.eml`：最终发布的主修复文件。
+- `<输入文件名>-1.jpg` 等：从 JPEG/EML/PDF 中恢复出的图片 artifact。
+- `<输入文件名>.txt`：从 EML/PDF 中恢复出的 UTF-8 文本 artifact。
 - `*.audit.json`：识别、候选、验证、排序和最终选择的完整审计记录。
-- 对 EML/PDF，可能另外生成 `.txt` 和提取出的 `.jpg` 附件 artifact。
+
+`repair` 输出是工作结果，不是最终竞赛命名。竞赛提交必须再执行下面的 `compile-submission-preview`，转换为 `01.pdf`、`01.txt`、`01-1.jpg` 等名称。
 
 ### 3. 批量恢复目录
 
 ```powershell
 $env:PYTHONPATH = 'src'
 py -3.11 -m recover_tool.cli batch `
-  '.\赛前训练数据集\damaged' `
-  --output '.artifacts\batch-output' `
-  --audit '.artifacts\batch-audit' `
+  '.\初赛数据集\damaged' `
+  --output '.artifacts\preliminary-5.0\recover' `
+  --audit '.artifacts\preliminary-5.0\audit' `
   --workers 1 `
-  --timeout 300 `
-  --batch-seconds 6600 `
-  --max-candidates 32
+  --timeout 0 `
+  --batch-seconds 0 `
+  --max-candidates 64 `
+  --jpeg-prior-pack '.artifacts\training-jpeg-priors.json'
 ```
 
-批量输出按最终识别类型写入对应扩展名文件；审计目录按输入文件保存 JSON。退出码为 `0` 表示请求的文件全部产生了可发布输出，`1` 表示至少有一个文件没有发布成功。
+`--timeout 0` 和 `--batch-seconds 0` 表示不设置工具级时间上限，适合赛前离线长跑。批量输出按最终识别类型写入对应扩展名文件；审计目录按输入文件保存 JSON。退出码为 `0` 表示请求的文件全部产生了可发布输出，`1` 表示至少有一个文件没有发布主文件；即使退出码为 `1`，审计和可验证 artifact 仍会保留。
+
+### 4. 生成竞赛提交目录
+
+先生成目标/混淆清单，再将审计输出编译为竞赛格式：
+
+```powershell
+$env:PYTHONPATH = 'src'
+py -3.11 -m recover_tool.cli content-ceiling `
+  '.\初赛数据集\damaged' `
+  --audit '.artifacts\preliminary-5.0\audit' `
+  --output '.artifacts\preliminary-5.0\recover' `
+  --report '.artifacts\preliminary-5.0\content-ceiling.json'
+
+py -3.11 -m recover_tool.cli compile-submission-preview `
+  --audit '.artifacts\preliminary-5.0\audit' `
+  --output '.artifacts\preliminary-5.0\recover' `
+  --manifest '.artifacts\preliminary-5.0\content-ceiling.json' `
+  --destination '.\初赛提交_5.0' `
+  --workbook '.\初赛提交_5.0\results.xlsx'
+```
+
+最终目录结构：
+
+```text
+初赛提交_5.0/
+  recover/
+    01.jpg
+    02.pdf
+    02.txt
+    02-1.jpg
+    ...
+  results.xlsx
+```
+
+`results.xlsx` 严格使用官方模板列名：文件编号、类型判定、文件名、恢复内容名。每个真实目标一行，混淆文件不写入提交表。编译器会重新验证所有 JPG、PDF、EML 和 UTF-8 文本，并拒绝非空目标目录，避免旧文件混入提交。
 
 ## 评估与门禁
 

@@ -16,7 +16,7 @@ from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
 
-_HEADERS = ("文件编号", "类型判定", "修复成功文件", "恢复内容名称")
+_HEADERS = ("文件编号", "类型判定", "文件名", "恢复内容名")
 _TYPE_DETAILS = {
     "jpeg": ("jpg", "JPG"),
     "jpg": ("jpg", "JPG"),
@@ -231,8 +231,8 @@ def _planned_entry(
             "row": {
                 "文件编号": f"{identifier:02d}",
                 "类型判定": workbook_type,
-                "修复成功文件": destination_main if main is not None else "",
-                "恢复内容名称": "\n".join(content_names),
+                "文件名": destination_main if main is not None else "",
+                "恢复内容名": "\n".join(content_names),
             },
         },
         copies,
@@ -310,7 +310,10 @@ def compile_submission_preview(
         rows.append(dict(plan["row"]))
 
     sheet = Workbook().active
-    sheet.title = "results"
+    sheet.title = "Sheet1"
+    sheet.column_dimensions["A"].width = 12.0
+    sheet.column_dimensions["C"].width = 18.0
+    sheet.column_dimensions["D"].width = 65.0
     sheet.append(_HEADERS)
     for row in rows:
         sheet.append(tuple(row[header] for header in _HEADERS))

@@ -22,6 +22,9 @@ from recover_tool.formats.jpeg.model import (
 from recover_tool.formats.jpeg.parse import find_entropy_regions, parse_jpeg
 from recover_tool.formats.jpeg.priors import (
     JpegPrior,
+    composite_headerless_jpeg_table_candidates,
+    materialize_jpeg_table_candidate,
+    matching_headerless_jpeg_priors,
     matching_jpeg_priors,
     matching_progressive_content_priors,
 )
@@ -1794,32 +1797,75 @@ def _prior_headerless_plans(
     # Matching structural records can be numerous in a learned pack.  The
     # caller's candidate limit is an explicit work budget; do not decode every
     # equivalent header before publishing the bounded prefix of candidates.
-    for index, prior in enumerate(matching_jpeg_priors(data, structure, priors)[:limit]):
+    search_limit = max(4_096, limit * 4_096)
+    candidates = composite_headerless_jpeg_table_candidates(
+        structure,
+        priors,
+        max_candidates=search_limit,
+    )
+    from recover_tool.formats.jpeg.huffman_inference import prepare_entropy_bits, scan_baseline_entropy_mcus
+
+    prepared = prepare_entropy_bits(data[entropy_start:-2])
+    if prepared is None:
+        return ()
+    entropy_scans: dict[tuple[object, ...], object] = {}
+    for index, candidate in enumerate(candidates):
+        frame = candidate.frame
+        scan = candidate.scan
+        tables = {(table.table_class, table.table_id): table for table in candidate.tables}
+        scan_key = (
+            tuple(
+                (component.component_id, component.horizontal_sampling, component.vertical_sampling)
+                for component in frame.components
+            ),
+            tuple((component.component_id, component.dc_table_id, component.ac_table_id) for component in scan.components),
+            tuple(
+                (selector, table.counts, table.symbols)
+                for selector, table in sorted(tables.items())
+            ),
+        )
+        scanned = entropy_scans.get(scan_key)
+        if scanned is None:
+            scanned = scan_baseline_entropy_mcus(prepared, frame, scan, tables)
+            entropy_scans[scan_key] = scanned
+        hmax = max(component.horizontal_sampling for component in frame.components)
+        vmax = max(component.vertical_sampling for component in frame.components)
+        expected_mcus = (
+            (frame.width + 8 * hmax - 1) // (8 * hmax)
+            * ((frame.height + 8 * vmax - 1) // (8 * vmax))
+        )
+        if not scanned.clean_end or scanned.decoded_mcus != expected_mcus:
+            continue
+        prior = materialize_jpeg_table_candidate(candidate)
+        if prior is None:
+            continue
         output = prior.header + data[entropy_start:]
         parsed = parse_jpeg(output)
-        frame = next((item for item in parsed.frames if item.valid and item.marker == 0xC0), None)
-        scan = next((item for item in parsed.scans if item.valid), None)
-        if frame is None or scan is None or not output.endswith(b"\xff\xd9"):
+        parsed_frame = next((item for item in parsed.frames if item.valid and item.marker == 0xC0), None)
+        parsed_scan = next((item for item in parsed.scans if item.valid), None)
+        if parsed_frame is None or parsed_scan is None or not output.endswith(b"\xff\xd9"):
             continue
         from recover_tool.formats.jpeg.coefficients import decode_scan_coefficients
 
-        tables = _active_scan_tables(parsed, scan)
-        if tables is None:
+        parsed_tables = _active_scan_tables(parsed, parsed_scan)
+        if parsed_tables is None:
             continue
         try:
             outcome = decode_scan_coefficients(
-                output[scan.entropy_start:scan.entropy_end], frame, scan, tables, parsed.restart_interval
+                output[parsed_scan.entropy_start:parsed_scan.entropy_end],
+                parsed_frame,
+                parsed_scan,
+                parsed_tables,
+                parsed.restart_interval,
             ).scan_outcomes[-1]
         except (KeyError, ValueError):
             continue
-        # A deleted entropy span can leave the final MCU incomplete even when
-        # the prior DHT correctly decodes every preceding source MCU.  Keep
-        # that source-proven prefix; the JPEG decoder will conceal only the
-        # unavailable tail rather than fabricating entropy coefficients.
         if not (
-            outcome.decoded_mcus > 0
+            outcome.complete
+            and outcome.clean_end
+            and outcome.decoded_mcus == outcome.expected_mcus
             and outcome.synthetic_mcus == 0
-            and outcome.raw_bytes_consumed == scan.entropy_end - scan.entropy_start
+            and outcome.raw_bytes_consumed == parsed_scan.entropy_end - parsed_scan.entropy_start
         ):
             continue
         plans.append(
@@ -1827,8 +1873,9 @@ def _prior_headerless_plans(
                 (PatchOp(PatchOpKind.REPLACE, 0, len(data), output, "restore header from explicit JPEG prior"),),
                 (
                     "JPEG header selected from explicit prior library",
-                    "prior matched damaged DQT and surviving AC0 Huffman table",
+                    "prior matched damaged DQT and every surviving Huffman table",
                     "prior header decoded all available damaged entropy without synthetic MCUs",
+                    "full_entropy_verified=1",
                     f"prior_candidate_index={index}",
                     f"jpeg_prior_record={prior.record_id or 'legacy'}",
                     f"jpeg_prior_pack={prior.pack_id or 'legacy'}",
@@ -3113,6 +3160,7 @@ def _headerless_420_recovery_plans(
     structure: JpegStructure,
     *,
     limit: int = 2,
+    _dc0_role: str = "both",
 ) -> tuple[PatchPlan, ...]:
     """Publish strictly decoded source prefixes for headerless 4:2:0 JPEGs.
 
@@ -3151,31 +3199,87 @@ def _headerless_420_recovery_plans(
 
     surviving = _surviving_huffman_tables(structure, before_offset=entropy_start)
     ac0 = surviving.get((1, 0))
-    if ac0 is None or len(ac0.codes) < 16:
+    retained_dc0 = surviving.get((0, 0)) or surviving.get((0, 1))
+    if _dc0_role not in {"both", "y", "chroma"}:
         return ()
+    if _dc0_role == "both" and retained_dc0 is not None:
+        # SOF/SOS were deleted, so a retained DC0 has no surviving component
+        # selector.  Explore both legal assignments independently; each
+        # branch later requires a complete source-only MCU decode.
+        y_plans = _headerless_420_recovery_plans(data, structure, limit=limit, _dc0_role="y")
+        chroma_plans = _headerless_420_recovery_plans(data, structure, limit=limit, _dc0_role="chroma")
+        return _deduplicate_patch_plans((*y_plans, *chroma_plans))[:limit]
+    known_y_dc = retained_dc0 if _dc0_role == "y" else None
+    known_chroma_dc = retained_dc0 if _dc0_role == "chroma" else None
+    if ac0 is None:
+        # A retained DC0 is direct source evidence for the luminance table.
+        # When only the AC table was deleted, Annex-K AC0 is a bounded table
+        # hypothesis, not synthesized entropy or image content.  Subsequent
+        # full-MCU decoding still rejects every incompatible hypothesis.
+        from recover_tool.formats.jpeg.coefficients import build_huffman_table
+
+        ac0 = build_huffman_table(_ANNEX_K_TABLE_DEFINITIONS[(1, 0)])
+    if len(ac0.codes) < 16:
+        return ()
+    if (1, 0) not in surviving and retained_dc0 is not None:
+        from recover_tool.formats.jpeg.coefficients import build_huffman_table
+
+        annex_y_dc = build_huffman_table(_ANNEX_K_TABLE_DEFINITIONS[(0, 0)])
+        annex_chroma_dc = build_huffman_table(_ANNEX_K_TABLE_DEFINITIONS[(0, 1)])
+        retained_matches_role = (
+            _dc0_role == "y"
+            and (retained_dc0.counts, retained_dc0.symbols) == (annex_y_dc.counts, annex_y_dc.symbols)
+            or _dc0_role == "chroma"
+            and (retained_dc0.counts, retained_dc0.symbols) == (annex_chroma_dc.counts, annex_chroma_dc.symbols)
+        )
+        if retained_matches_role:
+            # This is an exact table match, not a guessed replacement.  The
+            # Annex-K path also requires the *entire* source entropy stream
+            # to decode cleanly, so it can publish a RGB strip immediately
+            # instead of wasting the unknown-AC1 inference budget.
+            return _headerless_annex_k_420_plans(data, structure, limit=limit)
     raw_entropy = data[entropy_start : len(data) - 2]
     logical_bits = _entropy_bits(raw_entropy)
     if logical_bits is None:
         return ()
     # The first few MCUs supply enough source boundaries to reject most
     # canonical AC1/DC1 completions while keeping runtime bounded.
-    y_seeds = infer_dc_anchored_prefixes(
-        raw_entropy,
-        ac0,
-        block_count=4,
-        # Optimized tables may share short prefixes across DC categories;
-        # retain enough source-derived states for the later chroma boundary
-        # solver to recover the correct first MCU cursor.
-        max_states=512,
-        minimum_code_length=2,
-        dc_symbol_count=10,
-        # Keep variation modes in the RGB solver.  Smoothness is useful for
-        # grayscale previews but can discard the true optimized DC tree when
-        # the first MCU has a large predictor transition.
-        preserve_variation_paths=True,
-        smoothness_first=False,
-        preserve_initial_modes=True,
-    )
+    if known_y_dc is not None:
+        known_mapping = tuple(
+            sorted(
+                (f"{code.code:0{code.bit_length}b}", code.symbol)
+                for code in known_y_dc.codes
+            )
+        )
+        y_seeds = infer_dc_anchored_prefixes(
+            raw_entropy,
+            ac0,
+            block_count=4,
+            max_states=32,
+            minimum_code_length=2,
+            dc_symbol_count=len(known_y_dc.codes),
+            preserve_variation_paths=True,
+            smoothness_first=False,
+            initial_states=(DcAnchoredPrefix(known_mapping, 0, 0, 0, 0, 0, 0),),
+        )
+    else:
+        y_seeds = infer_dc_anchored_prefixes(
+            raw_entropy,
+            ac0,
+            block_count=4,
+            # Optimized tables may share short prefixes across DC categories;
+            # retain enough source-derived states for the later chroma boundary
+            # solver to recover the correct first MCU cursor.
+            max_states=512,
+            minimum_code_length=2,
+            dc_symbol_count=10,
+            # Keep variation modes in the RGB solver.  Smoothness is useful for
+            # grayscale previews but can discard the true optimized DC tree when
+            # the first MCU has a large predictor transition.
+            preserve_variation_paths=True,
+            smoothness_first=False,
+            preserve_initial_modes=True,
+        )
     if not y_seeds:
         return ()
     seed_modes: dict[tuple[str, int], object] = {}
@@ -3218,6 +3322,7 @@ def _headerless_420_recovery_plans(
                 chroma_ac_symbol_count=chroma_ac_count,
                 chroma_ac_minimum_code_length=2,
                 chroma_ac_allowed_symbols=tuple(code.symbol for code in ac0.codes),
+                chroma_dc_table=known_chroma_dc,
                 initial_y_states=y_seed_beam,
             )
             prefix_states.extend(states)
@@ -3259,7 +3364,11 @@ def _headerless_420_recovery_plans(
     plans: list[PatchPlan] = []
     seen: set[bytes] = set()
     for state in prefix_states:
-        y_tables = infer_canonical_dc_tables(state.y_dc_code_to_category, symbol_count=10, max_tables=8)
+        y_tables = (
+            (known_y_dc,)
+            if known_y_dc is not None
+            else infer_canonical_dc_tables(state.y_dc_code_to_category, symbol_count=10, max_tables=8)
+        )
         cb_tables = tuple(
             table
             for count in (7, 8, 9, 10)
@@ -3380,6 +3489,88 @@ def _headerless_420_recovery_plans(
                     if len(plans) >= limit:
                         return tuple(plans)
     return tuple(plans)
+
+
+def _headerless_annex_k_420_plans(
+    data: bytes,
+    structure: JpegStructure,
+    *,
+    limit: int = 1,
+    max_mcus: int = 256,
+) -> tuple[PatchPlan, ...]:
+    """Recover a complete standard-table 4:2:0 entropy stream as RGB MCUs.
+
+    Headerless streams do not retain their canvas geometry.  This stage only
+    publishes when the complete source entropy stream ends exactly at an MCU
+    boundary under the JPEG Annex-K tables; the one-row MCU strip is an
+    evidence-preserving content artifact, not a guessed original canvas.
+    """
+    if (
+        limit <= 0
+        or structure.source != data
+        or structure.frames
+        or structure.scans
+        or not structure.quantization_segments
+        or not data.startswith(b"\xff\xd8")
+        or not data.endswith(b"\xff\xd9")
+    ):
+        return ()
+    entropy_start = max((segment.end_offset for segment in structure.huffman_segments), default=0)
+    if entropy_start <= 2 or entropy_start >= len(data) - 2:
+        return ()
+    from recover_tool.formats.jpeg.coefficients import build_huffman_table, decode_scan_coefficients
+
+    raw_entropy = data[entropy_start:-2]
+    tables = {
+        key: build_huffman_table(payload)
+        for key, payload in _ANNEX_K_TABLE_DEFINITIONS.items()
+    }
+    dht_payload = b"".join(
+        bytes((table_class << 4 | table_id,)) + bytes(table.counts) + bytes(table.symbols)
+        for (table_class, table_id), table in sorted(tables.items())
+    )
+    dht = _serialize_segment(0xC4, dht_payload)
+    if dht is None:
+        return ()
+    scan = JpegScan(
+        0, 0, 0, 0,
+        (JpegScanComponent(1, 0, 0), JpegScanComponent(2, 1, 1), JpegScanComponent(3, 1, 1)),
+        0, 63, 0, 0, 0xC0, (1, 2, 3), True,
+    )
+    scan_payload = b"\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00"
+    sos = _serialize_segment(0xDA, scan_payload)
+    if sos is None:
+        return ()
+    for mcu_count in range(1, max_mcus + 1):
+        frame = JpegFrame(
+            0xC0, entropy_start, 8, 16 * mcu_count, 16,
+            (JpegFrameComponent(1, 2, 2, 0), JpegFrameComponent(2, 1, 1, 1), JpegFrameComponent(3, 1, 1, 1)),
+            True,
+        )
+        try:
+            outcome = decode_scan_coefficients(raw_entropy, frame, scan, tables, None).scan_outcomes[-1]
+        except (KeyError, ValueError):
+            continue
+        if not (outcome.complete and outcome.clean_end and outcome.decoded_mcus == mcu_count and outcome.synthetic_mcus == 0):
+            continue
+        frame_payload = b"\x08" + frame.height.to_bytes(2, "big") + frame.width.to_bytes(2, "big") + b"\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+        sof = _serialize_segment(0xC0, frame_payload)
+        if sof is None:
+            return ()
+        tail = sof + dht + sos + raw_entropy + b"\xff\xd9"
+        output = data[:entropy_start] + tail
+        reparsed = parse_jpeg(output)
+        if not reparsed.frames or not reparsed.scans:
+            continue
+        return (
+            _plan(
+                (PatchOp(PatchOpKind.REPLACE, entropy_start, len(data) - entropy_start, tail, "recover a complete Annex-K 4:2:0 RGB MCU strip"),),
+                ("headerless complete 4:2:0 RGB MCU strip", f"verified_mcus={mcu_count}", "all source entropy decoded with Annex-K tables", "synthetic_mcus=0"),
+                "jpeg.headerless_annex_k_420_recovery",
+                len(data),
+            ),
+        )
+    return ()
 
 
 def _headerless_entropy_resync_plans(
@@ -5216,6 +5407,13 @@ def generate_hard_jpeg_plans(
         # marker planner.  Give the jointly screened RGB publisher first
         # access so a verified MCU prefix cannot be hidden behind a cheap
         # topology-only repair.
+        annex_k_420 = _headerless_annex_k_420_plans(
+            data,
+            structure,
+            limit=1,
+        )
+        if annex_k_420:
+            return annex_k_420
         baseline_420 = _headerless_420_recovery_plans(
             data,
             structure,
@@ -5426,6 +5624,11 @@ def generate_hard_jpeg_plans(
     frames = sorted(frame_entries, key=lambda item: item[0].offset)
     scans = sorted((scan for scan in structure.scans if scan.valid), key=lambda scan: scan.offset)
     if not frames or not scans:
+        annex_k_420 = _headerless_annex_k_420_plans(
+            data,
+            structure,
+            limit=1,
+        )
         resync_plans = _headerless_entropy_resync_plans(
             data,
             structure,
@@ -5456,13 +5659,13 @@ def generate_hard_jpeg_plans(
             structure,
             limit=min(candidate_limit, 2),
         )
-        if resync_plans or baseline_420 or baseline_prefixes or partial_grayscale or resized_previews:
+        if annex_k_420 or resync_plans or baseline_420 or baseline_prefixes or partial_grayscale or resized_previews:
             combined = _deduplicate_patch_plans(
                 # Keep coefficient-prefix candidates ahead of canvas-only
                 # previews.  The latter are useful fallbacks, but can hide a
                 # source-bit-preserving generic-prior prefix under a small
                 # candidate limit.
-                (*plans, *partial_grayscale, *baseline_420, *baseline_prefixes, *resync_plans, *resized_previews)
+                (*plans, *annex_k_420, *partial_grayscale, *baseline_420, *baseline_prefixes, *resync_plans, *resized_previews)
             )
             return combined[:candidate_limit]
         return tuple(plans)

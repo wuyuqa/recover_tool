@@ -451,6 +451,78 @@ def test_headerless_real_sample_uses_generic_ac_prior_when_ac0_is_missing() -> N
     assert metrics["preserved_mcus"] > 0
 
 
+def test_headerless_annex_k_420_recovery_publishes_a_source_decoded_rgb_strip() -> None:
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if table.table_class == 0 and table.table_id == 0
+    )
+    payload = b"\x00" + bytes(dc0.counts) + bytes(dc0.symbols)
+    dht = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    damaged = clean[: structure.frames[0].offset] + dht + clean[scan.entropy_start : scan.entropy_end] + b"\xff\xd9"
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=4)
+
+    plan = next(plan for plan in plans if plan.name == "jpeg.headerless_annex_k_420_recovery")
+    repaired = apply_patch_plan(damaged, plan)
+    assert validate_jpeg_bytes(repaired, recovery_plan=plan).loadable
+
+
+def test_headerless_420_recovery_uses_surviving_y_dc0_with_annex_k_ac0() -> None:
+    """A source-retained DC0 must constrain an otherwise headerless RGB scan."""
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if table.table_class == 0 and table.table_id == 0
+    )
+    payload = b"\x00" + bytes(dc0.counts) + bytes(dc0.symbols)
+    dht = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    damaged = clean[: structure.frames[0].offset] + dht + clean[scan.entropy_start : scan.entropy_end] + b"\xff\xd9"
+
+    plans = jpeg_repair._headerless_420_recovery_plans(damaged, parse_jpeg(damaged), limit=1)
+
+    assert plans
+    repaired = apply_patch_plan(damaged, plans[0])
+    repaired_structure = parse_jpeg(repaired)
+    assert repaired_structure.frames[0].component_ids == (1, 2, 3)
+    assert validate_jpeg_bytes(repaired, recovery_plan=plans[0]).loadable
+
+
+def test_headerless_420_recovery_uses_surviving_chroma_dc1_with_annex_k_tables() -> None:
+    """A retained DC1 is equally valid source evidence for a lost RGB header."""
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    dc1 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if table.table_class == 0 and table.table_id == 1
+    )
+    payload = b"\x01" + bytes(dc1.counts) + bytes(dc1.symbols)
+    dht = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    damaged = clean[: structure.frames[0].offset] + dht + clean[scan.entropy_start : scan.entropy_end] + b"\xff\xd9"
+
+    plans = jpeg_repair._headerless_420_recovery_plans(
+        damaged,
+        parse_jpeg(damaged),
+        limit=1,
+        _dc0_role="chroma",
+    )
+
+    assert plans
+    repaired = apply_patch_plan(damaged, plans[0])
+    assert validate_jpeg_bytes(repaired, recovery_plan=plans[0]).loadable
+
+
 def test_explicit_prior_recovers_matching_headerless_entropy() -> None:
     from recover_tool.formats.jpeg.priors import _prior_from_bytes
 
@@ -468,6 +540,141 @@ def test_explicit_prior_recovers_matching_headerless_entropy() -> None:
 
     assert plans
     assert plans[0].name == "jpeg.prior_header_recovery"
+
+
+def test_explicit_prior_recovers_headerless_entropy_with_surviving_dc0() -> None:
+    """A source-visible DC table is enough to select an exact prior header."""
+    from recover_tool.formats.jpeg.priors import _prior_from_bytes
+
+    clean = baseline_jpeg(size=(16, 16))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    frame_offset = structure.frames[0].offset
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if (table.table_class, table.table_id) == (0, 0)
+    )
+    payload = bytes([0]) + bytes(dc0.counts) + bytes(dc0.symbols)
+    dc_segment = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    damaged = clean[:frame_offset] + dc_segment + clean[scan.entropy_start:scan.entropy_end] + b"\xff\xd9"
+    prior = _prior_from_bytes(clean)
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=1, jpeg_priors=(prior,))
+
+    assert plans
+    assert plans[0].name == "jpeg.prior_header_recovery"
+
+
+def test_explicit_prior_rejects_a_header_when_entropy_only_decodes_a_prefix() -> None:
+    """A loadable decoder prefix must not be presented as a full prior recovery."""
+    from recover_tool.formats.jpeg.priors import _prior_from_bytes
+
+    clean = baseline_jpeg(size=(32, 16))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    frame_offset = structure.frames[0].offset
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if (table.table_class, table.table_id) == (0, 0)
+    )
+    payload = bytes([0]) + bytes(dc0.counts) + bytes(dc0.symbols)
+    dc_segment = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    entropy = clean[scan.entropy_start:scan.entropy_end]
+    damaged = clean[:frame_offset] + dc_segment + entropy[:-1] + b"\xff\xd9"
+    prior = _prior_from_bytes(clean)
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=4, jpeg_priors=(prior,))
+
+    assert not any(plan.name == "jpeg.prior_header_recovery" for plan in plans)
+
+
+def test_explicit_prior_rejects_headerless_entropy_with_different_dc0() -> None:
+    """A non-matching surviving table must not activate a structural prior."""
+    from recover_tool.formats.jpeg.priors import _prior_from_bytes
+
+    clean = baseline_jpeg(size=(16, 16))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    frame_offset = structure.frames[0].offset
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if (table.table_class, table.table_id) == (0, 0)
+    )
+    symbols = tuple(reversed(dc0.symbols))
+    payload = bytes([0]) + bytes(dc0.counts) + bytes(symbols)
+    dc_segment = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    damaged = clean[:frame_offset] + dc_segment + clean[scan.entropy_start:scan.entropy_end] + b"\xff\xd9"
+    prior = _prior_from_bytes(clean)
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=1, jpeg_priors=(prior,))
+
+    assert not any(plan.name == "jpeg.prior_header_recovery" for plan in plans)
+
+
+def test_headerless_recovery_combines_independent_prior_huffman_tables() -> None:
+    from dataclasses import replace
+
+    from recover_tool.formats.jpeg.priors import _header_with_huffman_tables, _prior_from_bytes
+
+    clean = baseline_jpeg(size=(32, 32), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    original = tuple(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+    )
+    base = _prior_from_bytes(clean)
+    assert base is not None and len(original) == 4
+    mutated = tuple(
+        build_huffman_table(
+            bytes([(table.table_class << 4) | table.table_id])
+            + bytes(table.counts)
+            + bytes((*table.symbols[1:], table.symbols[0]))
+        )
+        for table in original
+    )
+    priors = []
+    for retained_index in range(4):
+        tables = tuple(
+            original[index] if index == retained_index else mutated[index]
+            for index in range(4)
+        )
+        header = _header_with_huffman_tables(base, tables)
+        assert header is not None and header != base.header
+        priors.append(replace(base, header=header, record_id=f"piece-{retained_index}"))
+
+    dc0 = original[0]
+    dc0_payload = bytes([0]) + bytes(dc0.counts) + bytes(dc0.symbols)
+    dc0_segment = b"\xff\xc4" + (len(dc0_payload) + 2).to_bytes(2, "big") + dc0_payload
+    damaged = (
+        clean[: structure.frames[0].offset]
+        + dc0_segment
+        + clean[scan.entropy_start : scan.entropy_end]
+        + b"\xff\xd9"
+    )
+
+    plans = generate_hard_jpeg_plans(
+        damaged,
+        parse_jpeg(damaged),
+        max_candidates=4,
+        jpeg_priors=tuple(priors),
+    )
+
+    recovered = next(plan for plan in plans if plan.name == "jpeg.prior_header_recovery")
+    assert "full_entropy_verified=1" in recovered.assumptions
+    repaired = apply_patch_plan(damaged, recovered)
+    from PIL import Image
+    from io import BytesIO
+
+    with Image.open(BytesIO(clean)) as expected, Image.open(BytesIO(repaired)) as actual:
+        assert actual.convert("RGB").tobytes() == expected.convert("RGB").tobytes()
 
 
 

@@ -14,6 +14,7 @@ from statistics import median
 from typing import TypeVar
 
 from recover_tool.formats.jpeg.coefficients import HuffmanTable, build_huffman_table
+from recover_tool.formats.jpeg.model import JpegFrame, JpegScan
 
 
 _MAX_HUFFMAN_BITS = 16
@@ -114,6 +115,28 @@ class InterleavedYGroupEvidence:
 
     group_count: int
     y_group_starts: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedEntropy:
+    bits: str
+    source_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class FullEntropyVerification:
+    complete: bool
+    decoded_mcus: int
+    expected_mcus: int
+    clean_end: bool
+    consumed_bits: int
+
+
+@dataclass(frozen=True, slots=True)
+class EntropyMcuScan:
+    decoded_mcus: int
+    clean_end: bool
+    consumed_bits: int
 
 
 def score_interleaved_y_mcu_groups(
@@ -219,6 +242,146 @@ def _entropy_bits(raw: bytes) -> str | None:
         logical.append(0xFF)
         offset += 2
     return "".join(f"{value:08b}" for value in logical)
+
+
+def prepare_entropy_bits(raw: bytes) -> PreparedEntropy | None:
+    bits = _entropy_bits(raw)
+    return None if bits is None else PreparedEntropy(bits, len(raw))
+
+
+@lru_cache(maxsize=512)
+def _huffman_prefix_lookup(
+    counts: tuple[int, ...],
+    symbols: tuple[int, ...],
+) -> tuple[tuple[int, int], ...]:
+    table = build_huffman_table(bytes([0]) + bytes(counts) + bytes(symbols))
+    lookup = [(-1, 0)] * (1 << _MAX_HUFFMAN_BITS)
+    for entry in table.codes:
+        shift = _MAX_HUFFMAN_BITS - entry.bit_length
+        start = entry.code << shift
+        value = entry.symbol, entry.bit_length
+        lookup[start : start + (1 << shift)] = [value] * (1 << shift)
+    return tuple(lookup)
+
+
+def _table_symbol(table: HuffmanTable, bits: str, position: int) -> tuple[int, int] | None:
+    remaining = len(bits) - position
+    if remaining <= 0:
+        return None
+    width = min(_MAX_HUFFMAN_BITS, remaining)
+    prefix = bits[position : position + width]
+    key = int(prefix, 2) << (_MAX_HUFFMAN_BITS - width)
+    symbol, bit_length = _huffman_prefix_lookup(table.counts, table.symbols)[key]
+    if bit_length == 0 or bit_length > remaining:
+        return None
+    return symbol, position + bit_length
+
+
+def _skip_baseline_block(
+    bits: str,
+    position: int,
+    dc_table: HuffmanTable,
+    ac_table: HuffmanTable,
+) -> int | None:
+    decoded = _table_symbol(dc_table, bits, position)
+    if decoded is None:
+        return None
+    category, position = decoded
+    if category > _MAX_DC_CATEGORY or position + category > len(bits):
+        return None
+    position += category
+    spectral = 1
+    while spectral <= 63:
+        decoded = _table_symbol(ac_table, bits, position)
+        if decoded is None:
+            return None
+        symbol, position = decoded
+        run, size = symbol >> 4, symbol & 0x0F
+        if size == 0:
+            if run == 0:
+                return position
+            if run != 15 or spectral + 16 > 64:
+                return None
+            spectral += 16
+            continue
+        if size > 10:
+            return None
+        spectral += run
+        if spectral > 63 or position + size > len(bits):
+            return None
+        position += size
+        spectral += 1
+    return position
+
+
+def verify_baseline_entropy(
+    prepared: PreparedEntropy,
+    frame: JpegFrame,
+    scan: JpegScan,
+    tables: Mapping[tuple[int, int], HuffmanTable],
+) -> FullEntropyVerification:
+    """Validate a baseline interleaved scan without allocating coefficients."""
+    if (
+        frame.marker != 0xC0
+        or not frame.valid
+        or not scan.valid
+        or scan.spectral_start != 0
+        or scan.spectral_end != 63
+        or scan.successive_high != 0
+        or scan.successive_low != 0
+        or scan.component_ids != frame.component_ids
+    ):
+        return FullEntropyVerification(False, 0, 0, False, 0)
+    components = {component.component_id: component for component in frame.components}
+    hmax = max(component.horizontal_sampling for component in frame.components)
+    vmax = max(component.vertical_sampling for component in frame.components)
+    columns = (frame.width + 8 * hmax - 1) // (8 * hmax)
+    rows = (frame.height + 8 * vmax - 1) // (8 * vmax)
+    expected = columns * rows
+    scanned = scan_baseline_entropy_mcus(prepared, frame, scan, tables)
+    complete = scanned.clean_end and scanned.decoded_mcus == expected
+    return FullEntropyVerification(
+        complete,
+        scanned.decoded_mcus,
+        expected,
+        scanned.clean_end,
+        scanned.consumed_bits,
+    )
+
+
+def scan_baseline_entropy_mcus(
+    prepared: PreparedEntropy,
+    frame: JpegFrame,
+    scan: JpegScan,
+    tables: Mapping[tuple[int, int], HuffmanTable],
+) -> EntropyMcuScan:
+    """Scan complete MCU boundaries; frame dimensions do not affect parsing."""
+    components = {component.component_id: component for component in frame.components}
+    position = 0
+    decoded_mcus = 0
+    try:
+        scan_tables = tuple(
+            (
+                components[item.component_id],
+                tables[(0, item.dc_table_id)],
+                tables[(1, item.ac_table_id)],
+            )
+            for item in scan.components
+        )
+    except KeyError:
+        return EntropyMcuScan(0, False, 0)
+    while position < len(prepared.bits):
+        for component, dc_table, ac_table in scan_tables:
+            for _ in range(component.horizontal_sampling * component.vertical_sampling):
+                next_position = _skip_baseline_block(prepared.bits, position, dc_table, ac_table)
+                if next_position is None:
+                    return EntropyMcuScan(decoded_mcus, False, position)
+                position = next_position
+        decoded_mcus += 1
+        padding = prepared.bits[position:]
+        if len(padding) <= 7 and all(bit == "1" for bit in padding):
+            return EntropyMcuScan(decoded_mcus, True, position)
+    return EntropyMcuScan(decoded_mcus, position == len(prepared.bits), position)
 
 
 def _decode_symbol(
@@ -1418,6 +1581,7 @@ def infer_baseline_mcu_prefixes(
     chroma_ac_symbol_count: int | None = None,
     chroma_ac_minimum_code_length: int = 1,
     chroma_ac_allowed_symbols: tuple[int, ...] | None = None,
+    chroma_dc_table: HuffmanTable | None = None,
     initial_states: tuple[BaselineMcuPrefix, ...] | None = None,
     initial_y_states: tuple[DcAnchoredPrefix, ...] | None = None,
     wide_first_mcu: bool = False,
@@ -1436,6 +1600,8 @@ def infer_baseline_mcu_prefixes(
         or not isinstance(max_states, int)
         or max_states <= 0
         or y_ac_table.table_class != 1
+        or chroma_dc_table is not None
+        and chroma_dc_table.table_class != 0
         or initial_states is not None
         and (
             not isinstance(initial_states, tuple)
@@ -1461,6 +1627,14 @@ def infer_baseline_mcu_prefixes(
         f"{code.code:0{code.bit_length}b}": code.symbol
         for code in y_ac_table.codes
     }
+    fixed_chroma_dc_mapping = (
+        {
+            f"{code.code:0{code.bit_length}b}": code.symbol
+            for code in chroma_dc_table.codes
+        }
+        if chroma_dc_table is not None
+        else None
+    )
     ac_prefix_cache: dict[tuple[int, tuple[tuple[str, int], ...]], tuple[AcAnchoredPrefix, ...]] = {}
     y_count = dc_symbol_count or _MAX_DC_CATEGORY + 1
     chroma_count = chroma_dc_symbol_count or _MAX_DC_CATEGORY + 1
@@ -1498,8 +1672,10 @@ def infer_baseline_mcu_prefixes(
         *,
         component: str,
     ) -> tuple[BaselineMcuPrefix, ...]:
-        codebook = dict(
-            state.y_dc_code_to_category if component == "y" else state.chroma_dc_code_to_category
+        codebook = (
+            fixed_chroma_dc_mapping
+            if component != "y" and fixed_chroma_dc_mapping is not None
+            else dict(state.y_dc_code_to_category if component == "y" else state.chroma_dc_code_to_category)
         )
         assigned = set(codebook.values())
         predictor = {
@@ -1524,7 +1700,11 @@ def infer_baseline_mcu_prefixes(
                     continue
                 next_map = codebook if known_category is not None else {**codebook, code: category}
                 canonical = tuple(sorted(next_map.items()))
-                required_count = y_count if component == "y" else chroma_count
+                required_count = (
+                    y_count
+                    if component == "y"
+                    else len(chroma_dc_table.codes) if chroma_dc_table is not None else chroma_count
+                )
                 if not can_extend_to_canonical_dc_table(canonical, symbol_count=required_count):
                     continue
                 delta = _receive_extend(bits[code_end:amplitude_end])

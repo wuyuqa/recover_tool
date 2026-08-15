@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from recover_tool.formats.jpeg.coefficients import build_huffman_table, parse_huffman_tables
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.huffman_inference import (
@@ -21,14 +23,76 @@ from recover_tool.formats.jpeg.huffman_inference import (
     infer_dc_anchored_prefixes,
     infer_y_mcu_prefixes,
     infer_y_dc_table_candidates,
+    prepare_entropy_bits,
     select_dc_prefix_beam,
     _select_dc_smooth_beam,
     _select_ac_state_beam,
     screen_ac_table_candidates,
     screen_dc_table_candidates,
     screen_joint_mcu_candidates,
+    scan_baseline_entropy_mcus,
+    verify_baseline_entropy,
     _mcu_state_rank,
 )
+from tests.builders.jpeg import baseline_jpeg
+
+
+def test_prepared_entropy_reuses_one_stuffed_bitstream() -> None:
+    prepared = prepare_entropy_bits(b"\x12\xff\x00\x34")
+
+    assert prepared is not None
+    assert prepared.bits == "000100101111111100110100"
+    assert prepared.source_bytes == 4
+
+
+def test_full_entropy_verification_accepts_only_complete_original_tables() -> None:
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+    }
+    prepared = prepare_entropy_bits(clean[scan.entropy_start : scan.entropy_end])
+    assert prepared is not None
+
+    accepted = verify_baseline_entropy(prepared, frame, scan, tables)
+    wrong_dc0 = build_huffman_table(
+        b"\x00" + bytes(tables[(0, 0)].counts) + bytes(reversed(tables[(0, 0)].symbols))
+    )
+    rejected = verify_baseline_entropy(prepared, frame, scan, {**tables, (0, 0): wrong_dc0})
+
+    assert accepted.complete
+    assert accepted.decoded_mcus == accepted.expected_mcus == 2
+    assert accepted.clean_end
+    assert not rejected.complete
+
+
+def test_baseline_entropy_mcu_scan_is_independent_of_canvas_dimensions() -> None:
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+    }
+    prepared = prepare_entropy_bits(clean[scan.entropy_start : scan.entropy_end])
+    assert prepared is not None
+
+    original = scan_baseline_entropy_mcus(prepared, structure.frames[0], scan, tables)
+    resized = scan_baseline_entropy_mcus(
+        prepared,
+        replace(structure.frames[0], width=4096, height=3072),
+        scan,
+        tables,
+    )
+
+    assert original == resized
+    assert original.decoded_mcus == 2
+    assert original.clean_end
 from recover_tool.formats.jpeg.repair import (
     _headerless_block_canvas,
     _headerless_canvas_preview,
@@ -546,6 +610,29 @@ def test_baseline_mcu_inference_accepts_a_verified_four_y_block_seed() -> None:
     )
 
     assert any(candidate.completed_mcus == 1 and candidate.next_bit == 12 for candidate in candidates)
+
+
+def test_baseline_mcu_inference_uses_a_fixed_chroma_dc_table() -> None:
+    ac_eob = build_huffman_table(b"\x10\x01" + b"\x00" * 15 + b"\x00")
+    chroma_dc = build_huffman_table(b"\x00\x01" + b"\x00" * 15 + b"\x00")
+
+    candidates = infer_baseline_mcu_prefixes(
+        bytes(8),
+        ac_eob,
+        mcu_count=1,
+        max_states=4,
+        dc_symbol_count=1,
+        chroma_dc_symbol_count=1,
+        chroma_ac_symbol_count=1,
+        chroma_ac_allowed_symbols=(0x00,),
+        chroma_dc_table=chroma_dc,
+    )
+
+    assert any(
+        candidate.completed_mcus == 1
+        and candidate.chroma_dc_code_to_category == (("0", 0),)
+        for candidate in candidates
+    )
 
 
 def test_y_mcu_inference_completes_a_dc_table_before_decoding_four_blocks() -> None:

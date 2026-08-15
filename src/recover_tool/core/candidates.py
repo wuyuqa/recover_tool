@@ -104,10 +104,10 @@ def rank_candidates(
                 -(not candidate.validation.warnings),
                 -_semantic_gain(source_validation, candidate.validation),
                 -max(0.0, _issue_count(source_validation) - _issue_count(candidate.validation)),
-                # A verified full-canvas preview is the only headerless JPEG
-                # candidate that can receive a container pixel score; prefer
-                # it over a smaller grayscale crop even when the crop has
-                # perfect internal coefficient coverage.
+                # A rendered canvas is only a diagnostic presentation of a
+                # recovered prefix.  It must not outrank bytes proven by the
+                # source entropy stream.
+                -candidate.plan.source_preservation,
                 -_metric(candidate.validation, "headerless_full_canvas"),
                 -_metric(candidate.validation, "headerless_preview_order"),
                 # A JPEG prefix candidate earns this evidence only after its
@@ -123,7 +123,6 @@ def rank_candidates(
                 -_metric(candidate.validation, "text_payload_bytes"),
                 -_metric(candidate.validation, "semantic_payload_bytes"),
                 -candidate.validation.structural_score,
-                -candidate.plan.source_preservation,
                 len(candidate.plan.assumptions),
                 len(candidate.plan.operations),
                 candidate.plan.estimated_cost,
