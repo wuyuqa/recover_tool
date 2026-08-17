@@ -101,6 +101,20 @@ def test_extract_eml_artifacts_accepts_explicit_identity_transfer_encodings() ->
         assert "skipped_uncertain_transfer" not in artifacts.warnings
 
 
+def test_extract_eml_artifacts_treats_a_non_mime_root_body_as_plain_text() -> None:
+    source = (
+        b"From: sender@example.test\r\n"
+        b"To: recipient@example.test\r\n"
+        b"Subject: Traditional message\r\n\r\n"
+        b"The complete body is source-visible plain text.\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == "The complete body is source-visible plain text.\r\n"
+    assert artifacts.text_source_ranges
+
+
 def test_extract_eml_artifacts_recovers_strict_unlabelled_base64_text() -> None:
     encoded = __import__("base64").b64encode((b"verified encoded text\r\n" * 8))
     body = b"\r\n".join(encoded[index : index + 76] for index in range(0, len(encoded), 76))
@@ -200,6 +214,150 @@ def test_extract_eml_artifacts_decodes_verified_unlabelled_quoted_printable_text
     assert "inferred_quoted_printable" in artifacts.warnings
 
 
+def test_extract_eml_artifacts_recovers_qp_after_a_truncated_content_type_line() -> None:
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n"
+        b"Content-Typ=\"utf-8\"\r\n\r\n"
+        b"verified quoted-printable text =\r\n"
+        b"continues across repeated soft breaks =\r\n"
+        b"with enough syntax evidence to prove it =\r\n"
+        b"without guessing the damaged header.\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == (
+        "verified quoted-printable text continues across repeated soft breaks with enough syntax evidence to prove it "
+        "without guessing the damaged header.\r\n"
+    )
+    assert artifacts.text_source_ranges
+    assert "inferred_quoted_printable" in artifacts.warnings
+
+
+def test_extract_eml_artifacts_preserves_qp_text_on_both_sides_of_one_bad_escape() -> None:
+    prefix = "这是损坏转义之前可以严格验证的中文正文。" * 12
+    suffix = "这是损坏转义之后可以严格验证的中文正文。" * 12
+    encoded = __import__("quopri").encodestring((prefix + "罕见损坏点" + suffix).encode("utf-8"), quotetabs=True)
+    damaged_offset = encoded.index(b"=E7=BD=95")
+    damaged = encoded[:damaged_offset] + b"=E" + encoded[damaged_offset + 3 :]
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + damaged
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert prefix in artifacts.text
+    assert suffix in artifacts.text
+    assert "partial_quoted_printable_prefix" in artifacts.warnings
+    assert "partial_quoted_printable_suffix" in artifacts.warnings
+    assert len(artifacts.text_source_ranges) == 2
+
+
+def test_extract_eml_artifacts_prefers_qp_segments_over_a_late_blank_line() -> None:
+    prefix = "损坏前正文必须保留。" * 18
+    suffix = "损坏后正文必须保留。" * 18
+    encoded = __import__("quopri").encodestring((prefix + "罕见损坏点\r\n\r\n" + suffix).encode("utf-8"), quotetabs=True)
+    damaged_offset = encoded.index(b"=E7=BD=95")
+    damaged = encoded[:damaged_offset] + b"=E" + encoded[damaged_offset + 3 :]
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + damaged
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert prefix in artifacts.text
+    assert suffix in artifacts.text
+    assert len(artifacts.text_source_ranges) == 2
+
+
+def test_extract_eml_artifacts_recovers_multiple_qp_segments_without_crossing_gaps() -> None:
+    runs = (
+        "前缀有效内容。" * 20,
+        "中间有效内容。" * 20,
+        "后缀有效内容。" * 20,
+    )
+    encoded = [__import__("quopri").encodestring(run.encode("utf-8"), quotetabs=True) for run in runs]
+    damaged = encoded[0] + b"=Q" + encoded[1] + b"=Z" + encoded[2]
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + damaged
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert all(run in artifacts.text for run in runs)
+    assert "\ufffd" not in artifacts.text
+    assert len(artifacts.text_source_ranges) == 3
+    assert "partial_quoted_printable_segment" in artifacts.warnings
+
+
+def test_extract_eml_artifacts_does_not_publish_incomplete_utf8_qp_run() -> None:
+    prefix = "完整前缀。" * 20
+    suffix = "完整后缀。" * 20
+    encoded = __import__("quopri").encodestring((prefix + "损坏点。" + suffix).encode("utf-8"), quotetabs=True)
+    damaged_offset = encoded.index(b"=E6=8D=9F")
+    damaged = encoded[:damaged_offset] + b"=E6=8" + encoded[damaged_offset + 9 :]
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + damaged
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert prefix in artifacts.text
+    assert suffix in artifacts.text
+    assert "\ufffd" not in artifacts.text
+
+
+def test_extract_eml_artifacts_recovers_qp_body_after_a_malformed_content_header() -> None:
+    body = "损坏头后的完整正文。" * 30
+    encoded = __import__("quopri").encodestring(body.encode("utf-8"), quotetabs=True)
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n"
+        b"Content-Typ=\"utf-8\"\r\n\r\n\r\n"
+        + encoded
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == body
+    assert artifacts.text_source_ranges[0][0] > source.index(b"\r\n\r\n")
+
+
+def test_extract_eml_artifacts_trims_two_incomplete_qp_tokens_before_a_gap() -> None:
+    prefix = "完整前缀。" * 30
+    suffix = "完整后缀。" * 30
+    encoded = __import__("quopri").encodestring((prefix + "损坏" + suffix).encode("utf-8"), quotetabs=True)
+    damaged_offset = encoded.index(b"=E6=8D=9F")
+    damaged = encoded[:damaged_offset] + b"=E6=B4=B" + encoded[damaged_offset + 9 :]
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + damaged
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert prefix in artifacts.text
+    assert suffix in artifacts.text
+
+
+def test_extract_eml_artifacts_resynchronizes_qp_after_a_syntactically_valid_utf8_break() -> None:
+    prefix = "完整前缀正文。" * 30
+    suffix = "完整后缀正文。" * 30
+    prefix_encoded = __import__("quopri").encodestring(prefix.encode("utf-8"), quotetabs=True)
+    suffix_encoded = __import__("quopri").encodestring(suffix.encode("utf-8"), quotetabs=True)
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + prefix_encoded + b"=E7=9A=89C=AF" + suffix_encoded
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert prefix in artifacts.text
+    assert suffix in artifacts.text
+    assert "\ufffd" not in artifacts.text
+    assert len(artifacts.text_source_ranges) == 2
+
+
+def test_extract_eml_artifacts_trims_an_incomplete_utf8_qp_prefix_character() -> None:
+    prefix = "前缀中的完整中文正文必须保留。" * 14
+    suffix = "后缀中的完整中文正文必须保留。" * 14
+    encoded = __import__("quopri").encodestring((prefix + "某" + suffix).encode("utf-8"), quotetabs=True)
+    damaged_offset = encoded.index(b"=E6=9F=90")
+    damaged = encoded[:damaged_offset] + b"=E6=7=90" + encoded[damaged_offset + 9 :]
+    source = b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n" + damaged
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert prefix in artifacts.text
+    assert suffix in artifacts.text
+    assert len(artifacts.text_source_ranges) == 2
+
+
 def test_extract_eml_artifacts_does_not_infer_quoted_printable_for_an_ordinary_text_body() -> None:
     source = (
         b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n"
@@ -218,6 +376,16 @@ def test_extract_eml_artifacts_falls_back_to_utf8_for_unknown_declared_charset()
 
     assert artifacts.text == "Hello \u2713\r\n"
     assert "unknown_charset_utf8_fallback" in artifacts.warnings
+
+
+def test_declared_utf8_text_skips_invalid_bytes_without_publishing_replacement_characters() -> None:
+    source = b"Content-Type: text/plain; charset=utf-8\r\n\r\nok\xfftail"
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert artifacts.text == "oktail"
+    assert "\ufffd" not in artifacts.text
+    assert "invalid_charset_bytes_skipped" in artifacts.warnings
 
 
 def test_virtual_header_interpretation_counts_received_as_structural() -> None:

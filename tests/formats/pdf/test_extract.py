@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import zlib
+import base64
 
 from recover_tool.formats.pdf.extract import extract_pdf_artifacts
 from recover_tool.formats.pdf.extract import _decode_pdf_image
@@ -343,6 +344,51 @@ def test_dct_stream_with_trailing_bytes_extracts_the_decodable_source_payload() 
     assert end - start == len(jpeg)
 
 
+def test_extract_ascii85_dct_jpeg_with_missing_eoi_repairs_only_container_tail() -> None:
+    jpeg = baseline_jpeg()[:-2]
+    encoded = base64.a85encode(jpeg, adobe=True)
+    source = _pdf_with_image(encoded, b"[/ASCII85Decode /DCTDecode]")
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert len(artifacts.images) == 1
+    assert artifacts.images[0].data == jpeg + b"\xff\xd9"
+    assert artifacts.images[0].source_ranges
+    start, end = artifacts.images[0].source_ranges[0]
+    assert source[start:end] == encoded
+    assert "jpeg.eoi_repaired" in artifacts.warnings
+
+
+def test_extract_pdf_text_uses_tounicode_cmap_for_custom_font_codes() -> None:
+    cmap = (
+        b"/CIDInit /ProcSet findresource begin\n"
+        b"12 dict begin begincmap\n"
+        b"/CMapName /Test def\n"
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        b"1 begincodespacerange <00> <FF> endcodespacerange\n"
+        b"2 beginbfchar <01> <4F60> <02> <597D> endbfchar\n"
+        b"endcmap end end\n"
+    )
+    content = b"BT /F1 12 Tf (\001\002) Tj ET"
+    cmap_object = (
+        b"4 0 obj << /Length "
+        + str(len(cmap)).encode("ascii")
+        + b" >>\nstream\n"
+        + cmap
+        + b"\nendstream\nendobj\n"
+    )
+    source = _pdf_with_resources(
+        content,
+        b"<< /Font << /F1 << /Type /Font /Subtype /TrueType "
+        b"/BaseFont /Test /ToUnicode 4 0 R >> >> >>",
+        cmap_object,
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.text == "\u4f60\u597d"
+
+
 def _pdf_with_unlinked_valid_and_truncated_dct() -> bytes:
     valid_jpeg = baseline_jpeg(color=(15, 25, 35))
     valid_image_payload = b"parser-boundary" + valid_jpeg + b"residue"
@@ -372,12 +418,12 @@ def test_extracts_valid_unlinked_dct_stream_without_publishing_invalid_payload()
 
     artifacts = extract_pdf_artifacts(source, parse_pdf(source))
 
-    assert len(artifacts.images) == 1
+    assert len(artifacts.images) == 2
     assert artifacts.images[0].data.startswith(b"\xff\xd8")
     start, end = artifacts.images[0].source_ranges[0]
     assert source[start:end] == artifacts.images[0].data
     assert end - start == len(artifacts.images[0].data)
-    assert any(warning.startswith("invalid_image_stream:") for warning in artifacts.warnings)
+    assert "jpeg.eoi_repaired" in artifacts.warnings
 
 
 def test_dct_image_with_unsupported_metadata_has_an_object_qualified_warning() -> None:

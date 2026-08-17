@@ -6,7 +6,8 @@ import time
 import pytest
 
 import recover_tool.formats.jpeg.repair as jpeg_repair
-from recover_tool.core.model import DamagePrecision, PatchOpKind
+import recover_tool.formats.jpeg.validate as jpeg_validate
+from recover_tool.core.model import DamagePrecision, PatchOpKind, PatchPlan
 from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.repair import diagnose_jpeg, generate_jpeg_plans
@@ -72,6 +73,21 @@ def _sos_payload(
 def _minimal_dht(table_class: int, table_id: int = 0) -> bytes:
     symbol = b"\x00" if table_class == 0 else b"\x01"
     return _dht_payload(table_class, table_id, b"\x01" + b"\x00" * 15, symbol)
+
+
+def test_large_verified_length_field_insertion_skips_coefficient_redecode() -> None:
+    plan = PatchPlan(
+        "jpeg.inferred_missing_segment_bytes_repair",
+        (),
+        ("missing segment bytes inferred from JPEG marker payload grammar and strict validation",),
+        1.0,
+        1.0,
+    )
+
+    assert not jpeg_validate._should_audit_coefficients(
+        b"x" * (jpeg_validate._COEFFICIENT_AUDIT_BYTE_LIMIT + 1),
+        plan,
+    )
 
 
 def _without_progressive_ac_tables(source: bytes) -> bytes:
@@ -509,6 +525,55 @@ def test_strict_validation_reports_coefficient_preservation_metrics() -> None:
     }.issubset(result.metrics)
     assert result.metrics["preserved_mcus"] == result.metrics["expected_mcus"]
     assert result.metrics["synthetic_mcus"] == 0
+
+
+def test_large_loadable_source_skips_coefficient_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    monkeypatch.setattr(jpeg_validate, "_COEFFICIENT_AUDIT_BYTE_LIMIT", 1)
+    monkeypatch.setattr(
+        jpeg_validate,
+        "_coefficient_metrics",
+        lambda _source: (_ for _ in ()).throw(AssertionError("must not decode coefficients")),
+    )
+
+    result = validate_jpeg_bytes(source)
+
+    assert result.loadable is True
+    assert result.metrics["coefficient_audit_skipped"] is True
+
+
+def test_large_image_uses_bounded_non_uniformity_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    monkeypatch.setattr(jpeg_validate, "_NON_UNIFORM_EXACT_PIXEL_LIMIT", 1)
+
+    result = validate_jpeg_bytes(source)
+
+    assert result.loadable is True
+    assert result.metrics["non_uniform_pixels"] == 0
+    assert result.metrics["non_uniform_pixels_exact"] is False
+
+
+def test_large_exact_marker_repair_skips_coefficient_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    monkeypatch.setattr(jpeg_validate, "_COEFFICIENT_AUDIT_BYTE_LIMIT", 1)
+    monkeypatch.setattr(
+        jpeg_validate,
+        "_coefficient_metrics",
+        lambda _source: (_ for _ in ()).throw(AssertionError("must not decode coefficients")),
+    )
+
+    result = validate_jpeg_bytes(
+        source, recovery_plan=PatchPlan("jpeg.exact_marker_repair", (), (), 2.0, 1.0)
+    )
+
+    assert result.loadable is True
+    assert result.metrics["coefficient_audit_skipped"] is True
 
 
 def test_malformed_progressive_fixture_validation_has_a_bounded_coefficient_audit() -> None:

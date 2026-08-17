@@ -29,6 +29,7 @@ from recover_tool.formats.jpeg.model import (
     JpegScanComponent,
 )
 from recover_tool.formats.jpeg.parse import find_entropy_regions, parse_jpeg
+from recover_tool.formats.jpeg.optimized_huffman import solve_optimized_huffman
 from recover_tool.formats.jpeg.repair import (
     _deduplicate_patch_plans,
     _parse_exif_app1,
@@ -124,6 +125,93 @@ def _delete_segments(source: bytes, *, markers: tuple[int, ...]) -> bytes:
     return damaged
 
 
+def _delete_four_segment_length_fields(source: bytes) -> bytes:
+    structure = parse_jpeg(source)
+    relevant = [
+        segment
+        for segment in structure.segments
+        if segment.marker in {0xDB, 0xC4, 0xDA}
+    ]
+    for segment in reversed((relevant[0], relevant[1], relevant[-2], relevant[-1])):
+        source = source[: segment.offset + 2] + source[segment.offset + 4 :]
+    return source
+
+
+def _headerless_optimized_fixture() -> tuple[bytes, bytes, object]:
+    clean = _pattern_jpeg(progressive=False, size=(32, 16), optimize=True)
+    structure = parse_jpeg(clean)
+    scan = next(item for item in structure.scans if item.valid)
+    tables = tuple(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+    )
+    proof = next(
+        item
+        for item in solve_optimized_huffman(
+            clean[scan.entropy_start : scan.entropy_end],
+            tables,
+            horizons=(2,),
+            beam_size=8,
+        )
+        if item.roundtrip_exact and item.fixed_point
+    )
+    retained = next(table for table in tables if (table.table_class, table.table_id) == (0, 1))
+    retained_dht = jpeg_repair._serialize_segment(
+        0xC4,
+        bytes((0x01, *retained.counts, *retained.symbols)),
+    )
+    assert retained_dht is not None
+    prefix = b"".join(
+        clean[segment.offset : segment.end_offset]
+        for segment in structure.segments
+        if segment.marker in {0xD8, 0xE0, 0xE1, 0xE2, 0xDB}
+    )
+    damaged = prefix + retained_dht + clean[scan.entropy_start : scan.entropy_end] + b"\xff\xd9"
+    return clean, damaged, proof
+
+
+def test_proven_optimized_tables_publish_full_entropy_without_prefix_fallback() -> None:
+    _, damaged, proof = _headerless_optimized_fixture()
+
+    plans = generate_hard_jpeg_plans(
+        damaged,
+        parse_jpeg(damaged),
+        max_candidates=8,
+        optimized_proofs=(proof,),
+    )
+
+    plan = next(item for item in plans if item.name == "jpeg.optimized_huffman_full_recovery")
+    repaired = apply_patch_plan(damaged, plan)
+    result = validate_jpeg_bytes(repaired, recovery_plan=plan, damaged_source=damaged)
+    assert result.loadable
+    assert result.metrics["full_stream_verified"] == 1.0
+    assert result.content_yield == 1.0
+    assert any(
+        assumption == f"source_entropy_bytes={len(damaged) - max(segment.end_offset for segment in parse_jpeg(damaged).huffman_segments) - 2}"
+        for assumption in plan.assumptions
+    )
+
+
+def test_matching_prior_tables_are_promoted_only_after_optimized_full_proof() -> None:
+    from recover_tool.formats.jpeg.priors import _prior_from_bytes
+
+    clean, damaged, _ = _headerless_optimized_fixture()
+    prior = _prior_from_bytes(clean)
+    assert prior is not None
+
+    plans = generate_hard_jpeg_plans(
+        damaged,
+        parse_jpeg(damaged),
+        max_candidates=8,
+        jpeg_priors=(prior,),
+    )
+
+    plan = next(item for item in plans if item.name == "jpeg.optimized_huffman_full_recovery")
+    assert "full_stream_verified=1" in plan.assumptions
+    assert "optimal_table_fixed_point=1" in plan.assumptions
+
+
 def test_exact_exif_dimensions_beat_ratio_search():
     candidates = recover_dimension_candidates(
         exact_metadata=(1920, 1080),
@@ -153,6 +241,7 @@ def test_deleted_entropy_gap_aligns_to_the_next_complete_mcu():
         int(bits[offset : offset + 8].ljust(8, "1"), 2)
         for offset in range(0, len(bits), 8)
     )
+
     deletion_offset = 3
     damaged = clean[:deletion_offset] + clean[deletion_offset + 2 :]
     candidates = _align_deleted_entropy_gap(
@@ -170,6 +259,33 @@ def test_deleted_entropy_gap_aligns_to_the_next_complete_mcu():
         and candidate.clean_end
         for candidate in candidates
     )
+
+
+def test_hard_planning_fast_paths_a_complete_jpeg_missing_only_soi() -> None:
+    damaged = baseline_jpeg(size=(32, 16), color=(31, 97, 151))[2:]
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=8)
+
+    assert len(plans) == 1
+    assert plans[0].name == "jpeg.exact_marker_repair"
+    repaired = apply_patch_plan(damaged, plans[0])
+    assert repaired == b"\xff\xd8" + damaged
+    assert validate_jpeg_bytes(repaired).loadable is True
+
+
+def test_verified_deleted_length_field_repair_precedes_expensive_prior_search(monkeypatch) -> None:
+    damaged = _delete_four_segment_length_fields(baseline_jpeg(size=(64, 48)))
+
+    def unexpected_prior_search(*args, **kwargs):
+        raise AssertionError("structural recovery must be tried before prior enumeration")
+
+    monkeypatch.setattr(jpeg_repair, "_prior_headerless_plans", unexpected_prior_search)
+    monkeypatch.setattr(jpeg_repair, "_prior_headerless_prefix_plans", unexpected_prior_search)
+
+    plans = generate_hard_jpeg_plans(damaged, parse_jpeg(damaged), max_candidates=8)
+
+    assert plans[0].name == "jpeg.inferred_missing_segment_bytes_repair"
+    assert validate_jpeg_bytes(apply_patch_plan(damaged, plans[0]), recovery_plan=plans[0]).loadable
 
 
 def test_ratio_does_not_claim_unique_dimensions():
@@ -472,6 +588,35 @@ def test_headerless_annex_k_420_recovery_publishes_a_source_decoded_rgb_strip() 
     assert validate_jpeg_bytes(repaired, recovery_plan=plan).loadable
 
 
+def test_headerless_annex_k_rejects_conflicting_surviving_huffman_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source DHT must rule out an incompatible Annex-K fallback."""
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if table.table_class == 0 and table.table_id == 0
+    )
+    # Swapping two source-retained categories preserves DHT grammar but makes
+    # the table incompatible with the Annex-K DC0 definition.
+    symbols = list(dc0.symbols)
+    symbols[0], symbols[1] = symbols[1], symbols[0]
+    payload = b"\x00" + bytes(dc0.counts) + bytes(symbols)
+    dht = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    damaged = clean[: structure.frames[0].offset] + dht + clean[scan.entropy_start : scan.entropy_end] + b"\xff\xd9"
+
+    def unexpected_decode(*args, **kwargs):
+        raise AssertionError("Annex-K decoding must not run against a conflicting source DHT")
+
+    monkeypatch.setattr(jpeg_coefficients, "decode_scan_coefficients", unexpected_decode)
+
+    assert jpeg_repair._headerless_annex_k_420_plans(damaged, parse_jpeg(damaged)) == ()
+
+
 def test_headerless_420_recovery_uses_surviving_y_dc0_with_annex_k_ac0() -> None:
     """A source-retained DC0 must constrain an otherwise headerless RGB scan."""
     clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
@@ -520,7 +665,282 @@ def test_headerless_420_recovery_uses_surviving_chroma_dc1_with_annex_k_tables()
 
     assert plans
     repaired = apply_patch_plan(damaged, plans[0])
-    assert validate_jpeg_bytes(repaired, recovery_plan=plans[0]).loadable
+    validation = validate_jpeg_bytes(
+        repaired,
+        recovery_plan=plans[0],
+        damaged_source=damaged,
+    )
+    assert validation.loadable
+    assert validation.metrics["decoded_mcus"] == 2
+    assert validation.metrics["preserved_mcus"] == 2
+
+
+def test_prior_headerless_prefix_publishes_only_complete_source_mcus() -> None:
+    """A structural prior may decode a bounded source RGB prefix, never a tail."""
+    from recover_tool.formats.jpeg.huffman_inference import (
+        prepare_entropy_bits,
+        scan_baseline_entropy_mcus,
+    )
+    from recover_tool.formats.jpeg.priors import _prior_from_bytes
+
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = jpeg_repair._active_scan_tables(structure, scan)
+    assert tables is not None
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    # Select a byte cut immediately after one complete source MCU. The next
+    # incomplete MCU proves that the recovery plan must terminate at the
+    # recorded bit boundary rather than retain a speculative entropy suffix.
+    cut = next(
+        index
+        for index in range(1, len(entropy))
+        if (
+            observed := scan_baseline_entropy_mcus(
+                prepare_entropy_bits(entropy[:index]), frame, scan, tables
+            )
+        ).decoded_mcus == 1
+        and not observed.clean_end
+    )
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if table.table_class == 0 and table.table_id == 0
+    )
+    dht_payload = b"\x00" + bytes(dc0.counts) + bytes(dc0.symbols)
+    dht = b"\xff\xc4" + (len(dht_payload) + 2).to_bytes(2, "big") + dht_payload
+    damaged = clean[:frame.offset] + dht + entropy[:cut] + b"\xff\xd9"
+    prior = _prior_from_bytes(clean)
+    assert prior is not None
+
+    plans = jpeg_repair._prior_headerless_prefix_plans(
+        damaged,
+        parse_jpeg(damaged),
+        (prior,),
+        limit=1,
+    )
+
+    assert len(plans) == 1
+    assert "source_entropy_prefix_mcus=1" in plans[0].assumptions
+    repaired = apply_patch_plan(damaged, plans[0])
+    validation = validate_jpeg_bytes(
+        repaired,
+        recovery_plan=plans[0],
+        damaged_source=damaged,
+    )
+    assert validation.loadable
+    assert validation.metrics["source_entropy_bytes"] == len(entropy[:cut])
+    assert 0.0 < validation.metrics["entropy_preservation"] < 1.0
+    assert validation.content_yield < 1.0
+    generated = generate_hard_jpeg_plans(
+        damaged,
+        parse_jpeg(damaged),
+        max_candidates=1,
+        jpeg_priors=(prior,),
+    )
+    assert generated[0].name == "jpeg.prior_header_prefix_recovery"
+
+
+def test_prior_headerless_prefix_rejects_missing_ac_with_ambiguous_topologies() -> None:
+    """DC-only evidence cannot choose between otherwise valid RGB headers.
+
+    Without a surviving AC table, several quality-matched headers can parse
+    the same short source prefix.  A syntactically loadable strip is not proof
+    that any one of their coefficient meanings is the original one.
+    """
+    from recover_tool.formats.jpeg.huffman_inference import prepare_entropy_bits, scan_baseline_entropy_mcus
+    from recover_tool.formats.jpeg.priors import _prior_from_bytes
+
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    tables = jpeg_repair._active_scan_tables(structure, scan)
+    assert tables is not None
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    cut = next(
+        index
+        for index in range(1, len(entropy))
+        if (
+            observed := scan_baseline_entropy_mcus(
+                prepare_entropy_bits(entropy[:index]), frame, scan, tables
+            )
+        ).decoded_mcus == 1
+        and not observed.clean_end
+    )
+    dc0 = tables[(0, 0)]
+    dht_payload = b"\x00" + bytes(dc0.counts) + bytes(dc0.symbols)
+    dht = b"\xff\xc4" + (len(dht_payload) + 2).to_bytes(2, "big") + dht_payload
+    damaged = clean[:frame.offset] + dht + entropy[:cut] + b"\xff\xd9"
+    first = _prior_from_bytes(clean)
+    second = _prior_from_bytes(baseline_jpeg(size=(48, 16), color=(77, 13, 211)))
+    assert first is not None and second is not None
+
+    assert jpeg_repair._prior_headerless_prefix_plans(
+        damaged,
+        parse_jpeg(damaged),
+        (first, second),
+        limit=1,
+    ) == ()
+
+
+def test_prior_headerless_prefix_validates_a_later_coherent_table_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A short screen must not hide the valid table after noisy candidates.
+
+    Reintroducing the old 128-item full-validation cap makes this fail: the
+    first 128 candidates have a deliberately inflated screen score but cannot
+    decode the source entropy, while the 129th candidate is the only valid
+    source decoder.
+    """
+    from recover_tool.formats.jpeg.huffman_inference import EntropyMcuScan
+    import recover_tool.formats.jpeg.huffman_inference as huffman_inference
+    from recover_tool.formats.jpeg.priors import JpegTableCandidate, _prior_from_bytes
+
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    tables = tuple(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+    )
+    table_map = {(table.table_class, table.table_id): table for table in tables}
+    cut = next(
+        index
+        for index in range(1, len(entropy))
+        if (
+            observed := huffman_inference.scan_baseline_entropy_mcus(
+                huffman_inference.prepare_entropy_bits(entropy[:index]), frame, scan, table_map
+            )
+        ).decoded_mcus == 1
+    )
+    dc0 = table_map[(0, 0)]
+    dht_payload = b"\x00" + bytes(dc0.counts) + bytes(dc0.symbols)
+    dht = b"\xff\xc4" + (len(dht_payload) + 2).to_bytes(2, "big") + dht_payload
+    damaged = clean[: frame.offset] + dht + entropy[:cut] + b"\xff\xd9"
+    prior = _prior_from_bytes(clean)
+    assert prior is not None
+
+    # Swapping two AC symbols leaves a legal DHT but makes the real source
+    # entropy undecodable.  It represents high-scoring false positives from a
+    # structural prior library without fabricating any entropy bytes.
+    ac0_index = next(index for index, table in enumerate(tables) if (table.table_class, table.table_id) == (1, 0))
+    ac0 = tables[ac0_index]
+    symbols = list(ac0.symbols)
+    symbols[0], symbols[1] = symbols[1], symbols[0]
+    wrong_tables = list(tables)
+    wrong_tables[ac0_index] = build_huffman_table(bytes([0x10]) + bytes(ac0.counts) + bytes(symbols))
+    wrong_candidates = tuple(
+        JpegTableCandidate(replace(prior, record_id=f"noisy-{index}"), frame, scan, tuple(wrong_tables))
+        for index in range(128)
+    )
+    correct = JpegTableCandidate(prior, frame, scan, tables)
+    monkeypatch.setattr(
+        jpeg_repair,
+        "composite_headerless_jpeg_table_candidates",
+        lambda *args, **kwargs: (*wrong_candidates, correct),
+    )
+    real_scan = huffman_inference.scan_baseline_entropy_mcus
+
+    def screen_noisy_candidates(prepared, trial_frame, trial_scan, trial_tables, *, maximum_mcus=None):
+        if trial_tables[(1, 0)] == wrong_tables[ac0_index]:
+            # The first-stage value is intentionally a false lead.  The
+            # implementation must still carry all coherent candidates into
+            # source-entropy validation rather than treating this as proof.
+            return EntropyMcuScan(64, False, 999)
+        return real_scan(prepared, trial_frame, trial_scan, trial_tables, maximum_mcus=maximum_mcus)
+
+    monkeypatch.setattr(huffman_inference, "scan_baseline_entropy_mcus", screen_noisy_candidates)
+
+    plans = jpeg_repair._prior_headerless_prefix_plans(
+        damaged,
+        parse_jpeg(damaged),
+        (prior,),
+        limit=1,
+    )
+
+    assert len(plans) == 1
+    assert "source_entropy_prefix_mcus=1" in plans[0].assumptions
+    assert validate_jpeg_bytes(apply_patch_plan(damaged, plans[0]), recovery_plan=plans[0]).loadable
+
+
+def test_prior_headerless_prefix_keeps_full_prior_mcu_rows_when_available() -> None:
+    """A structural prior width must preserve raster order instead of flattening rows."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    from recover_tool.formats.jpeg.priors import _prior_from_bytes
+
+    clean = baseline_jpeg(size=(32, 32), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    entropy = clean[scan.entropy_start : scan.entropy_end]
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if (table.table_class, table.table_id) == (0, 0)
+    )
+    dht_payload = b"\x00" + bytes(dc0.counts) + bytes(dc0.symbols)
+    dht = b"\xff\xc4" + (len(dht_payload) + 2).to_bytes(2, "big") + dht_payload
+    # The appended zero is a bounded entropy failure after two complete source
+    # rows.  The original geometry is supplied only by the structural prior.
+    damaged = clean[: frame.offset] + dht + entropy + b"\x00\xff\xd9"
+    prior = _prior_from_bytes(clean)
+    assert prior is not None
+
+    plans = jpeg_repair._prior_headerless_prefix_plans(
+        damaged,
+        parse_jpeg(damaged),
+        (prior,),
+        limit=2,
+    )
+
+    geometry = next(plan for plan in plans if plan.name == "jpeg.prior_header_geometry_prefix_recovery")
+    with Image.open(BytesIO(apply_patch_plan(damaged, geometry))) as image:
+        image.load()
+        assert image.size == (32, 32)
+    assert "source_entropy_prefix_mcus=4" in geometry.assumptions
+    assert "prior_geometry_rows=2" in geometry.assumptions
+    validation = validate_jpeg_bytes(apply_patch_plan(damaged, geometry), recovery_plan=geometry)
+    assert validation.metrics["coordinate_preserving_prior_geometry"] == 1.0
+
+
+def test_prior_headerless_full_validation_uses_bounded_candidate_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected full recovery must not exhaust an unbounded structural pool."""
+    clean = baseline_jpeg(size=(32, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    frame = structure.frames[0]
+    scan = structure.scans[0]
+    dc0 = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if table.table_class == 0 and table.table_id == 0
+    )
+    payload = b"\x00" + bytes(dc0.counts) + bytes(dc0.symbols)
+    dht = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    damaged = clean[:frame.offset] + dht + clean[scan.entropy_start : scan.entropy_end] + b"\xff\xd9"
+    observed: dict[str, int] = {}
+
+    def record_pool(*args, **kwargs):
+        observed["max_candidates"] = kwargs["max_candidates"]
+        return ()
+
+    monkeypatch.setattr(jpeg_repair, "composite_headerless_jpeg_table_candidates", record_pool)
+
+    assert jpeg_repair._prior_headerless_plans(damaged, parse_jpeg(damaged), (), limit=1) == ()
+    assert observed["max_candidates"] <= 512
 
 
 def test_explicit_prior_recovers_matching_headerless_entropy() -> None:

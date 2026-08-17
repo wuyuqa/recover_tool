@@ -5,12 +5,13 @@ from hashlib import sha256
 from io import BytesIO
 import zlib
 import base64
+import re
 
 from PIL import Image
 
 from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, RecoveredText
-from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfToken, PdfValue
+from recover_tool.formats.pdf.text_select import select_pdf_body
 from recover_tool.formats.pdf.repair import (
     _as_dictionary,
     _entry,
@@ -32,14 +33,30 @@ _SUPPORTED_CONTENT_FILTERS = frozenset({b"ASCII85Decode", b"FlateDecode"})
 
 
 def _jpeg_decodes(payload: bytes) -> bool:
-    return validate_jpeg_bytes(payload).loadable
+    """Strictly load a JPEG artifact without running recovery-only metrics."""
+    try:
+        with Image.open(BytesIO(payload)) as image:
+            image.verify()
+        with Image.open(BytesIO(payload)) as image:
+            image.load()
+        return True
+    except (OSError, SyntaxError, ValueError):
+        return False
 
 
 def _validated_dct_payload(stream_data: bytes) -> bytes | None:
     start = stream_data.find(b"\xff\xd8")
     end = stream_data.rfind(b"\xff\xd9")
-    candidate = stream_data[start : end + 2] if start >= 0 and end > start else b""
-    return candidate if candidate and _jpeg_decodes(candidate) else None
+    if start < 0:
+        return None
+    if end > start:
+        candidate = stream_data[start : end + 2]
+        return candidate if _jpeg_decodes(candidate) else None
+    # PDF DCT streams are occasionally truncated only at the container tail.
+    # Appending EOI is accepted only when the resulting JPEG passes strict
+    # structural and Pillow validation; no entropy bytes are invented.
+    candidate = stream_data[start:] + b"\xff\xd9"
+    return candidate if _jpeg_decodes(candidate) else None
 
 
 def _object_identity(image: PdfObject) -> str:
@@ -335,12 +352,132 @@ def _decode_text_token(token: PdfToken) -> bytes | None:
     return None
 
 
-def _text_from_tokens(tokens: tuple[PdfToken, ...], fonts: frozenset[bytes]) -> bytes | None:
+def _cmap_unicode(value: bytes) -> str:
+    if not value:
+        return ""
+    try:
+        return value.decode("utf-16-be") if len(value) % 2 == 0 else value.decode("latin-1")
+    except UnicodeDecodeError:
+        return value.decode("utf-16-be", errors="replace")
+
+
+def _parse_tounicode_cmap(stream: bytes) -> dict[bytes, str]:
+    """Parse the bfchar/bfrange subset used by embedded PDF fonts."""
+    cmap: dict[bytes, str] = {}
+    token = rb"<([0-9A-Fa-f]+)>"
+    for block in re.findall(rb"beginbfchar(.*?)endbfchar", stream, flags=re.S):
+        values = re.findall(token, block)
+        for index in range(0, len(values) - 1, 2):
+            try:
+                code = bytes.fromhex(values[index].decode("ascii"))
+                cmap[code] = _cmap_unicode(bytes.fromhex(values[index + 1].decode("ascii")))
+            except (ValueError, UnicodeDecodeError):
+                continue
+    for block in re.findall(rb"beginbfrange(.*?)endbfrange", stream, flags=re.S):
+        for line in block.splitlines():
+            values = re.findall(token, line)
+            if len(values) < 3:
+                continue
+            try:
+                first = bytes.fromhex(values[0].decode("ascii"))
+                last = bytes.fromhex(values[1].decode("ascii"))
+                first_code = int.from_bytes(first, "big")
+                last_code = int.from_bytes(last, "big")
+                if last_code < first_code or last_code - first_code > 4096:
+                    continue
+                if b"[" in line:
+                    destinations = re.findall(token, line[line.find(b"[") :])
+                    for offset, destination in enumerate(destinations[: last_code - first_code + 1]):
+                        code = (first_code + offset).to_bytes(len(first), "big")
+                        cmap[code] = _cmap_unicode(bytes.fromhex(destination.decode("ascii")))
+                else:
+                    base = bytes.fromhex(values[2].decode("ascii"))
+                    base_value = int.from_bytes(base, "big")
+                    for offset in range(last_code - first_code + 1):
+                        code = (first_code + offset).to_bytes(len(first), "big")
+                        destination = (base_value + offset).to_bytes(len(base), "big")
+                        cmap[code] = _cmap_unicode(destination)
+            except (ValueError, OverflowError, UnicodeDecodeError):
+                continue
+    return cmap
+
+
+def _font_to_unicode_maps(
+    resources: PdfValue | None,
+    physical: dict[tuple[int, int], PdfObject],
+) -> dict[bytes, dict[bytes, str]]:
+    resources_dictionary = _as_dictionary(resources, physical)
+    if resources_dictionary is None:
+        return {}
+    fonts_value = next((value for name, value in resources_dictionary if name == b"Font"), None)
+    fonts_dictionary = _as_dictionary(fonts_value, physical)
+    if fonts_dictionary is None:
+        return {}
+    result: dict[bytes, dict[bytes, str]] = {}
+    for name, value in fonts_dictionary:
+        font_reference = _reference(value)
+        font_object = physical.get(font_reference) if font_reference is not None else None
+        font_dictionary = font_object.dictionary if font_object is not None else _as_dictionary(value, physical)
+        if font_dictionary is None:
+            continue
+        entries = dict(font_dictionary)
+        cmap_reference = _reference(entries.get(b"ToUnicode"))
+        cmap_object = physical.get(cmap_reference) if cmap_reference is not None else None
+        cmap_stream = cmap_object.stream.decoded if cmap_object is not None and cmap_object.stream is not None else None
+        if cmap_stream:
+            parsed = _parse_tounicode_cmap(cmap_stream)
+            if parsed:
+                result[name] = parsed
+                continue
+        # Type0 fonts may carry the mapping on a descendant font.
+        descendants = entries.get(b"DescendantFonts")
+        if isinstance(descendants, tuple):
+            for descendant in descendants:
+                descendant_dictionary = _as_dictionary(descendant, physical)
+                if descendant_dictionary is None:
+                    continue
+                descendant_cmap = _reference(dict(descendant_dictionary).get(b"ToUnicode"))
+                descendant_object = physical.get(descendant_cmap) if descendant_cmap is not None else None
+                descendant_stream = descendant_object.stream.decoded if descendant_object is not None and descendant_object.stream is not None else None
+                if descendant_stream:
+                    parsed = _parse_tounicode_cmap(descendant_stream)
+                    if parsed:
+                        result[name] = parsed
+                        break
+    return result
+
+
+def _decode_text_with_cmap(payload: bytes, cmap: dict[bytes, str] | None) -> str:
+    if not cmap:
+        return _text_to_string(payload)
+    result: list[str] = []
+    max_code = max((len(code) for code in cmap), default=1)
+    cursor = 0
+    while cursor < len(payload):
+        matched = False
+        for width in range(min(max_code, len(payload) - cursor), 0, -1):
+            code = payload[cursor : cursor + width]
+            if code in cmap:
+                result.append(cmap[code])
+                cursor += width
+                matched = True
+                break
+        if not matched:
+            result.append(bytes((payload[cursor],)).decode("latin-1", errors="replace"))
+            cursor += 1
+    return "".join(result)
+
+
+def _text_from_tokens(
+    tokens: tuple[PdfToken, ...],
+    fonts: frozenset[bytes],
+    font_maps: dict[bytes, dict[bytes, str]] | None = None,
+) -> str | None:
     in_text = False
     active_font: bytes | None = None
     operands: list[tuple[str, object]] = []
     arrays: list[list[tuple[str, object]]] = []
-    output = bytearray()
+    output: list[str] = []
     for token in tokens:
         if token.kind == "INLINE_IMAGE":
             if in_text or arrays:
@@ -399,14 +536,14 @@ def _text_from_tokens(tokens: tuple[PdfToken, ...], fonts: frozenset[bytes]) -> 
                         pass
             elif in_text and active_font is not None:
                 if operator in {b"Tj", b"'"} and operands and operands[-1][0] == "TEXT":
-                    output.extend(operands[-1][1])  # type: ignore[arg-type]
+                    output.append(_decode_text_with_cmap(operands[-1][1], (font_maps or {}).get(active_font)))  # type: ignore[arg-type]
                 elif operator == b'"' and len(operands) >= 3:
                     if operands[-3][0] == operands[-2][0] == "NUMBER" and operands[-1][0] == "TEXT":
-                        output.extend(operands[-1][1])  # type: ignore[arg-type]
+                        output.append(_decode_text_with_cmap(operands[-1][1], (font_maps or {}).get(active_font)))  # type: ignore[arg-type]
                 elif operator == b"TJ" and operands and operands[-1][0] == "ARRAY":
                     for kind, value in operands[-1][1]:  # type: ignore[union-attr]
                         if kind == "TEXT":
-                            output.extend(value)  # type: ignore[arg-type]
+                            output.append(_decode_text_with_cmap(value, (font_maps or {}).get(active_font)))  # type: ignore[arg-type]
             operands.clear()
             continue
         else:
@@ -417,7 +554,7 @@ def _text_from_tokens(tokens: tuple[PdfToken, ...], fonts: frozenset[bytes]) -> 
             operands.append(operand)
     if in_text or arrays:
         return None
-    return bytes(output)
+    return "".join(output)
 
 
 def _text_to_string(payload: bytes) -> str:
@@ -432,9 +569,13 @@ def _extract_text(
     warnings: list[str],
 ) -> tuple[str, tuple[tuple[int, int], ...], tuple[RecoveredText, ...]]:
     chunks: list[RecoveredText] = []
+    page_texts: list[tuple[int, str, tuple[int, int]]] = []
     total = 0
-    for page, resources, _ in pages:
+    for page_index, (page, resources, _) in enumerate(pages, start=1):
+        page_chunks: list[str] = []
+        page_ranges: list[tuple[int, int]] = []
         fonts = _usable_resource_names(resources, b"Font", physical)
+        font_maps = _font_to_unicode_maps(resources, physical)
         for reference in _references(_entry(page, b"Contents")):
             content = physical.get(reference)
             stream = content.stream if content is not None else None
@@ -445,25 +586,61 @@ def _extract_text(
                 warnings.append("unsupported_content_filter")
                 continue
             tokens = _tokenize_content(stream.decoded)
-            extracted = _text_from_tokens(tokens, fonts) if tokens is not None else None
+            extracted = _text_from_tokens(tokens, fonts, font_maps) if tokens is not None else None
             if extracted is None:
                 warnings.append("invalid_content_stream")
                 continue
             if not extracted:
                 continue
+            encoded = extracted.encode("utf-8")
             remaining = _MAX_TEXT_BYTES - total
             if remaining <= 0:
                 warnings.append("text_limit")
                 continue
-            selected = extracted[:remaining]
-            text = _text_to_string(selected)
+            selected = encoded[:remaining]
+            text = selected.decode("utf-8", errors="ignore")
             source_range = (stream.data_offset, stream.data_end_offset)
             chunks.append(RecoveredText(text, (source_range,)))
+            page_chunks.append(text)
+            page_ranges.append(source_range)
             total += len(selected)
-            if len(selected) < len(extracted):
+            if len(selected) < len(encoded):
                 warnings.append("text_limit")
-    text = "".join(chunk.text for chunk in chunks)
+        if page_chunks:
+            page_texts.append(
+                (
+                    page_index,
+                    "".join(page_chunks),
+                    (min(start for start, _ in page_ranges), max(end for _, end in page_ranges)),
+                )
+            )
+    full_text = "".join(chunk.text for chunk in chunks)
+    selection = select_pdf_body(tuple(page_texts))
+    if selection.full_text != full_text:
+        # Page joining is the only intentional separator added by the selector.
+        selection = select_pdf_body(
+            tuple(
+                (page_index, text.rstrip("\r\n"), source_range)
+                for page_index, text, source_range in page_texts
+            )
+        )
+    for exclusion in selection.exclusions:
+        encoded = base64.urlsafe_b64encode(
+            selection.full_text[exclusion.start : exclusion.end].encode("utf-8")
+        ).decode("ascii")
+        warnings.append(
+            f"text_exclusion:{exclusion.start}:{exclusion.end}:{exclusion.reason}:{encoded}"
+        )
+    text = selection.submission_text if selection.exclusions else full_text
     ranges = tuple(source_range for chunk in chunks for source_range in chunk.source_ranges)
+    if selection.exclusions and text:
+        chunks = [
+            RecoveredText(
+                text,
+                ranges,
+                tuple(f"filtered_{item.reason}" for item in selection.exclusions),
+            )
+        ]
     return text, ranges, tuple(chunks)
 
 
@@ -559,10 +736,13 @@ def _extract_images(
                 payload = b""
                 payload_is_source = False
         if is_dct:
+            missing_eoi = payload.find(b"\xff\xd8") >= 0 and payload.rfind(b"\xff\xd9") < payload.find(b"\xff\xd8")
             validated_payload = _validated_dct_payload(payload)
             if validated_payload is None:
                 warnings.append(f"invalid_image_stream:{_object_identity(image)}")
                 continue
+            if missing_eoi and validated_payload.endswith(b"\xff\xd9"):
+                warnings.append("jpeg.eoi_repaired")
             if payload_is_source and validated_payload != stream_payload:
                 start = stream_payload.find(validated_payload)
                 source_range = (
@@ -590,7 +770,7 @@ def _extract_images(
             )
             continue
         payload, media_type = result
-        if media_type == "image/jpeg" and not validate_jpeg_bytes(payload).loadable:
+        if media_type == "image/jpeg" and not _jpeg_decodes(payload):
             warnings.append(
                 f"invalid_image_stream:{_object_identity(image)}"
                 if is_dct

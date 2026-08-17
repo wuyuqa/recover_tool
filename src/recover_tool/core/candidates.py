@@ -104,10 +104,18 @@ def rank_candidates(
                 -(not candidate.validation.warnings),
                 -_semantic_gain(source_validation, candidate.validation),
                 -max(0.0, _issue_count(source_validation) - _issue_count(candidate.validation)),
+                -_metric(candidate.validation, "full_stream_verified"),
+                -_metric(candidate.validation, "entropy_preservation"),
+                -_metric(candidate.validation, "coefficient_coverage"),
                 # A rendered canvas is only a diagnostic presentation of a
                 # recovered prefix.  It must not outrank bytes proven by the
                 # source entropy stream.
                 -candidate.plan.source_preservation,
+                # When a structural JPEG prior provides complete MCU rows,
+                # their source order is retained in a raster canvas.  That is
+                # stronger positional evidence than a wider one-row strip of
+                # the same entropy prefix.
+                -_metric(candidate.validation, "coordinate_preserving_prior_geometry"),
                 -_metric(candidate.validation, "headerless_full_canvas"),
                 -_metric(candidate.validation, "headerless_preview_order"),
                 # A JPEG prefix candidate earns this evidence only after its
@@ -116,8 +124,11 @@ def rank_candidates(
                 # unverified entropy-table boundary.
                 -_metric(candidate.validation, "verified_progressive_prefix"),
                 -_metric(candidate.validation, "verified_progressive_scan_count"),
-                -_metric(candidate.validation, "entropy_preservation"),
-                -_metric(candidate.validation, "coefficient_coverage"),
+                # When topology was recovered from a structural prior, the
+                # complete MCU count is direct source evidence.  Prefer a
+                # longer verified prefix over a cheaper short preview.
+                -_metric(candidate.validation, "decoded_pixels"),
+                -_metric(candidate.validation, "decoded_mcus"),
                 -_metric(candidate.validation, "pixel_confidence"),
                 -_metric(candidate.validation, "image_payload_bytes"),
                 -_metric(candidate.validation, "text_payload_bytes"),

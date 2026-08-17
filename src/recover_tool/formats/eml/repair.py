@@ -8,8 +8,20 @@ from email import policy
 from email.parser import BytesParser
 
 from recover_tool.core.patches import apply_patch_plan
-from recover_tool.core.model import DamageIssue, DamagePrecision, Evidence, FileType, PatchOp, PatchOpKind, PatchPlan
+from recover_tool.core.model import (
+    DamageIssue,
+    DamagePrecision,
+    Evidence,
+    FileType,
+    PatchOp,
+    PatchOpKind,
+    PatchPlan,
+    RecoveredArtifacts,
+    RecoveredText,
+)
 from recover_tool.formats.eml.analysis import analyze_eml_bytes, strict_transfer_decode
+from recover_tool.formats.eml.canonicalize import canonical_message, validate_canonical_message
+from recover_tool.formats.eml.extract import extract_eml_artifacts
 from recover_tool.formats.eml.model import EmlStructure, MimePart
 from recover_tool.formats.eml.parse import header_interpretations, parse_eml
 from recover_tool.formats.eml.priors import EmlPrior, matching_eml_content_priors
@@ -82,7 +94,11 @@ def _header_run_after_separator(data: bytes, part: MimePart) -> tuple[int, int] 
     fields = 0
     end_offset = part.body_offset
     strong_field = False
-    for start, end, line_end in _lines(data, part.body_offset, part.body_end_offset):
+    # This check only concerns the header-like prefix.  Scanning a multi-MB
+    # encoded body can exceed the tracked-line bound and hide an otherwise
+    # unambiguous early header run.
+    scan_end = min(part.body_end_offset, part.body_offset + 64 * 1024)
+    for start, end, line_end in _lines(data, part.body_offset, scan_end):
         line = data[start:end]
         if line[:1] in (b" ", b"\t"):
             if fields == 0:
@@ -248,6 +264,78 @@ def _premature_separator_and_merged_transfer_plan(
                 len(data),
             )
     return _reparsed_valid_plan(data, structure, plan, ((transfer_token, decoded),))
+
+
+def _premature_separator_and_merged_boundary_plan(
+    data: bytes,
+    structure: EmlStructure,
+) -> PatchPlan | None:
+    """Repair a virtual header run whose first MIME delimiter joined Content-Type.
+
+    The two changes are linked: deleting the first separator promotes the
+    downstream headers, while the source-visible boundary token proves the
+    exact location of the second missing separator.
+    """
+    if not structure.headers or _header_run_after_separator(data, structure.parts[0]) is None:
+        return None
+    interpretations = header_interpretations(data)
+    if len(interpretations) != 2:
+        return None
+    virtual = interpretations[1]
+    merged_candidates: list[tuple[int, bytes]] = []
+    for field in virtual.headers:
+        if field.name.lower() != b"content-type":
+            continue
+        value = data[field.value_offset : field.value_end_offset]
+        match = re.search(rb'(?:^|;)\s*boundary\s*=\s*"([^"\r\n]{1,200})"', value, re.I)
+        if match is None:
+            continue
+        token = match.group(1)
+        marker = b"--" + token
+        marker_index = value.find(marker, match.end())
+        if marker_index < 0 or value[marker_index + len(marker) :].strip():
+            continue
+        # The source must retain the matching close delimiter.  The opening
+        # delimiter is deliberately not required here because it is the byte
+        # sequence proven to have merged into this header field.
+        if not re.search(rb"(?:^|\r?\n)--" + re.escape(token) + rb"--[ \t]*(?:\r?\n|$)", data):
+            continue
+        merged_candidates.append((field.value_offset + marker_index, token))
+    if len(merged_candidates) != 1:
+        return None
+    marker_offset, token = merged_candidates[0]
+    separator = structure.headers[-1].end_offset
+    if data[separator : separator + 2] == b"\r\n":
+        separator_length = 2
+    elif data[separator : separator + 1] in {b"\r", b"\n"}:
+        separator_length = 1
+    else:
+        return None
+    plan = _plan(
+        "eml.merge_premature_separator_and_boundary",
+        [
+            PatchOp(
+                PatchOpKind.REPLACE,
+                separator,
+                separator_length,
+                b"MIME-Version: 1.0\r\n",
+                "replace the premature separator with MIME-Version proven by downstream MIME fields",
+            ),
+            PatchOp(
+                PatchOpKind.INSERT,
+                marker_offset,
+                0,
+                b"\r\n\r\n",
+                "separate the declared multipart boundary from its first delimiter",
+            ),
+        ],
+        (
+            "a bounded transport-header run follows the premature separator",
+            "one repeated boundary token is declared immediately before its first delimiter",
+        ),
+        len(data),
+    )
+    return _reparsed_valid_plan(data, structure, plan)
 
 
 def _marker_counts(data: bytes) -> dict[bytes, tuple[int, int]]:
@@ -884,7 +972,12 @@ def _reparsed_valid_plan(
     repaired_analysis = analyze_eml_bytes(repaired)
     analysis_improved = len(repaired_analysis.warnings) < len(source_analysis.warnings)
     exact_rewrap_tie = (
-        plan.name in {"eml.rewrap_unbounded_parts", "eml.rewrap_unlabelled_base64_parts"}
+        plan.name
+        in {
+            "eml.rewrap_unbounded_parts",
+            "eml.rewrap_unlabelled_base64_parts",
+            "eml.rewrap_recovered_text_for_display",
+        }
         and repaired_issue_count == source_issue_count
     )
     if repaired_issue_count >= source_issue_count and not analysis_improved and not exact_rewrap_tie:
@@ -1230,6 +1323,114 @@ def _rewrap_unbounded_parts_plan(data: bytes, structure: EmlStructure) -> PatchP
     )
 
 
+def _displayable_recovered_text_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
+    """Wrap source-derived recovered text when a damaged inner MIME preamble became body bytes."""
+    root = structure.parts[0]
+    names = {field.name.lower() for field in root.headers}
+    body = data[root.body_offset : root.body_end_offset]
+    if (
+        b"content-type" in names
+        or b"content-transfer-encoding" in names
+        or b"mime-version" not in names
+        or structure.boundaries
+        or root.children
+    ):
+        return None
+    _, separator, encoded_body = body.partition(b"\r\n\r\n")
+    if not separator:
+        _, separator, encoded_body = body.partition(b"\n\n")
+    decoded = None
+    if separator:
+        encoded_lines = [line for line in encoded_body.splitlines() if line]
+        partial_base64_body = (
+            len(encoded_lines) >= 3
+            and sum(len(line) == 76 for line in encoded_lines) >= 3
+            and all(re.fullmatch(rb"[A-Za-z0-9+/]+={0,2}", line) is not None for line in encoded_lines)
+        )
+        # A torn Base64 tail is still recognizably Base64, but a permissive
+        # QP decoder would merely return its ASCII alphabet.  Leave this case
+        # to the source-range-aware partial Base64 extractor below.
+        encodings = (
+            (b"base64",)
+            if _coherent_base64(encoded_body)
+            else (() if partial_base64_body else (b"quoted-printable",))
+        )
+        for encoding in encodings:
+            candidate, warning = strict_transfer_decode(encoded_body, encoding)
+            if candidate is not None and warning is None:
+                decoded = candidate
+                break
+    if decoded is not None:
+        try:
+            decoded.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            # QP syntax can survive byte loss while its decoded UTF-8 cannot.
+            # Use independently verified UTF-8 segments instead of declaring
+            # corrupt bytes to be a UTF-8 MIME body.
+            decoded = None
+    if decoded is None:
+        artifacts = extract_eml_artifacts(data, structure)
+        if artifacts.images or not artifacts.text:
+            return None
+        try:
+            decoded = artifacts.text.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            return None
+    for _ in range(2):
+        if not _coherent_base64(decoded):
+            break
+        nested, warning = strict_transfer_decode(decoded, b"base64")
+        if nested is None or warning is not None:
+            break
+        try:
+            nested.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            break
+        decoded = nested
+    try:
+        decoded_text = decoded.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return None
+    extracted = extract_eml_artifacts(data, structure)
+    source_range = (root.body_offset, root.body_end_offset)
+    canonical_artifacts = RecoveredArtifacts(
+        decoded_text,
+        extracted.images,
+        extracted.warnings,
+        (source_range,),
+        (RecoveredText(decoded_text, (source_range,)),),
+    )
+    replacement = canonical_message(data, canonical_artifacts)
+    if replacement is None:
+        return None
+    attachment_assumptions = tuple(
+        f"attachment_sha256={sha256(image.data).hexdigest()}" for image in extracted.images
+    )
+    plan = _plan(
+        "eml.rewrap_recovered_text_for_display",
+        [
+            PatchOp(
+                PatchOpKind.REPLACE,
+                0,
+                len(data),
+                replacement,
+                "canonically repackage source-derived UTF-8 text and verified attachments for standards-safe display",
+            )
+        ],
+        (
+            "the source body begins with a malformed Content-Type preamble",
+            "the published UTF-8 text is strictly recovered from source-retained transfer data",
+            "the replacement Base64 is a reversible transport encoding of that recovered text",
+            *attachment_assumptions,
+        ),
+        len(data),
+    )
+    repaired = apply_patch_plan(data, plan)
+    if not validate_canonical_message(repaired, canonical_artifacts):
+        return None
+    return plan
+
+
 def generate_eml_plans(
     data: bytes,
     structure: EmlStructure,
@@ -1268,11 +1469,13 @@ def generate_eml_plans(
         candidate
         for candidate in (
             _premature_separator_and_merged_transfer_plan(data, structure),
+            _premature_separator_and_merged_boundary_plan(data, structure),
             _premature_separator_plan(data, structure),
             _restore_mime_version_plan(data, structure),
             _merged_transfer_body_plan(data, structure),
             _truncated_content_type_plan(data, structure),
             _near_plain_content_type_plan(data, structure),
+            _displayable_recovered_text_plan(data, structure),
             _rewrap_unbounded_parts_plan(data, structure),
         )
         if candidate is not None

@@ -45,6 +45,8 @@ class OptimizedHuffmanProof:
     clean_end: bool
     roundtrip_exact: bool
     fixed_point: bool
+    width: int | None = None
+    height: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

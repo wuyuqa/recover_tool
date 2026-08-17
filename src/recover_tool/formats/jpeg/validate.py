@@ -5,10 +5,49 @@ from io import BytesIO
 from pathlib import Path
 import warnings
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from recover_tool.core.model import PatchPlan, ValidationResult
+from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.jpeg.parse import parse_jpeg
+
+
+_COEFFICIENT_AUDIT_BYTE_LIMIT = 2 * 1024 * 1024
+_NON_UNIFORM_EXACT_PIXEL_LIMIT = 2_000_000
+
+
+def _should_audit_coefficients(source: bytes, recovery_plan: PatchPlan | None) -> bool:
+    """Keep coefficient recovery evidence mandatory for modified candidates."""
+    if len(source) <= _COEFFICIENT_AUDIT_BYTE_LIMIT:
+        return True
+    # The missing-segment planner has already proved these insertions by JPEG
+    # grammar, reparse, and a strict Pillow decode.  It never changes source
+    # entropy bytes; a second Python-level entropy decode of a multi-megabyte
+    # image adds runtime without improving that proof.
+    return recovery_plan is not None and recovery_plan.name not in {
+        "source_passthrough",
+        "jpeg.exact_marker_repair",
+        "jpeg.inferred_missing_segment_bytes_repair",
+    }
+
+
+def _non_uniformity(rgb: Image.Image) -> tuple[int, bool]:
+    """Return exact variance for small images and a C-level proof for large ones."""
+    pixel_count = rgb.width * rgb.height
+    first_pixel = rgb.getpixel((0, 0)) if pixel_count else None
+    if first_pixel is None:
+        return 0, True
+    if pixel_count <= _NON_UNIFORM_EXACT_PIXEL_LIMIT:
+        pixel_data = (
+            rgb.get_flattened_data()
+            if hasattr(rgb, "get_flattened_data")
+            else rgb.getdata()
+        )
+        pixels = iter(pixel_data)
+        next(pixels, None)
+        return sum(pixel != first_pixel for pixel in pixels), True
+    uniform = Image.new("RGB", rgb.size, first_pixel)
+    return (1 if ImageChops.difference(rgb, uniform).getbbox() else 0), False
 
 
 def _warning_messages(
@@ -90,7 +129,9 @@ def _plan_recovery_metrics(
 
 
 def _headerless_preview_metrics(plan: PatchPlan | None) -> dict[str, float] | None:
-    """Expose the bounded full-canvas fallback as a ranking signal."""
+    """Expose source-row and preview canvases as distinct ranking signals."""
+    if plan is not None and plan.name == "jpeg.prior_header_geometry_prefix_recovery":
+        return {"coordinate_preserving_prior_geometry": 1.0}
     if plan is None or plan.name != "jpeg.headerless_resized_preview":
         return None
     order = 0
@@ -106,6 +147,88 @@ def _headerless_preview_metrics(plan: PatchPlan | None) -> dict[str, float] | No
         "headerless_full_canvas": 1.0,
         "headerless_preview_order": 1.0 / (1.0 + order),
     }
+
+
+def _source_relative_entropy_metrics(
+    plan: PatchPlan | None,
+    final_bytes: bytes,
+    damaged_source: bytes | None,
+) -> dict[str, float | int] | None:
+    if plan is None or damaged_source is None:
+        return None
+    values: dict[str, int] = {}
+    output_digest: str | None = None
+    source_digest: str | None = None
+    for assumption in plan.assumptions:
+        key, separator, raw_value = assumption.partition("=")
+        if not separator:
+            continue
+        if key in {
+            "source_entropy_bytes",
+            "preserved_entropy_bytes",
+            "full_stream_verified",
+            "roundtrip_exact",
+            "optimal_table_fixed_point",
+        }:
+            try:
+                values[key] = int(raw_value)
+            except ValueError:
+                return None
+        elif key == "output_sha256":
+            if output_digest is not None:
+                return None
+            output_digest = raw_value
+        elif key == "source_sha256":
+            if source_digest is not None:
+                return None
+            source_digest = raw_value
+    source_bytes = values.get("source_entropy_bytes")
+    preserved_bytes = values.get("preserved_entropy_bytes")
+    if (
+        source_bytes is None
+        or preserved_bytes is None
+        or source_bytes <= 0
+        or not 0 <= preserved_bytes <= source_bytes
+        or output_digest != sha256(final_bytes).hexdigest()
+        or source_digest is not None
+        and source_digest != sha256(damaged_source).hexdigest()
+    ):
+        return None
+    try:
+        if apply_patch_plan(damaged_source, plan) != final_bytes:
+            return None
+    except ValueError:
+        return None
+    full_stream = values.get("full_stream_verified", 0)
+    if full_stream:
+        if (
+            full_stream != 1
+            or preserved_bytes != source_bytes
+            or values.get("roundtrip_exact") != 1
+            or values.get("optimal_table_fixed_point") != 1
+        ):
+            return None
+    coverage = preserved_bytes / source_bytes
+    return {
+        "source_entropy_bytes": source_bytes,
+        "preserved_entropy_bytes": preserved_bytes,
+        "entropy_preservation": coverage,
+        "coefficient_coverage": coverage,
+        "full_stream_verified": full_stream,
+    }
+
+
+def _validated_content_yield(loadable: bool, metrics: dict[str, float | int | str | bool]) -> float:
+    if not loadable:
+        return 0.0
+    if metrics.get("unverified_source_relative_metrics") is True:
+        return 0.0
+    if "source_entropy_bytes" in metrics:
+        return min(
+            float(metrics.get("entropy_preservation", 0.0)),
+            float(metrics.get("coefficient_coverage", 0.0)),
+        )
+    return 1.0
 
 
 def _progressive_prefix_metrics(
@@ -202,7 +325,12 @@ def _coefficient_metrics(source: bytes) -> dict[str, float | int] | None:
     return metrics
 
 
-def validate_jpeg(path: Path, *, recovery_plan: PatchPlan | None = None) -> ValidationResult:
+def validate_jpeg(
+    path: Path,
+    *,
+    recovery_plan: PatchPlan | None = None,
+    damaged_source: bytes | None = None,
+) -> ValidationResult:
     """Strictly validate a JPEG with Pillow without accepting truncated images."""
     metrics: dict[str, float | int | str | bool] = {
         "width": 0,
@@ -217,9 +345,13 @@ def validate_jpeg(path: Path, *, recovery_plan: PatchPlan | None = None) -> Vali
         try:
             source = path.read_bytes()
             metrics["scan_count"] = len(parse_jpeg(source).scans)
-            coefficient_metrics = _coefficient_metrics(source)
-            if coefficient_metrics is not None:
-                metrics.update(coefficient_metrics)
+            coefficient_metrics = None
+            if _should_audit_coefficients(source, recovery_plan):
+                coefficient_metrics = _coefficient_metrics(source)
+                if coefficient_metrics is not None:
+                    metrics.update(coefficient_metrics)
+            else:
+                metrics["coefficient_audit_skipped"] = True
             with Image.open(path) as image:
                 image.verify()
             with Image.open(path) as image:
@@ -227,18 +359,7 @@ def validate_jpeg(path: Path, *, recovery_plan: PatchPlan | None = None) -> Vali
                 rgb = image.convert("RGB")
                 width, height = rgb.size
                 decoded_pixels = width * height
-                pixel_data = (
-                    rgb.get_flattened_data()
-                    if hasattr(rgb, "get_flattened_data")
-                    else rgb.getdata()
-                )
-                pixels = iter(pixel_data)
-                first_pixel = next(pixels, None)
-                non_uniform_pixels = (
-                    sum(pixel != first_pixel for pixel in pixels)
-                    if first_pixel is not None
-                    else 0
-                )
+                non_uniform_pixels, non_uniform_pixels_exact = _non_uniformity(rgb)
         except Exception as failure:
             warning_messages = _warning_messages(captured, failure)
             metrics["warning_count"] = len(warning_messages)
@@ -250,6 +371,7 @@ def validate_jpeg(path: Path, *, recovery_plan: PatchPlan | None = None) -> Vali
         height=height,
         decoded_pixels=decoded_pixels,
         non_uniform_pixels=non_uniform_pixels,
+        non_uniform_pixels_exact=non_uniform_pixels_exact,
         warning_count=len(warning_messages),
     )
     plan_metrics = _plan_recovery_metrics(recovery_plan, coefficient_metrics, source)
@@ -261,8 +383,18 @@ def validate_jpeg(path: Path, *, recovery_plan: PatchPlan | None = None) -> Vali
     preview_metrics = _headerless_preview_metrics(recovery_plan)
     if preview_metrics is not None:
         metrics.update(preview_metrics)
+    source_relative_metrics = _source_relative_entropy_metrics(
+        recovery_plan, source, damaged_source
+    )
+    if source_relative_metrics is not None:
+        metrics.update(source_relative_metrics)
+    elif recovery_plan is not None and any(
+        assumption.startswith(("source_entropy_bytes=", "preserved_entropy_bytes="))
+        for assumption in recovery_plan.assumptions
+    ):
+        metrics["unverified_source_relative_metrics"] = True
     loadable = width > 0 and height > 0
-    content_yield = 1.0 if loadable else 0.0
+    content_yield = _validated_content_yield(loadable, metrics)
     return ValidationResult(loadable, 1.0 if loadable else 0.0, content_yield, warning_messages, metrics)
 
 
@@ -270,6 +402,7 @@ def validate_jpeg_bytes(
     source: bytes,
     *,
     recovery_plan: PatchPlan | None = None,
+    damaged_source: bytes | None = None,
 ) -> ValidationResult:
     """Strictly validate in-memory JPEG bytes without publishing a temporary file."""
     metrics: dict[str, float | int | str | bool] = {
@@ -284,9 +417,13 @@ def validate_jpeg_bytes(
         warnings.simplefilter("always")
         try:
             metrics["scan_count"] = len(parse_jpeg(source).scans)
-            coefficient_metrics = _coefficient_metrics(source)
-            if coefficient_metrics is not None:
-                metrics.update(coefficient_metrics)
+            coefficient_metrics = None
+            if _should_audit_coefficients(source, recovery_plan):
+                coefficient_metrics = _coefficient_metrics(source)
+                if coefficient_metrics is not None:
+                    metrics.update(coefficient_metrics)
+            else:
+                metrics["coefficient_audit_skipped"] = True
             with Image.open(BytesIO(source)) as image:
                 image.verify()
             with Image.open(BytesIO(source)) as image:
@@ -294,18 +431,7 @@ def validate_jpeg_bytes(
                 rgb = image.convert("RGB")
                 width, height = rgb.size
                 decoded_pixels = width * height
-                pixel_data = (
-                    rgb.get_flattened_data()
-                    if hasattr(rgb, "get_flattened_data")
-                    else rgb.getdata()
-                )
-                pixels = iter(pixel_data)
-                first_pixel = next(pixels, None)
-                non_uniform_pixels = (
-                    sum(pixel != first_pixel for pixel in pixels)
-                    if first_pixel is not None
-                    else 0
-                )
+                non_uniform_pixels, non_uniform_pixels_exact = _non_uniformity(rgb)
         except Exception as failure:
             warning_messages = _warning_messages(captured, failure)
             metrics["warning_count"] = len(warning_messages)
@@ -317,6 +443,7 @@ def validate_jpeg_bytes(
         height=height,
         decoded_pixels=decoded_pixels,
         non_uniform_pixels=non_uniform_pixels,
+        non_uniform_pixels_exact=non_uniform_pixels_exact,
         warning_count=len(warning_messages),
     )
     plan_metrics = _plan_recovery_metrics(recovery_plan, coefficient_metrics, source)
@@ -328,5 +455,21 @@ def validate_jpeg_bytes(
     preview_metrics = _headerless_preview_metrics(recovery_plan)
     if preview_metrics is not None:
         metrics.update(preview_metrics)
+    source_relative_metrics = _source_relative_entropy_metrics(
+        recovery_plan, source, damaged_source
+    )
+    if source_relative_metrics is not None:
+        metrics.update(source_relative_metrics)
+    elif recovery_plan is not None and any(
+        assumption.startswith(("source_entropy_bytes=", "preserved_entropy_bytes="))
+        for assumption in recovery_plan.assumptions
+    ):
+        metrics["unverified_source_relative_metrics"] = True
     loadable = width > 0 and height > 0
-    return ValidationResult(loadable, 1.0 if loadable else 0.0, 1.0 if loadable else 0.0, warning_messages, metrics)
+    return ValidationResult(
+        loadable,
+        1.0 if loadable else 0.0,
+        _validated_content_yield(loadable, metrics),
+        warning_messages,
+        metrics,
+    )

@@ -354,8 +354,15 @@ def scan_baseline_entropy_mcus(
     frame: JpegFrame,
     scan: JpegScan,
     tables: Mapping[tuple[int, int], HuffmanTable],
+    *,
+    maximum_mcus: int | None = None,
 ) -> EntropyMcuScan:
     """Scan complete MCU boundaries; frame dimensions do not affect parsing."""
+    if (
+        maximum_mcus is not None
+        and (isinstance(maximum_mcus, bool) or not isinstance(maximum_mcus, int) or maximum_mcus <= 0)
+    ):
+        return EntropyMcuScan(0, False, 0)
     components = {component.component_id: component for component in frame.components}
     position = 0
     decoded_mcus = 0
@@ -381,6 +388,8 @@ def scan_baseline_entropy_mcus(
         padding = prepared.bits[position:]
         if len(padding) <= 7 and all(bit == "1" for bit in padding):
             return EntropyMcuScan(decoded_mcus, True, position)
+        if maximum_mcus is not None and decoded_mcus >= maximum_mcus:
+            return EntropyMcuScan(decoded_mcus, False, position)
     return EntropyMcuScan(decoded_mcus, position == len(prepared.bits), position)
 
 

@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from recover_tool.core.model import FileType, RecoveredArtifacts
+from recover_tool.core.patches import apply_patch_plan
 from recover_tool.formats.eml.extract import extract_eml_artifacts
 from recover_tool.formats.eml.parse import parse_eml
+from recover_tool.formats.eml.repair import generate_eml_plans
 from recover_tool.formats.jpeg.extract import extract_jpeg_artifacts
 from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
 from recover_tool.formats.pdf.extract import extract_pdf_artifacts
@@ -60,6 +62,30 @@ def _artifact_record(
     }
 
 
+def _artifact_records(artifacts: RecoveredArtifacts) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    if artifacts.text and artifacts.text_source_ranges:
+        records.append(
+            _artifact_record(
+                name="source.txt",
+                kind="text",
+                data=artifacts.text.encode("utf-8"),
+                source_ranges=artifacts.text_source_ranges,
+            )
+        )
+    for index, artifact in enumerate(artifacts.images, start=1):
+        if artifact.data and artifact.source_ranges and validate_jpeg_bytes(artifact.data).loadable:
+            records.append(
+                _artifact_record(
+                    name=f"source-{index}.jpg",
+                    kind="image",
+                    data=artifact.data,
+                    source_ranges=artifact.source_ranges,
+                )
+            )
+    return records
+
+
 def _source_artifact_records(data: bytes, file_type: FileType) -> list[dict[str, object]]:
     if file_type is FileType.JPEG:
         return [
@@ -83,27 +109,59 @@ def _source_artifact_records(data: bytes, file_type: FileType) -> list[dict[str,
     except (OSError, ValueError):
         return []
 
-    records: list[dict[str, object]] = []
-    if artifacts.text and artifacts.text_source_ranges:
-        records.append(
-            _artifact_record(
-                name="source.txt",
-                kind="text",
-                data=artifacts.text.encode("utf-8"),
-                source_ranges=artifacts.text_source_ranges,
-            )
+    return _artifact_records(artifacts)
+
+
+def _matches_audited_plan(plan: object, audited_plan: object) -> bool:
+    if not isinstance(audited_plan, Mapping):
+        return False
+    if getattr(plan, "name", None) != audited_plan.get("name"):
+        return False
+    audited_operations = audited_plan.get("operations")
+    operations = getattr(plan, "operations", ())
+    if not isinstance(audited_operations, list) or len(audited_operations) != len(operations):
+        return False
+    for operation, audited_operation in zip(operations, audited_operations):
+        if not isinstance(audited_operation, Mapping):
+            return False
+        if (
+            getattr(getattr(operation, "kind", None), "value", None) != audited_operation.get("kind")
+            or getattr(operation, "offset", None) != audited_operation.get("offset")
+            or getattr(operation, "delete_length", None) != audited_operation.get("delete_length")
+            or len(getattr(operation, "data", b"")) != audited_operation.get("data_length")
+            or _fingerprint(getattr(operation, "data", b"")) != audited_operation.get("data_sha256")
+        ):
+            return False
+    return True
+
+
+def _repaired_eml_source_artifact_records(
+    data: bytes,
+    audit: Mapping[str, object] | None,
+) -> list[dict[str, object]] | None:
+    """Re-extract source evidence after a fully audited virtual-header repair."""
+    if audit is None:
+        return None
+    selected = audit.get("selected")
+    if not isinstance(selected, Mapping):
+        return None
+    audited_plan = selected.get("plan")
+    if not isinstance(audited_plan, Mapping):
+        return None
+    name = audited_plan.get("name")
+    if not isinstance(name, str) or not name.startswith("eml.merge_premature_separator"):
+        return None
+    try:
+        structure = parse_eml(data)
+        plan = next(
+            candidate
+            for candidate in generate_eml_plans(data, structure)
+            if _matches_audited_plan(candidate, audited_plan)
         )
-    for index, artifact in enumerate(artifacts.images, start=1):
-        if artifact.data and artifact.source_ranges and validate_jpeg_bytes(artifact.data).loadable:
-            records.append(
-                _artifact_record(
-                    name=f"source-{index}.jpg",
-                    kind="image",
-                    data=artifact.data,
-                    source_ranges=artifact.source_ranges,
-                )
-            )
-    return records
+        repaired = apply_patch_plan(data, plan)
+        return _artifact_records(extract_eml_artifacts(repaired, parse_eml(repaired)))
+    except (OSError, StopIteration, ValueError):
+        return None
 
 
 def _read_audits(audit_dir: Path) -> dict[str, tuple[Mapping[str, object], ...]]:
@@ -323,8 +381,12 @@ def analyze_content_ceiling(
             continue
         detection, _ = _detect(source)
         file_type = detection.selected or FileType.UNKNOWN
-        source_artifacts = _source_artifact_records(source, file_type)
         audit = _matching_audit(audits.get(source_path.name, ()), _fingerprint(source))
+        source_artifacts = _source_artifact_records(source, file_type)
+        if file_type is FileType.EML:
+            repaired_source_artifacts = _repaired_eml_source_artifact_records(source, audit)
+            if repaired_source_artifacts is not None:
+                source_artifacts = repaired_source_artifacts
         published_artifacts = _published_artifact_records(audit, output_dir, file_type)
         outcome, reasons = _outcome(source_artifacts, published_artifacts, file_type, audit)
         entries.append(

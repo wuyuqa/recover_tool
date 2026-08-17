@@ -77,10 +77,38 @@ def test_compiler_uses_direct_jpeg_as_only_content_artifact(tmp_path: Path) -> N
     saved = load_workbook(workbook, read_only=False).active
     assert saved.title == "Sheet1"
     assert saved.column_dimensions["A"].width == 12.0
+    assert saved.column_dimensions["B"].width == 12.0
     assert saved.column_dimensions["C"].width == 18.0
     assert saved.column_dimensions["D"].width == 65.0
     assert tuple(next(saved.iter_rows(values_only=True))) == HEADERS
     assert tuple(next(saved.iter_rows(min_row=2, values_only=True))) == ("09", "JPG", "09.jpg", "09.jpg")
+
+
+def test_compiler_formats_multiline_content_like_the_competition_template(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    preview = tmp_path / "preview"
+    _write(outputs / "02_20.pdf", minimal_pdf())
+    _write(outputs / "02_20.txt", b"PDF text\n")
+    _write(outputs / "02_20-1.jpg", baseline_jpeg())
+    _write_audit(
+        audit,
+        "02_20",
+        "02_20.pdf",
+        [
+            {"kind": "text", "path": "02_20.txt"},
+            {"kind": "image", "path": "02_20-1.jpg"},
+        ],
+    )
+    _write_manifest(audit, {"source_name": "02_20", "classification": "target", "file_type": "pdf"})
+
+    compile_submission_preview(audit, outputs, preview, preview / "results.xlsx")
+
+    saved = load_workbook(preview / "results.xlsx", read_only=False).active
+    assert saved["D2"].alignment.wrap_text is True
+    assert saved["A2"].fill.fill_type == "solid"
+    assert saved["A2"].fill.fgColor.rgb == "00FFFF00"
+    assert saved.row_dimensions[2].height == 27.0
 
 
 def test_compiler_publishes_multiple_verified_jpeg_artifacts_without_a_main_file(tmp_path: Path) -> None:
@@ -181,6 +209,58 @@ def test_compiler_publishes_verified_eml_content_without_a_main_file(tmp_path: P
 
     assert result["rows"][0]["文件名"] == ""
     assert result["rows"][0]["恢复内容名"] == "80-1.jpg"
+
+
+@pytest.mark.parametrize(
+    "message",
+    (
+        b"From: sender@example.test\nTo: recipient@example.test\n\nHello\n",
+        b"From: sender@example.test\r\nBrokenHeader\r\n\r\nHello\r\n",
+        b"From: sender@example.test\r\nContent-Type: text/plain; charset=no-such-charset\r\n\r\nHello\r\n",
+    ),
+)
+def test_compiler_rejects_noncanonical_or_undecodable_eml(
+    tmp_path: Path, message: bytes
+) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    _write(outputs / "04_20.eml", message)
+    _write_audit(audit, "04_20", "04_20.eml")
+    _write_manifest(audit, {"source_name": "04_20", "classification": "target", "file_type": "eml"})
+
+    with pytest.raises(ValueError, match="invalid EML"):
+        compile_submission_preview(
+            audit,
+            outputs,
+            tmp_path / "preview",
+            tmp_path / "preview" / "results.xlsx",
+        )
+
+
+def test_compiler_rejects_eml_whose_visible_body_differs_from_text_artifact(tmp_path: Path) -> None:
+    audit = tmp_path / "audit"
+    outputs = tmp_path / "outputs"
+    _write(
+        outputs / "04_20.eml",
+        b"From: sender@example.test\r\nTo: recipient@example.test\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\nVisible body\r\n",
+    )
+    _write(outputs / "04_20.txt", b"Different body\n")
+    _write_audit(
+        audit,
+        "04_20",
+        "04_20.eml",
+        [{"kind": "text", "path": "04_20.txt"}],
+    )
+    _write_manifest(audit, {"source_name": "04_20", "classification": "target", "file_type": "eml"})
+
+    with pytest.raises(ValueError, match="EML body does not match text artifact"):
+        compile_submission_preview(
+            audit,
+            outputs,
+            tmp_path / "preview",
+            tmp_path / "preview" / "results.xlsx",
+        )
 
 
 @pytest.mark.parametrize("classification", ("target", "confusion"))

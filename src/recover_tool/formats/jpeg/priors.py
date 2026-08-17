@@ -287,14 +287,24 @@ def load_jpeg_prior_pack(path: Path) -> tuple[JpegPrior, ...]:
     return tuple(priors)
 
 
-def build_jpeg_prior_index(paths: tuple[Path, ...]) -> tuple[JpegPrior, ...]:
-    """Scan opt-in directories recursively; unreadable files are ignored."""
+def build_jpeg_prior_index(
+    paths: tuple[Path, ...],
+    *,
+    recursive: bool = True,
+) -> tuple[JpegPrior, ...]:
+    """Scan opt-in JPEG sources; unreadable files are ignored.
+
+    Batch-local learning uses only immediate input files so a submission
+    directory nested below its input cannot feed a previous repair back as a
+    structural prior.  Explicit user libraries retain recursive discovery.
+    """
     priors: list[JpegPrior] = []
     seen: set[bytes] = set()
     for root in paths:
         if not root.is_dir():
             continue
-        for path in root.rglob("*"):
+        entries = root.rglob("*") if recursive else root.iterdir()
+        for path in entries:
             if not path.is_file() or not _is_jpeg_candidate(path):
                 continue
             try:
@@ -321,7 +331,14 @@ def _huffman_signatures(structure: JpegStructure) -> dict[tuple[int, int], tuple
     """Return every valid DHT definition visible before a headerless entropy stream."""
     signatures: dict[tuple[int, int], tuple[tuple[int, ...], tuple[int, ...]]] = {}
     for segment in structure.huffman_segments:
-        for table in parse_huffman_tables(segment.payload):
+        try:
+            tables = parse_huffman_tables(segment.payload)
+        except ValueError:
+            # A corrupted declared segment length can make entropy bytes look
+            # like a DHT.  It is not usable prior evidence, but it also must
+            # not prevent grammar-verified structural recovery later on.
+            continue
+        for table in tables:
             signatures[(table.table_class, table.table_id)] = table.counts, table.symbols
     return signatures
 

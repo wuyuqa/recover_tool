@@ -8,6 +8,7 @@ import re
 import shutil
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from importlib.resources import as_file, files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -84,21 +85,20 @@ _WINDOWS_RESERVED = {
 }
 _STEM_LIMIT = 80
 _PROCESS_CLEANUP_SECONDS = 0.25
-_ZERO_BUDGET_AUDIT_GRACE_SECONDS = 1.0
+_BUNDLED_JPEG_PRIOR_PACK = "default-jpeg-structural-priors.json"
 
 
 @dataclass(frozen=True, slots=True)
 class RecoveryConfig:
-    # Deep entropy recovery may legitimately take longer than a minute.  Keep
-    # a finite operational safeguard, but do not make the default truncate a
-    # valid high-content candidate before it can be ranked and published.
-    per_file_seconds: float = 300.0
+    # Competition recovery has no wall-clock budget: zero maps to an infinite
+    # deadline, while callers may still set a finite operational limit.
+    per_file_seconds: float = 0.0
     max_bytes: int = 256 * 1024 * 1024
-    # Keep a broad validated candidate pool; format-specific generators still
-    # enforce their own bounded search and every candidate is independently validated.
-    max_candidates: int = 32
+    # Structural prior matching needs a broad pool before source-entropy
+    # validation can distinguish viable JPEG topologies.
+    max_candidates: int = 1024
     workers: int = min(os.cpu_count() or 1, 4)
-    batch_seconds: float = 6600.0
+    batch_seconds: float = 0.0
     threshold_config: ThresholdConfig | None = None
     jpeg_prior_libraries: tuple[Path, ...] = ()
     jpeg_prior_packs: tuple[Path, ...] = ()
@@ -117,15 +117,45 @@ class RecoveryOutcome:
     artifact_paths: tuple[Path, ...] = ()
 
 
+def _deadline_from_seconds(started_at: float, seconds: float) -> float:
+    """Convert the public timeout convention into an absolute deadline."""
+    return float("inf") if seconds <= 0.0 else started_at + seconds
+
+
 def _load_configured_jpeg_priors(config: RecoveryConfig) -> tuple[JpegPrior, ...]:
-    """Load only explicitly configured offline sources, once before workers start."""
-    priors = list(build_jpeg_prior_index(config.jpeg_prior_libraries))
+    """Load bundled and explicitly configured offline sources once before workers start."""
+    resource = files("recover_tool.resources").joinpath(_BUNDLED_JPEG_PRIOR_PACK)
+    with as_file(resource) as bundled_pack:
+        priors = list(load_jpeg_prior_pack(bundled_pack))
+    priors.extend(build_jpeg_prior_index(config.jpeg_prior_libraries))
     for pack in config.jpeg_prior_packs:
         priors.extend(load_jpeg_prior_pack(pack))
     unique: dict[tuple[str, bytes], JpegPrior] = {}
     for prior in priors:
         key = (prior.record_id, prior.header)
         unique.setdefault(key, prior)
+    return tuple(unique.values())
+
+
+def _batch_local_jpeg_priors(source_root: Path) -> tuple[JpegPrior, ...]:
+    """Index complete peer JPEG headers without carrying peer image payloads."""
+    indexed = build_jpeg_prior_index((Path(source_root),), recursive=False)
+    return tuple(
+        replace(
+            prior,
+            data=None,
+            source_name="batch-local complete JPEG headers",
+        )
+        for prior in indexed
+    )
+
+
+def _merge_jpeg_priors(*groups: tuple[JpegPrior, ...]) -> tuple[JpegPrior, ...]:
+    """Keep one deterministic structural record for every normalized header."""
+    unique: dict[bytes, JpegPrior] = {}
+    for group in groups:
+        for prior in group:
+            unique.setdefault(prior.header, prior)
     return tuple(unique.values())
 
 
@@ -623,6 +653,7 @@ class _PipelineAdapter(DiagnosticAdapter):
         self.max_candidates = max(0, max_candidates)
         self.jpeg_priors = jpeg_priors
         self.source_validation: ValidationResult | None = None
+        self.source_data: bytes | None = None
         self.issues: tuple[DamageIssue, ...] = ()
         self.built: tuple[tuple[PatchPlan, bytes], ...] | None = None
         self.validations: dict[str, ValidationResult] = {}
@@ -637,6 +668,7 @@ class _PipelineAdapter(DiagnosticAdapter):
         return min(20.0, max(0.0, self.deadline - monotonic()))
 
     def validate_source(self, data: bytes) -> ValidationResult:
+        self.source_data = data
         if self.source_validation is None:
             result, warnings = _run_validator(self.source_path, self.validator_name, self._budget())
             self.warnings.extend(warnings)
@@ -646,6 +678,7 @@ class _PipelineAdapter(DiagnosticAdapter):
         return self.source_validation
 
     def build_candidates(self, data: bytes) -> tuple[tuple[PatchPlan, bytes], ...]:
+        self.source_data = data
         if self.built is not None:
             return self.built
         self.issues, plans = _diagnose_and_plan(
@@ -654,7 +687,17 @@ class _PipelineAdapter(DiagnosticAdapter):
         candidates: list[tuple[PatchPlan, bytes]] = []
         for plan in plans[: self.max_candidates]:
             try:
-                candidates.append((plan, apply_patch_plan(data, plan)))
+                candidate_data = apply_patch_plan(data, plan)
+                if self.file_type is FileType.JPEG and not any(
+                    assumption.startswith("output_sha256=")
+                    for assumption in plan.assumptions
+                ):
+                    plan = replace(
+                        plan,
+                        assumptions=plan.assumptions
+                        + (f"output_sha256={sha256(candidate_data).hexdigest()}",),
+                    )
+                candidates.append((plan, candidate_data))
             except Exception as error:
                 self.warnings.append(f"candidate_build_error:{plan.name}:{type(error).__name__}")
         self.built = tuple(candidates)
@@ -700,7 +743,11 @@ class _PipelineAdapter(DiagnosticAdapter):
         if cached is not None:
             return cached
         if self.file_type is FileType.JPEG:
-            validation = validate_jpeg_bytes(candidate_data, recovery_plan=plan)
+            validation = validate_jpeg_bytes(
+                candidate_data,
+                recovery_plan=plan,
+                damaged_source=self.source_data,
+            )
         else:
             result, warnings = _run_validator(path, self.validator_name, self._budget())
             self.warnings.extend(warnings)
@@ -1112,9 +1159,38 @@ def _recover_one_impl(
         adapter = adapters[final_type]
         source_validation = adapter.validate_source(artifact.data)
         source_validations[final_type] = source_validation
-        built = adapter.build_candidates(artifact.data)
-        if not built and source_validation.loadable:
-            built = ((PatchPlan("source_passthrough", (), (), 0.0, 1.0), artifact.data),)
+        if final_type is FileType.EML and source_validation.loadable:
+            # A permissive mail parser can load a message whose first body
+            # lines are actually transport/MIME headers after a premature
+            # separator.  Prefer only evidence-backed EML repairs when that
+            # condition generates a strictly reparsed candidate.
+            eml_repairs = adapter.build_candidates(artifact.data)
+            built = eml_repairs or ((PatchPlan("source_passthrough", (), (), 0.0, 1.0), artifact.data),)
+        elif (
+            final_type is FileType.JPEG
+            and source_validation.loadable
+            and (
+                source_validation.warnings
+                or float(source_validation.metrics.get("discarded_mcus", 0.0)) > 0.0
+                or float(source_validation.metrics.get("entropy_preservation", 1.0)) < 1.0
+                or float(source_validation.metrics.get("issue_count", 0.0)) > 0.0
+            )
+        ):
+            # A truncated JPEG can still decode a visually plausible prefix.
+            # Keep that source candidate, but also evaluate coefficient-level
+            # repairs so verified MCU recovery is not discarded merely because
+            # a permissive decoder accepts the damaged source.
+            repaired = adapter.build_candidates(artifact.data)
+            built = (
+                (PatchPlan("source_passthrough", (), (), 0.0, 1.0), artifact.data),
+                *repaired,
+            )
+        else:
+            built = (
+                ((PatchPlan("source_passthrough", (), (), 0.0, 1.0), artifact.data),)
+                if source_validation.loadable
+                else adapter.build_candidates(artifact.data)
+            )
         materialized: list[CandidateResult] = []
         for index, (plan, candidate_data) in enumerate(built[: max(0, config.max_candidates)]):
             if monotonic() >= deadline:
@@ -1435,17 +1511,13 @@ def _latest_audit_json(
 
 
 def recover_one(path: Path, output_dir: Path, config: RecoveryConfig) -> RecoveryOutcome:
-    if (config.jpeg_prior_libraries or config.jpeg_prior_packs) and not config.jpeg_priors:
+    if not config.jpeg_priors:
         config = replace(config, jpeg_priors=_load_configured_jpeg_priors(config))
     source = Path(path)
     started_at = monotonic()
     destinations = _reserve_destinations((source,), Path(output_dir), Path(output_dir))[source]
-    deadline = started_at + max(0.0, config.per_file_seconds)
-    outer_deadline = (
-        deadline
-        if config.per_file_seconds > 0
-        else started_at + _ZERO_BUDGET_AUDIT_GRACE_SECONDS
-    )
+    deadline = _deadline_from_seconds(started_at, config.per_file_seconds)
+    outer_deadline = deadline
     context = multiprocessing.get_context("spawn")
     receiving, sending = context.Pipe(duplex=False)
     process = context.Process(
@@ -1545,16 +1617,17 @@ def _recover_batch(
     config: RecoveryConfig,
     audit_dir: Path | None = None,
 ) -> tuple[RecoveryOutcome, ...]:
-    if (config.jpeg_prior_libraries or config.jpeg_prior_packs) and not config.jpeg_priors:
-        config = replace(config, jpeg_priors=_load_configured_jpeg_priors(config))
     source_root = Path(input_dir)
+    configured_priors = config.jpeg_priors or _load_configured_jpeg_priors(config)
+    batch_priors = _batch_local_jpeg_priors(source_root)
+    config = replace(config, jpeg_priors=_merge_jpeg_priors(configured_priors, batch_priors))
     output_root = Path(output_dir)
     audit_root = Path(audit_dir) if audit_dir is not None else output_root
     paths = tuple(sorted((path for path in source_root.iterdir() if path.is_file()), key=lambda path: path.name))
     if not paths:
         return ()
     destinations = _reserve_destinations(paths, output_root, audit_root)
-    batch_deadline = monotonic() + max(0.0, config.batch_seconds)
+    batch_deadline = _deadline_from_seconds(monotonic(), config.batch_seconds)
     cpu_limit = min(os.cpu_count() or 1, 4)
     worker_limit = max(1, min(config.workers, cpu_limit, len(paths)))
     context = multiprocessing.get_context("spawn")
@@ -1652,7 +1725,7 @@ def _recover_batch(
             path = pending.pop(0)
             receiving, sending = context.Pipe(duplex=False)
             started_at = monotonic()
-            deadline = started_at + max(0.0, config.per_file_seconds)
+            deadline = _deadline_from_seconds(started_at, config.per_file_seconds)
             process = context.Process(
                 target=_batch_worker,
                 args=(str(path), destinations[path], config, deadline, sending),

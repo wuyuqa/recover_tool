@@ -33,6 +33,88 @@ def test_generic_mime_repairs_are_reparsed_and_improve_semantic_payload(source: 
     assert analyze_eml_bytes(repaired).readable
 
 
+def test_repair_rewraps_recovered_plain_text_when_top_level_mime_body_is_garbled(tmp_path: Path) -> None:
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Subject: sample\r\n"
+        b"MIME-Version: 1.0\r\n\r\n"
+        b"Content-Typ=\"utf-8\"\r\n\r\n"
+        b"=E6=82=A8=E5=A5=BD=EF=BC=8C=E4=B8=96=E7=95=8C=E3=80=82\r\n"
+    )
+
+    plans = generate_eml_plans(damaged, parse_eml(damaged))
+
+    assert plans
+    repaired = apply_patch_plan(damaged, plans[0])
+    message = BytesParser(policy=policy.default).parsebytes(repaired)
+    output = tmp_path / "displayable.eml"
+    output.write_bytes(repaired)
+
+    assert message.get_content_charset() == "utf-8"
+    assert message.get("Content-Transfer-Encoding") == "base64"
+    assert message.get_payload(decode=True) == "您好，世界。\r\n".encode()
+    assert validate_eml(output).loadable
+
+
+def test_repair_prefers_recovered_base64_text_over_qp_passthrough_when_padding_is_lost() -> None:
+    """A damaged Base64 tail must not make a client display its encoded alphabet."""
+    original = (b"Recovered message content.\r\n" * 40)
+    lines = [
+        base64.b64encode(original)[offset : offset + 76]
+        for offset in range(0, len(base64.b64encode(original)), 76)
+    ]
+    lines[3] = lines[3][:-6]
+    wrapped = b"\r\n".join(lines)
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"MIME-Version: 1.0\r\n\r\n"
+        b"Content-Typ=\"utf-8\"\r\n\r\n"
+        + wrapped
+        + b"\r\n"
+    )
+
+    plan = next(
+        plan
+        for plan in generate_eml_plans(damaged, parse_eml(damaged))
+        if plan.name == "eml.rewrap_recovered_text_for_display"
+    )
+    message = BytesParser(policy=policy.default).parsebytes(apply_patch_plan(damaged, plan))
+
+    assert message.get_content_type() == "text/plain"
+    assert message.get_payload(decode=True).startswith(b"Recovered message content.\r\n")
+    assert not message.get_payload(decode=True).lstrip().startswith(b"UmVjb3ZlcmVk")
+
+
+def test_repair_drops_only_the_torn_qp_utf8_region_before_mime_rewrapping() -> None:
+    """A syntactically valid but byte-corrupt QP record must not reach a UTF-8 client."""
+    import quopri
+
+    original = bytes.fromhex("e6b082e5a5bd") * 160
+    encoded = quopri.encodestring(original, quotetabs=True, header=False)
+    corruption = encoded.find(b"=E5", 300)
+    assert corruption > 0
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"MIME-Version: 1.0\r\n\r\n"
+        b"Content-Typ=\"utf-8\"\r\n\r\n"
+        + encoded[:corruption]
+        + b"5"
+        + encoded[corruption + 3 :]
+    )
+
+    plan = next(
+        plan
+        for plan in generate_eml_plans(damaged, parse_eml(damaged))
+        if plan.name == "eml.rewrap_recovered_text_for_display"
+    )
+    message = BytesParser(policy=policy.default).parsebytes(apply_patch_plan(damaged, plan))
+    decoded = message.get_payload(decode=True)
+
+    assert decoded is not None
+    assert decoded.decode("utf-8", "strict")
+    assert len(decoded) >= 500
+
+
 def test_multipart_rewrap_uses_source_derived_new_boundary_and_never_guesses_payload() -> None:
     source = (
         b"Content-Transfer-Encoding: base64\r\n\r\nQUJDRA==\r\n\r\n"
@@ -271,6 +353,36 @@ def test_repeated_delimiters_reconstruct_missing_multipart_content_type():
     assert repaired.count(b"QUJDRA==") == 1
 
 
+def test_premature_separator_and_merged_first_boundary_are_repaired_together(tmp_path: Path):
+    """Retain a multipart message when two adjacent header separators were lost."""
+    source = (
+        b"From: sender@example.test\r\n"
+        b"To: recipient@example.test\r\n"
+        b"Date: Tue, 01 Jan 2024 00:00:00 +0000\r\n"
+        b"Message-ID: <example@test>\r\n"
+        b"\r\n"
+        b"Received: from relay.example.test\r\n"
+        b"Content-Type: multipart/mixed; boundary=\"outer\"--outer\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        b"retained body\r\n"
+        b"--outer--\r\n"
+    )
+
+    plan = next(
+        plan
+        for plan in generate_eml_plans(source, parse_eml(source))
+        if plan.name == "eml.merge_premature_separator_and_boundary"
+    )
+    repaired = apply_patch_plan(source, plan)
+    output = tmp_path / "repaired.eml"
+    output.write_bytes(repaired)
+
+    assert b"MIME-Version: 1.0\r\nReceived:" in repaired
+    assert b"boundary=\"outer\"\r\n\r\n--outer\r\n" in repaired
+    assert repaired.count(b"retained body") == 1
+    assert validate_eml(output).loadable is True
+
+
 def test_coherent_unlabelled_base64_is_declared_without_changing_body_bytes():
     source = b"From: sender@example.test\r\nSubject: sample\r\n\r\nQUJDRA==\r\n"
 
@@ -486,6 +598,22 @@ def test_diagnosis_locates_a_header_run_after_a_premature_separator():
 
     assert issue.precision.value == "bounded"
     assert issue.offset <= damaged.index(b"Received:") <= issue.end_offset
+
+
+def test_diagnosis_finds_an_early_header_run_before_a_large_body():
+    damaged = (
+        b"From: sender@example.test\r\n"
+        b"Message-ID: <example@test>\r\n"
+        b"\r\n"
+        b"Received: from relay.example.test\r\n"
+        b"X-Trace: relay evidence\r\n"
+        b"\r\n"
+        + b"retained body\r\n" * 9_000
+    )
+
+    issues = diagnose_eml(damaged, parse_eml(damaged))
+
+    assert any(item.category == "eml.header_run_after_separator" for item in issues)
 
 
 def test_diagnosis_reports_the_bounded_body_range_for_invalid_declared_transfer():

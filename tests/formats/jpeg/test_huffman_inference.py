@@ -93,6 +93,32 @@ def test_baseline_entropy_mcu_scan_is_independent_of_canvas_dimensions() -> None
     assert original == resized
     assert original.decoded_mcus == 2
     assert original.clean_end
+
+
+def test_baseline_entropy_mcu_scan_stops_at_an_explicit_candidate_screening_cap() -> None:
+    """A broad DHT search must not fully decode every otherwise plausible table."""
+    clean = baseline_jpeg(size=(64, 16), color=(31, 97, 151))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    tables = {
+        (table.table_class, table.table_id): table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+    }
+    prepared = prepare_entropy_bits(clean[scan.entropy_start : scan.entropy_end])
+    assert prepared is not None
+
+    screened = scan_baseline_entropy_mcus(
+        prepared,
+        structure.frames[0],
+        scan,
+        tables,
+        maximum_mcus=2,
+    )
+
+    assert screened.decoded_mcus == 2
+    assert not screened.clean_end
+    assert screened.consumed_bits > 0
 from recover_tool.formats.jpeg.repair import (
     _headerless_block_canvas,
     _headerless_canvas_preview,
@@ -912,6 +938,30 @@ def test_headerless_entropy_is_diagnosed_as_missing_topology() -> None:
     issue = next(item for item in issues if item.category == "jpeg.headerless_missing_topology")
     assert issue.precision.value == "bounded"
     assert "SOF0" in issue.evidence[0].detail
+
+
+def test_headerless_diagnostic_reports_missing_ac_without_discarding_surviving_dc() -> None:
+    clean = baseline_jpeg(size=(16, 16))
+    structure = parse_jpeg(clean)
+    scan = structure.scans[0]
+    dc_table = next(
+        table
+        for segment in structure.huffman_segments
+        for table in parse_huffman_tables(segment.payload)
+        if (table.table_class, table.table_id) == (0, 0)
+    )
+    payload = bytes((0x00,)) + bytes(dc_table.counts) + bytes(dc_table.symbols)
+    dht = b"\xff\xc4" + (len(payload) + 2).to_bytes(2, "big") + payload
+    damaged = clean[: structure.frames[0].offset] + dht + clean[scan.entropy_start : scan.entropy_end] + b"\xff\xd9"
+
+    issue = next(
+        item
+        for item in diagnose_jpeg(damaged, parse_jpeg(damaged))
+        if item.category == "jpeg.headerless_missing_topology"
+    )
+
+    assert "surviving DC" in issue.evidence[0].detail
+    assert "AC Huffman" in issue.evidence[0].detail
 
 
 def test_dc_anchored_inference_records_inter_block_dc_variation() -> None:

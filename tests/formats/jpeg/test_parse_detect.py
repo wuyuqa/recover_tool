@@ -32,6 +32,29 @@ def _sos_payload(component_id: int = 1, ss: int = 0, se: int = 63, approximation
     return bytes([1, component_id, 0, ss, se, approximation])
 
 
+def _deleted_length_field_jpeg() -> bytes:
+    """Delete four length fields while preserving every JPEG payload byte."""
+    source = baseline_jpeg(size=(64, 48), color=(10, 20, 30))
+    structure = parse_jpeg(source)
+    relevant = [
+        segment
+        for segment in structure.segments
+        if segment.marker in {0xDB, 0xC4, 0xDA}
+    ]
+    selected = (relevant[0], relevant[1], relevant[-2], relevant[-1])
+    for segment in reversed(selected):
+        source = source[: segment.offset + 2] + source[segment.offset + 4 :]
+    return source
+
+
+def test_deleted_length_fields_with_coherent_recovery_evidence_are_detected_as_jpeg():
+    evidence = detect_jpeg(_deleted_length_field_jpeg())
+
+    assert evidence.file_type is FileType.JPEG
+    assert evidence.score >= 0.70
+    assert any(item.code == "jpeg.deleted_length_fields_recovered" for item in evidence.evidence)
+
+
 def test_headerless_jpeg_is_detected_from_independent_segments():
     clean = baseline_jpeg(size=(16, 16), color=(10, 20, 30))
     damaged = clean[2:]
@@ -112,6 +135,34 @@ def test_single_jfif_word_does_not_identify_random_data():
     evidence = detect_jpeg(b"random JFIF\x00 text")
     assert evidence.score < 0.35
     assert not any(item.code == "jpeg.identifier_only" for item in evidence.conflicts)
+
+
+def test_ooxml_zip_with_embedded_jpegs_is_not_classified_as_one_jpeg() -> None:
+    """Embedded spreadsheet media must not override a valid OOXML container chain."""
+    image = baseline_jpeg(size=(16, 16), color=(10, 20, 30))
+
+    def local_entry(name: bytes, payload: bytes) -> bytes:
+        return (
+            b"PK\x03\x04"
+            + b"\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            + len(payload).to_bytes(4, "little")
+            + len(payload).to_bytes(4, "little")
+            + len(name).to_bytes(2, "little")
+            + b"\x00\x00"
+            + name
+            + payload
+        )
+
+    source = (
+        b"damaged-prefix"
+        + local_entry(b"xl/media/image1.jpeg", image)
+        + local_entry(b"xl/worksheets/sheet1.xml", b"<worksheet/>")
+    )
+
+    evidence = detect_jpeg(source)
+
+    assert evidence.score < 0.35
+    assert any(item.code == "jpeg.ooxml_zip_container" for item in evidence.conflicts)
 
 
 def test_parser_resynchronizes_after_impossible_segment_length():

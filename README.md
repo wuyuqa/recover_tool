@@ -1,142 +1,130 @@
-# RecoverTool 5.0 暂行正式版
+# RecoverTool 6.0
 
-RecoverTool 用于识别、修复并提取受损的 JPEG、PDF、EML 文件内容，面向新智砺剑竞赛初赛数据集。
+RecoverTool 用于识别、修复并提取受损 `JPEG`、`PDF` 和 `EML` 文件中的可验证内容。工具围绕竞赛的三项得分设计：正确识别类型、生成可由标准软件加载且有新增内容的修复文件、尽可能发布从源数据流中抢救出的文本和图片。
 
-工具的目标直接对应竞赛提交效果：尽可能正确识别文件类型；尽可能发布可打开且比受损源更完整的修复文件；尽可能提取有源数据证据的文本和图片内容。候选排序同时考虑格式可加载性、结构改善、源字节/熵/系数覆盖和 artifact 产出，避免只优化“能打开”而牺牲内容恢复。
+工具不修改输入文件，也不根据文件编号猜测缺失文本或像素。离线先验只提供 JPEG 表、帧和扫描结构候选；任何输出仍须由受损源自身的数据通过格式、熵流和内容证据验证。
 
-局部恢复只要有真实价值就会保留，但 audit 会准确记录其覆盖范围。工具不会把局部灰度图、短熵前缀或推测内容描述为完整恢复。
+当前版本：`6.0.0`。
 
-当前版本：`5.0.0`
+## 安装
 
-## 初赛现状
-
-当前最佳本地恢复结果的可核验统计：
-
-| 项目 | 结果 |
-| --- | ---: |
-| 输入文件 | `90` |
-| 真实目标 / 混淆文件 | `60 / 30` |
-| 已识别目标类型 | `60 / 60` |
-| 已发布主修复文件 | `52 / 60` |
-| 审计记录 | `90 / 90` |
-| 提取 artifact | `63` |
-
-尚未发布主修复文件的目标为 `03、09、26、50、69、70、79、80`。其中部分仍有可提交的文本或图片 artifact。困难 JPEG 会继续保存可验证的局部内容，但不会以完整彩色恢复文件的名义发布。
-
-## 环境准备
-
-项目要求 Python `3.11`。在项目根目录执行：
+要求 Python `3.11`。在项目根目录执行：
 
 ```powershell
 py -3.11 -m pip install -e .
 $env:PYTHONPATH = 'src'
+py -3.11 -m recover_tool.cli --version
 ```
 
-工具不会修改任何输入文件，所有结果都写入独立目录。
+预期版本输出：
+
+```text
+recover-tool 6.0.0
+```
+
+## 输入与输出
+
+输入可以是单个无扩展名受损文件，也可以是包含多个文件的目录。类型识别不依赖扩展名，而是检查底层格式证据。
+
+单文件修复目录可能包含：
+
+```text
+09_20.jpg                   # 通过 JPEG 验证的主修复文件
+09_20.pdf                   # 或通过 PDF 验证的主修复文件
+09_20.eml                   # 或通过 EML 验证的主修复文件
+09_20.txt                   # PDF/EML 中恢复的 UTF-8 文本
+09_20-1.jpg                 # 恢复出的第 1 个图片内容
+09_20-2.jpg                 # 其他图片内容
+09_20.audit.json            # 检测、候选、验证、排序和来源证据
+```
+
+没有主修复文件但存在 `.txt` 或 `-N.jpg` 时，表示源中仍有可验证内容，但证据不足以构造完整外层文件。批处理退出码 `1` 仅表示至少一个输入没有发布主文件；已恢复的内容和审计记录仍会保留。
 
 ## 常用命令
 
-### 1. 诊断单个文件
+### 诊断单个文件
 
 ```powershell
-$env:PYTHONPATH = 'src'
 py -3.11 -m recover_tool.cli inspect '.\初赛数据集\damaged\09_20'
 ```
 
-输出为一行 JSON，包含：
+输出 JSON 包含识别结果、证据、冲突和输入 SHA-256。
 
-- `selected`：识别出的类型。
-- `state`：识别状态，如 `confident`、`ambiguous`、`unknown_candidate`。
-- `scores`、`evidence`、`conflicts`：类型判断的本地证据。
-- `source_sha256`：输入文件哈希，用于审计。
-
-### 2. 修复单个文件
+### 修复单个文件
 
 ```powershell
-$env:PYTHONPATH = 'src'
 py -3.11 -m recover_tool.cli repair `
   '.\初赛数据集\damaged\09_20' `
-  --output '.artifacts\single-09' `
-  --timeout 0 `
-  --max-candidates 64
+  --output '.artifacts\single-09'
 ```
 
-参数：
+默认 `--timeout 0`，表示没有工具级时间限制；默认最多验证 `1024` 个候选。可用 `--max-candidates` 调整搜索规模，但困难 JPEG 建议保留默认值或增大。
 
-- `--output`：输出目录，必填。
-- `--timeout`：单文件的工具级时间上限（秒）；`0` 表示不设上限。
-- `--max-bytes`：允许读取的最大输入字节数。
-- `--max-candidates`：最多验证的候选数量。困难 JPEG 可增大该值，但完整熵验证可能耗时较长。
-
-输出目录通常包含：
-
-- `<输入文件名>.jpg`、`.pdf` 或 `.eml`：通过格式验证的主修复文件。
-- `<输入文件名>-1.jpg` 等：从 JPEG、EML 或 PDF 中恢复的图片 artifact。
-- `<输入文件名>.txt`：从 EML 或 PDF 中恢复的 UTF-8 文本 artifact。
-- `<输入文件名>.audit.json`：候选、验证、排序和最终选择的完整审计记录。
-
-### 3. 批量恢复初赛数据集
+### 批量修复
 
 ```powershell
-$env:PYTHONPATH = 'src'
 py -3.11 -m recover_tool.cli batch `
   '.\初赛数据集\damaged' `
-  --output '.artifacts\preliminary-5.0\recover' `
-  --audit '.artifacts\preliminary-5.0\audit' `
-  --workers 1 `
-  --timeout 0 `
-  --batch-seconds 0 `
-  --max-candidates 64 `
-  --jpeg-prior-pack '.artifacts\jpeg-structural-priors.json'
+  --output '.artifacts\recovertool-6.0-full\recover' `
+  --audit '.artifacts\recovertool-6.0-full\audit' `
+  --workers 1
 ```
 
-`--timeout 0` 和 `--batch-seconds 0` 表示不设置工具级时间上限，适合赛前离线长跑。退出码为 `1` 仅表示至少一个文件没有发布主修复文件；该文件的审计和可验证 artifact 仍会保留。
+默认 `--timeout 0`、`--batch-seconds 0`，均不设工具级时间上限。`--workers 1` 最便于复现；可根据机器资源提高并发数。
 
-### 4. 生成竞赛提交目录
-
-先生成目标/混淆清单，再将审计和恢复输出编译为竞赛格式：
+### 生成内容完整性报告
 
 ```powershell
-$env:PYTHONPATH = 'src'
 py -3.11 -m recover_tool.cli content-ceiling `
   '.\初赛数据集\damaged' `
-  --audit '.artifacts\preliminary-5.0\audit' `
-  --output '.artifacts\preliminary-5.0\recover' `
-  --report '.artifacts\preliminary-5.0\content-ceiling.json'
-
-py -3.11 -m recover_tool.cli compile-submission-preview `
-  --audit '.artifacts\preliminary-5.0\audit' `
-  --output '.artifacts\preliminary-5.0\recover' `
-  --manifest '.artifacts\preliminary-5.0\content-ceiling.json' `
-  --destination '.\初赛提交_5.0' `
-  --workbook '.\初赛提交_5.0\results.xlsx'
+  --audit '.artifacts\recovertool-6.0-full\audit' `
+  --output '.artifacts\recovertool-6.0-full\recover' `
+  --report '.artifacts\recovertool-6.0-content-ceiling.json'
 ```
 
-最终目录结构：
+`content-ceiling` 是源内证据完整性检查，不是官方评分器：
 
-```text
-初赛提交_5.0/
-  recover/
-    01.jpg
-    02.pdf
-    02.txt
-    02-1.jpg
-    ...
-  results.xlsx
-```
+- `at_ceiling`：当前能够严格解码并验证的源内内容均已发布。
+- `below_ceiling`：存在已验证但漏发的源内内容，提交前必须处理。
+- `blocked`：结构或数据缺失，无法继续证明更多真实内容。
 
-编译器会重新验证所有 JPG、PDF、EML 和 UTF-8 文本，并拒绝使用非空目标目录，避免旧文件混入提交。`results.xlsx` 严格使用官方模板的 `Sheet1` 工作表、列名和列宽：文件编号、类型判定、文件名、恢复内容名。混淆文件不会写入结果表。
+没有无损 reference 时，工具不能计算官方文本 LCS 或逐像素匹配率，也不会虚报官方内容还原分。
 
-## JPEG 离线结构先验
+### 编译竞赛提交目录
 
-困难 JPEG 可能缺少 SOF、SOS 或 DHT，但仍保留大部分熵流。RecoverTool 可以加载由完整 JPEG 样本提取的离线结构先验包，作为 DQT、DHT、SOF/SOS 和采样拓扑的候选来源。
-
-先验包只保存内容无关的结构信息，不保存图片像素、扫描熵数据、文件名或路径；运行时不联网。先验不能补写未知图像内容，最终候选仍必须使用受损文件自身的熵流，通过完整 MCU、clean end、无 synthetic MCU 的解码验证后才能发布。
-
-从经授权的完整 JPEG 目录构建先验包：
+目标目录必须不存在或为空：
 
 ```powershell
-$env:PYTHONPATH = 'src'
+py -3.11 -m recover_tool.cli compile-submission-preview `
+  --audit '.artifacts\recovertool-6.0-full\audit' `
+  --output '.artifacts\recovertool-6.0-full\recover' `
+  --manifest '.artifacts\recovertool-6.0-content-ceiling.json' `
+  --destination '.\初赛正式提交_6.0' `
+  --workbook '.\初赛正式提交_6.0\results.xlsx'
+```
+
+生成结构：
+
+```text
+初赛正式提交_6.0/
+  results.xlsx
+  recover/
+    03.pdf
+    03-1.jpg
+    04.eml
+    04.txt
+    ...
+```
+
+`results.xlsx` 使用 `Sheet1` 和四列：文件编号、类型判定、文件名、恢复内容名。多项恢复内容在第四列换行列出。编译器会重新验证 JPG、PDF、EML 和 UTF-8 文本，并拒绝非空目标目录，防止旧文件混入。
+
+## 离线 JPEG 结构先验
+
+安装包内置 `src/recover_tool/resources/default-jpeg-structural-priors.json`，修复和批处理默认加载，无需额外参数。先验包只保存量化表、Huffman 表、帧/扫描拓扑和采样方式，不保存图片像素、熵数据、文件名或路径。
+
+从获授权的完整 JPEG 目录构建额外先验包：
+
+```powershell
 py -3.11 -m recover_tool.cli build-jpeg-prior-pack '.\jpeg-library' `
   --output '.artifacts\jpeg-structural-priors.json' `
   --origin user_library `
@@ -144,58 +132,75 @@ py -3.11 -m recover_tool.cli build-jpeg-prior-pack '.\jpeg-library' `
   --source-name local-jpeg-library
 ```
 
-在修复时加载：
+修复时可追加额外先验，内置包仍会共同参与：
 
 ```powershell
 py -3.11 -m recover_tool.cli repair <damaged-file> --output <output-dir> `
   --jpeg-prior-pack '.artifacts\jpeg-structural-priors.json'
 ```
 
-也可以使用一个或多个完整 JPEG 目录作为直接结构候选来源：
+也可以通过 `--jpeg-prior-library <complete-jpeg-directory>` 直接追加一个或多个完整 JPEG 目录。结构先验只能扩大候选覆盖；只有目标熵流通过 MCU 边界、clean-end、重新编码一致性和无 synthetic MCU 验证时，候选才会被视为完整恢复。
 
-```powershell
-py -3.11 -m recover_tool.cli repair <damaged-file> --output <output-dir> `
-  --jpeg-prior-library <complete-jpeg-directory>
-```
+## 6.0 当前结果
 
-## 当前能力与限制
+`初赛正式提交_6.0` 来自 90 个初赛输入的完整扫描：
+
+| 项目 | 结果 |
+| --- | ---: |
+| 目标 / 混淆文件 | `60 / 30` |
+| PDF / JPG / EML | `20 / 20 / 20` |
+| `results.xlsx` 数据行 | `60` |
+| 已发布主修复文件 | `60` |
+| recover 中被表格引用的文件 | `156` |
+| `at_ceiling / below_ceiling / blocked` | `29 / 0 / 61` |
+
+类型结果中 `50` 为混淆文件，不进入提交；`62` 为 JPEG，提交为 `62.jpg`。20 个 EML 均通过严格 MIME/字符集解析并使用 CRLF；20 个 PDF 均通过严格解析且首页可渲染为非空页面。
+
+09、26、69、70 确认为 JPEG，但关键 Huffman 表缺失且没有匹配的完整固定点表组。6.0 会发布可加载、由源熵严格验证的局部图，并在 audit 中记录真实覆盖率，不把短图或局部熵前缀报告为完整内容。对应源熵字节覆盖率约为：
+
+| 编号 | 覆盖率 |
+| --- | ---: |
+| 09 | `0.013686%` |
+| 26 | `0.010498%` |
+| 69 | `0.198354%` |
+| 70 | `0.011682%` |
+
+这些文件可以获得可加载性价值，但其官方逐像素内容分只能由隐藏 reference 判定。工具不会用未经源数据证明的全图猜测替换这些输出。
+
+## 格式能力
 
 ### JPEG
 
-- 支持 SOI/EOI、DQT/DHT/SOF/SOS 拓扑诊断和多候选修复。
-- 支持 canonical DC/AC 表推断、跨 MCU 边界验证、系数覆盖排序和完整熵流验证。
-- 支持 DQT 归一化匹配、源可见 DHT 硬约束、联合编码器表优先搜索和轻量候选枚举。
-- 对缺少多张关键 Huffman 表的文件，完整彩色恢复需要足够的受损源熵流证据；无法证明时只发布可验证的局部结果和 artifact。
+- 诊断和修复 SOI/EOI、DQT、DHT、SOF、SOS、熵流及重启标记。
+- 支持 4:2:0 独立块熵约束、DHT 推断、IJG optimized-Huffman 固定点验证和结构先验搜索。
+- 候选排序使用可加载性、源熵/系数覆盖及重新编码证明，不以“能打开”代替内容正确。
 
 ### EML
 
-- 支持邮件正文、MIME 边界、Base64、Quoted-Printable 和附件提取。
-- MIME 边界或附件载荷本身缺失时，工具不会通过猜测补写未知附件内容。
+- 支持 MIME 边界、字符集、Base64、Quoted-Printable、分段正文和 JPEG 附件恢复。
+- 输出规范化为标准 CRLF；正文 artifact 与修复后邮件显示内容保持一致。
+- 不猜补源中不存在的附件 payload 或正文字符。
 
 ### PDF
 
-- 支持 PDF 结构、对象图、xref、页面树和流修复。
-- 支持恢复可解析文本和可验证的内嵌图片 artifact。
-
-## 约束
-
-- 不覆盖输入文件。
-- 不通过文件名、样本编号或人工答案生成修复内容。
-- 所有发布候选必须经过相应格式的加载或结构验证。
-- 可加载不等于内容完整；audit 中的内容范围和验证指标是判断恢复效果的依据。
+- 支持对象、xref、页面树、资源引用和 stream 修复。
+- 提取保守正文文本和经验证的嵌入 JPEG 图片。
+- 可打开不等于页面内容完整；需结合 audit 中的 artifact、警告和源范围判断。
 
 ## 项目结构
 
 ```text
 src/recover_tool/
-  cli.py                 # inspect / repair / batch / submission CLI
-  pipeline.py            # 识别、候选构建、验证、排序和发布
-  core/                  # 数据模型、补丁、审计和公共排序
-  detection/             # 类型识别与证据融合
-  formats/jpeg/          # JPEG 解析、熵解码、Huffman 推断和修复
-  formats/eml/           # MIME 解析、文本和附件恢复
-  formats/pdf/           # PDF 对象图、xref 和页面结构恢复
-  submission.py          # 竞赛提交目录与 results.xlsx 编译
-tests/                   # 单元和集成测试
-.artifacts/              # 本地运行报告与临时输出
+  cli.py                 # 命令行入口
+  pipeline.py            # 检测、候选、验证、排序和发布
+  core/                  # 数据模型、补丁、审计和文本选择
+  detection/             # 类型证据融合
+  formats/jpeg/          # JPEG 解析、熵解码和 Huffman 推断
+  formats/eml/           # MIME、正文和附件恢复
+  formats/pdf/           # PDF 对象、页面和 stream 修复
+  evaluation/            # 内容证据完整性报告
+  resources/             # 默认离线结构先验
+  submission.py          # 提交目录和 results.xlsx 编译
+tests/                   # 单元与集成测试
+.artifacts/              # 本地审计和临时验证结果，不提交
 ```

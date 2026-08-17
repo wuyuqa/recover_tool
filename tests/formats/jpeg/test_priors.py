@@ -16,6 +16,18 @@ from recover_tool.formats.jpeg.priors import (
 from tests.builders.jpeg import baseline_jpeg
 
 
+def test_malformed_surviving_huffman_payload_is_ignored_not_raised() -> None:
+    dqt = bytes([0]) + bytes(range(1, 65))
+    # Two one-bit canonical codes would use the reserved all-ones code.
+    malformed_dht = bytes([0]) + b"\x02" + b"\x00" * 15 + b"\x00\x01"
+    source = (
+        b"\xff\xdb" + (len(dqt) + 2).to_bytes(2, "big") + dqt
+        + b"\xff\xc4" + (len(malformed_dht) + 2).to_bytes(2, "big") + malformed_dht
+    )
+
+    assert composite_headerless_jpeg_priors(parse_jpeg(source), (), max_candidates=4) == ()
+
+
 def test_prior_index_matches_complete_jpeg_with_same_source_fingerprints(tmp_path: Path) -> None:
     complete = baseline_jpeg(size=(16, 16))
     library = tmp_path / "library"

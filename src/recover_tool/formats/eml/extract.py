@@ -19,6 +19,7 @@ _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _MAX_IMAGES = 16
 _MAX_BASE64_DAMAGED_LINE = 4096
 _MIN_VERIFIED_BASE64_PREFIX_BYTES = 512
+_MIN_VERIFIED_QP_SEGMENT_BYTES = 32
 _BASE64 = re.compile(rb"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$")
 _QUOTED_PRINTABLE_ESCAPE = re.compile(rb"=(?:[0-9A-Fa-f]{2}|\r\n|\n)")
 
@@ -46,6 +47,24 @@ def _is_text(part: MimePart) -> bool:
     return bool(part.content_type and part.content_type.split(b";", 1)[0].strip().lower().startswith(b"text/"))
 
 
+def _is_implicit_plain_text_root(
+    part: MimePart,
+    root: MimePart | None,
+    root_has_mime_version: bool,
+    decoded: bytes,
+) -> bool:
+    """Accept only a legacy non-MIME message body that is provably UTF-8 text."""
+    if part is not root or root_has_mime_version or part.content_type is not None or part.transfer_encoding is not None:
+        return False
+    if b"\x00" in decoded:
+        return False
+    try:
+        decoded.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def _charset(part: MimePart) -> str:
     if part.content_type is None:
         return "utf-8"
@@ -56,11 +75,33 @@ def _charset(part: MimePart) -> str:
     return "utf-8"
 
 
+def _decode_with_invalid_bytes_skipped(data: bytes, charset: str) -> tuple[str, bool]:
+    chunks: list[str] = []
+    cursor = 0
+    skipped = False
+    while cursor < len(data):
+        try:
+            chunks.append(data[cursor:].decode(charset, errors="strict"))
+            break
+        except UnicodeDecodeError as error:
+            if error.start:
+                chunks.append(data[cursor : cursor + error.start].decode(charset, errors="strict"))
+            advance = error.end if error.end > error.start else error.start + 1
+            cursor += advance
+            skipped = True
+    return "".join(chunks), skipped
+
+
 def _decode_text(data: bytes, charset: str) -> tuple[str, str | None]:
     try:
-        return data.decode(charset, errors="replace"), None
+        text, skipped = _decode_with_invalid_bytes_skipped(data, charset)
+        return text, "invalid_charset_bytes_skipped" if skipped else None
     except LookupError:
-        return data.decode("utf-8", errors="replace"), "unknown_charset_utf8_fallback"
+        text, skipped = _decode_with_invalid_bytes_skipped(data, "utf-8")
+        warning = "unknown_charset_utf8_fallback"
+        if skipped:
+            warning += ":invalid_bytes_skipped"
+        return text, warning
 
 
 def _strict_unlabelled_base64_text(raw: bytes) -> bytes | None:
@@ -138,6 +179,177 @@ def _strict_unlabelled_quoted_printable_text(raw: bytes) -> bytes | None:
     except UnicodeDecodeError:
         return None
     return decoded if b"\x00" not in decoded else None
+
+
+def _complete_quoted_printable_utf8(raw: bytes) -> tuple[bytes, int] | None:
+    """Decode one self-contained QP region, dropping one incomplete tail token if needed."""
+    # A torn UTF-8 character can leave up to three incomplete QP byte tokens
+    # at a verified interval boundary.  Trim only that bounded tail.
+    for end in range(len(raw), max(-1, len(raw) - 24), -1):
+        candidate = raw[:end]
+        if any(_QUOTED_PRINTABLE_ESCAPE.match(candidate, match.start()) is None for match in re.finditer(rb"=", candidate)):
+            continue
+        decoded = quopri.decodestring(candidate)
+        if b"\x00" in decoded:
+            continue
+        try:
+            text = decoded.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            continue
+        if len(decoded) >= _MIN_VERIFIED_QP_SEGMENT_BYTES and any(character.isalpha() for character in text):
+            return decoded, end
+    return None
+
+
+def _verified_quoted_printable_segments(raw: bytes) -> tuple[tuple[bytes, tuple[int, int], str], ...]:
+    """Recover every independently verifiable QP region around bad escapes."""
+    body_offset = 0
+    separator = re.search(rb"\r?\n\r?\n", raw)
+    if separator is not None and (
+        b":" in raw[: separator.start()] or raw[: separator.start()].lower().startswith(b"content-")
+    ):
+        body_offset = separator.end()
+        while raw[body_offset : body_offset + 2] == b"\r\n" or raw[body_offset : body_offset + 1] == b"\n":
+            body_offset += 2 if raw[body_offset : body_offset + 2] == b"\r\n" else 1
+        raw = raw[body_offset:]
+    if raw.count(b"=\r\n") + raw.count(b"=\n") < 3:
+        return ()
+    invalid_offsets = tuple(
+        match.start() for match in re.finditer(rb"=", raw) if _QUOTED_PRINTABLE_ESCAPE.match(raw, match.start()) is None
+    )
+    if not invalid_offsets:
+        decoded = _strict_unlabelled_quoted_printable_text(raw)
+        if decoded is not None:
+            return ((decoded, (body_offset, body_offset + len(raw)), "inferred_quoted_printable"),)
+        return _verified_quoted_printable_utf8_resync_segments(raw, body_offset)
+    segments: list[tuple[bytes, tuple[int, int], str]] = []
+    boundaries = (-1, *invalid_offsets, len(raw))
+    for index, (left, right) in enumerate(zip(boundaries, boundaries[1:])):
+        starts = (0,) if index == 0 else _qp_segment_starts(raw, left + 1, right)
+        recovered: tuple[bytes, int] | None = None
+        start = 0
+        for start in starts:
+            candidate = raw[start:right]
+            if candidate.count(b"=\r\n") + candidate.count(b"=\n") < 3:
+                continue
+            recovered = _complete_quoted_printable_utf8(candidate)
+            if recovered is not None:
+                break
+        if recovered is None:
+            continue
+        decoded, end = recovered
+        warning = (
+            "partial_quoted_printable_prefix"
+            if index == 0
+            else "partial_quoted_printable_suffix"
+            if index == len(boundaries) - 2
+            else "partial_quoted_printable_segment"
+        )
+        segments.append((decoded, (body_offset + start, body_offset + start + end), warning))
+    return tuple(segments)
+
+
+def _qp_segment_starts(raw: bytes, start: int, end: int) -> tuple[int, ...]:
+    """Return source-retained QP token and physical-line resynchronization points."""
+    starts: list[int] = []
+    for offset in range(start, end):
+        if raw[offset] == ord("="):
+            starts.append(offset)
+        elif offset > start and raw[offset - 1] in (10, 13):
+            starts.append(offset)
+    return tuple(starts)
+
+
+def _verified_quoted_printable_utf8_resync_segments(
+    raw: bytes, body_offset: int
+) -> tuple[tuple[bytes, tuple[int, int], str], ...]:
+    """Resynchronize around source bytes that are QP-shaped but break UTF-8."""
+    decoded = quopri.decodestring(raw)
+    try:
+        decoded.decode("utf-8", "strict")
+    except UnicodeDecodeError as error:
+        source_offsets = _quoted_printable_decoded_source_offsets(raw)
+        if error.start >= len(source_offsets):
+            return ()
+        error_source_offset = source_offsets[error.start]
+    else:
+        return ()
+    token_offsets = _qp_resync_offsets(raw, error_source_offset)
+    prefix: tuple[bytes, int] | None = None
+    for end in reversed(token_offsets):
+        candidate = raw[:end]
+        if candidate.count(b"=\r\n") + candidate.count(b"=\n") < 3:
+            continue
+        prefix = _complete_quoted_printable_utf8(candidate)
+        if prefix is not None:
+            break
+    if prefix is None:
+        return ()
+    prefix_data, prefix_end = prefix
+    suffix: tuple[bytes, int, int] | None = None
+    for start in token_offsets:
+        if start <= prefix_end:
+            continue
+        candidate = raw[start:]
+        if candidate.count(b"=\r\n") + candidate.count(b"=\n") < 3:
+            continue
+        recovered = _complete_quoted_printable_utf8(candidate)
+        if recovered is not None:
+            decoded, end = recovered
+            suffix = (decoded, start, end)
+            break
+    if suffix is None:
+        return ((prefix_data, (body_offset, body_offset + prefix_end), "partial_quoted_printable_prefix"),)
+    suffix_data, suffix_start, suffix_end = suffix
+    return (
+        (prefix_data, (body_offset, body_offset + prefix_end), "partial_quoted_printable_prefix"),
+        (
+            suffix_data,
+            (body_offset + suffix_start, body_offset + suffix_start + suffix_end),
+            "partial_quoted_printable_suffix",
+        ),
+    )
+
+
+def _quoted_printable_decoded_source_offsets(raw: bytes) -> tuple[int, ...]:
+    """Map every QP-decoded byte to the source byte that supplied it."""
+    offsets: list[int] = []
+    cursor = 0
+    while cursor < len(raw):
+        if raw[cursor] == ord("=") and raw[cursor + 1 : cursor + 3] == b"\r\n":
+            cursor += 3
+            continue
+        if raw[cursor] == ord("=") and raw[cursor + 1 : cursor + 2] == b"\n":
+            cursor += 2
+            continue
+        if raw[cursor] == ord("=") and _QUOTED_PRINTABLE_ESCAPE.match(raw, cursor) is not None:
+            offsets.append(cursor)
+            cursor += 3
+            continue
+        offsets.append(cursor)
+        cursor += 1
+    return tuple(offsets)
+
+
+def _qp_resync_offsets(raw: bytes, error_source_offset: int) -> tuple[int, ...]:
+    """Bound resynchronization probes near the first strict UTF-8 failure."""
+    lower = max(0, error_source_offset - 192)
+    upper = min(len(raw), error_source_offset + 192)
+    offsets = {match.start() for match in re.finditer(rb"=", raw[lower:upper])}
+    offsets = {lower + offset for offset in offsets}
+    for match in re.finditer(rb"\r?\n", raw[lower:upper]):
+        offsets.add(lower + match.end())
+    return tuple(sorted(offsets))
+
+
+def _verified_quoted_printable_suffix(raw: bytes) -> tuple[bytes, tuple[int, int]] | None:
+    """Find a complete QP body after a damaged, unparseable MIME header line."""
+    for separator in re.finditer(rb"\r?\n\r?\n", raw):
+        start = separator.end()
+        decoded = _strict_unlabelled_quoted_printable_text(raw[start:])
+        if decoded is not None:
+            return decoded, (start, len(raw))
+    return None
 
 
 def _verified_utf8_base64_prefix(raw: bytes) -> tuple[bytes, tuple[int, int]] | None:
@@ -451,6 +663,40 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
                     text_bytes += len(suffix_selected)
                     warnings.append("partial_base64_suffix")
                 continue
+            quoted_printable_segments = _verified_quoted_printable_segments(raw)
+            if quoted_printable_segments:
+                for decoded, (relative_start, relative_end), warning in quoted_printable_segments:
+                    if text_bytes >= _MAX_TEXT_BYTES:
+                        warnings.append("text_limit")
+                        break
+                    selected = decoded[: _MAX_TEXT_BYTES - text_bytes]
+                    text, _ = _decode_text(selected, "utf-8")
+                    source_range = (part.body_offset + relative_start, part.body_offset + relative_end)
+                    text_chunks.append(text)
+                    text_source_ranges.append(source_range)
+                    recovered_text_chunks.append(RecoveredText(text, (source_range,), (warning,)))
+                    text_bytes += len(selected)
+                    warnings.append(warning)
+                    if len(selected) < len(decoded):
+                        warnings.append("text_limit")
+                continue
+            quoted_printable = _verified_quoted_printable_suffix(raw)
+            if quoted_printable is not None:
+                decoded, (relative_start, relative_end) = quoted_printable
+                remaining = _MAX_TEXT_BYTES - text_bytes
+                selected = decoded[:remaining]
+                text, _ = _decode_text(selected, "utf-8")
+                source_range = (part.body_offset + relative_start, part.body_offset + relative_end)
+                text_chunks.append(text)
+                text_source_ranges.append(source_range)
+                recovered_text_chunks.append(
+                    RecoveredText(text, (source_range,), ("inferred_quoted_printable",))
+                )
+                text_bytes += len(selected)
+                warnings.append("inferred_quoted_printable")
+                if len(selected) < len(decoded):
+                    warnings.append("text_limit")
+                continue
             decoded = _strict_unlabelled_quoted_printable_text(raw)
             if decoded is not None:
                 remaining = _MAX_TEXT_BYTES - text_bytes
@@ -471,7 +717,7 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
         if decoded is None:
             warnings.append("skipped_uncertain_transfer" if decode_warning else "skipped_uncertain_part")
             continue
-        if _is_text(part):
+        if _is_text(part) or _is_implicit_plain_text_root(part, root, root_has_mime_version, decoded):
             remaining = _MAX_TEXT_BYTES - text_bytes
             if remaining <= 0:
                 warnings.append("text_limit")

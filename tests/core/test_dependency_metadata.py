@@ -84,3 +84,33 @@ def test_fatal_validator_warning_still_rejects_candidate(tmp_path: Path) -> None
     )
 
     assert rank_candidates(source, (bad,)) == ()
+
+
+def test_source_decoded_pixels_beat_lower_cost_prefix(tmp_path: Path) -> None:
+    source = ValidationResult(False, 0.0, 0.0, (), {})
+    short = CandidateResult(
+        PatchPlan("short-prefix", (), (), 1.0, 0.01),
+        tmp_path / "short.jpg",
+        ValidationResult(
+            True,
+            1.0,
+            1.0,
+            (),
+            {"decoded_mcus": 8, "decoded_pixels": 2_048, "synthetic_mcus": 0},
+        ),
+        0.0,
+    )
+    long = CandidateResult(
+        PatchPlan("long-prefix", (), (), 10.0, 0.01),
+        tmp_path / "long.jpg",
+        ValidationResult(
+            True,
+            1.0,
+            1.0,
+            (),
+            {"decoded_mcus": 65, "decoded_pixels": 16_640, "synthetic_mcus": 0},
+        ),
+        0.0,
+    )
+
+    assert rank_candidates(source, (short, long))[0].plan.name == "long-prefix"

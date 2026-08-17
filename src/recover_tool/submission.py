@@ -11,12 +11,15 @@ from pathlib import Path
 from typing import Mapping
 
 from openpyxl import Workbook
+from openpyxl.styles import Alignment, PatternFill
 from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
 
 _HEADERS = ("文件编号", "类型判定", "文件名", "恢复内容名")
+_TEMPLATE_INPUT_FILL = PatternFill(fill_type="solid", fgColor="FFFF00")
+_TEMPLATE_MULTILINE_ALIGNMENT = Alignment(wrap_text=True)
 _TYPE_DETAILS = {
     "jpeg": ("jpg", "JPG"),
     "jpg": ("jpg", "JPG"),
@@ -122,13 +125,43 @@ def _validate_pdf(path: Path) -> None:
         raise ValueError(f"invalid PDF: {path.name}") from error
 
 
-def _validate_eml(path: Path) -> None:
+def _validate_eml(path: Path):
     try:
-        message = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
-    except (OSError, ValueError, TypeError) as error:
+        raw = path.read_bytes()
+        non_crlf = raw.replace(b"\r\n", b"")
+        if b"\r" in non_crlf or b"\n" in non_crlf:
+            raise ValueError("bare CR or LF")
+        message = BytesParser(policy=policy.default).parsebytes(raw)
+        if message.defects or any(part.defects for part in message.walk()):
+            raise ValueError("parser defect")
+        for part in message.walk():
+            if part.get_content_maintype() == "text":
+                content = part.get_content()
+                if not isinstance(content, str) or "\ufffd" in content or "\x00" in content:
+                    raise ValueError("invalid decoded text")
+    except (OSError, LookupError, UnicodeError, ValueError, TypeError) as error:
         raise ValueError(f"invalid EML: {path.name}") from error
     if not list(message.keys()):
         raise ValueError(f"invalid EML: {path.name}")
+    return message
+
+
+def _normalized_text(value: str) -> str:
+    return value.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _validate_eml_text_artifact(eml_path: Path, text_path: Path) -> None:
+    message = _validate_eml(eml_path)
+    body = message.get_body(preferencelist=("plain",))
+    if body is None:
+        raise ValueError(f"EML body does not match text artifact: {eml_path.name}")
+    try:
+        visible = body.get_content()
+        extracted = text_path.read_text(encoding="utf-8")
+    except (OSError, LookupError, UnicodeError, ValueError, TypeError) as error:
+        raise ValueError(f"EML body does not match text artifact: {eml_path.name}") from error
+    if not isinstance(visible, str) or _normalized_text(visible) != _normalized_text(extracted):
+        raise ValueError(f"EML body does not match text artifact: {eml_path.name}")
 
 
 def _validate_main(path: Path, file_type: str) -> None:
@@ -215,6 +248,8 @@ def _planned_entry(
         if len(text_paths) > 1:
             raise ValueError(f"multiple text artifacts for source: {source_name}")
         if text_paths:
+            if extension == "eml" and main is not None:
+                _validate_eml_text_artifact(main, text_paths[0])
             text_name = _competition_name(identifier, "txt")
             copies.append((text_paths[0], text_name))
             content_names = [text_name]
@@ -312,10 +347,18 @@ def compile_submission_preview(
     sheet = Workbook().active
     sheet.title = "Sheet1"
     sheet.column_dimensions["A"].width = 12.0
+    sheet.column_dimensions["B"].width = 12.0
     sheet.column_dimensions["C"].width = 18.0
     sheet.column_dimensions["D"].width = 65.0
     sheet.append(_HEADERS)
     for row in rows:
         sheet.append(tuple(row[header] for header in _HEADERS))
+        row_number = sheet.max_row
+        for cell in sheet[row_number][:4]:
+            cell.fill = _TEMPLATE_INPUT_FILL
+        sheet.cell(row=row_number, column=4).alignment = _TEMPLATE_MULTILINE_ALIGNMENT
+        content_lines = max(1, str(row["恢复内容名"]).count("\n") + 1)
+        if content_lines > 1:
+            sheet.row_dimensions[row_number].height = 13.5 * content_lines
     sheet.parent.save(workbook_path)
     return {"rows": rows, "recover_dir": str(recover), "workbook": str(workbook_path)}

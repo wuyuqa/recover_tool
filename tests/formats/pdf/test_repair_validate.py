@@ -16,6 +16,7 @@ from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.repair import diagnose_pdf, generate_pdf_plans
 from recover_tool.formats.pdf.serialize import canonical_object_from_source, serialize_pdf
 from recover_tool.formats.pdf.validate import validate_pdf
+from tests.builders.jpeg import baseline_jpeg
 from tests.builders.pdf import minimal_pdf, two_page_pdf
 
 
@@ -453,6 +454,28 @@ def test_pdf_without_renderable_page_has_no_reconstruction_plan():
     source = b"%PDF-1.7\n1 0 obj << /Type /Catalog >>\nendobj\n%%EOF\n"
 
     assert generate_pdf_plans(source, parse_pdf(source)) == ()
+
+
+def test_complete_unlinked_jpeg_is_wrapped_in_a_renderable_pdf(tmp_path: Path) -> None:
+    jpeg = baseline_jpeg((12, 8))
+    source = (
+        b"%PDF-1.7\n"
+        b"7 0 obj << /Type /XObject /Subtype /Image /Width 12 /Height 8 "
+        b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length "
+        + str(len(jpeg)).encode("ascii")
+        + b" >>\nstream\n"
+        + jpeg
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+
+    plans = generate_pdf_plans(source, parse_pdf(source))
+
+    plan = next(plan for plan in plans if plan.name == "pdf.image_xobject_reconstruction")
+    output = tmp_path / "image-wrapper.pdf"
+    output.write_bytes(apply_patch_plan(source, plan))
+
+    assert jpeg in output.read_bytes()
+    assert validate_pdf(output).loadable is True
 
 
 def test_validator_captures_parser_repair_warnings_and_reduces_score(tmp_path: Path):

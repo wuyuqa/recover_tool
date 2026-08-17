@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "recover-tool"
-version = "5.0.0"
+version = "6.0.0"
 requires-python = "==3.11.*"
 dependencies = [
   "Pillow==12.3.0",
@@ -19,6 +19,9 @@ recover-tool = "recover_tool.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+recover_tool = ["resources/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -25,9 +25,48 @@ from tests.builders.jpeg import baseline_jpeg
 from tests.builders.pdf import minimal_pdf
 
 
-def test_default_recovery_budget_allows_deep_content_recovery() -> None:
+def test_default_recovery_budget_has_no_time_limit() -> None:
     """The normal CLI path must not cut off a valid long-running recovery."""
-    assert RecoveryConfig().per_file_seconds >= 300.0
+    assert RecoveryConfig().per_file_seconds == 0.0
+    assert RecoveryConfig().batch_seconds == 0.0
+    assert RecoveryConfig().max_candidates >= 1024
+
+
+def test_default_config_loads_bundled_content_free_jpeg_priors() -> None:
+    priors = pipeline._load_configured_jpeg_priors(RecoveryConfig())
+
+    assert priors
+    assert all(prior.data is None for prior in priors)
+    assert all(prior.pack_id for prior in priors)
+
+
+def test_bundled_jpeg_priors_include_the_verified_headerless_prefix_structure() -> None:
+    """Keep the default pack broad enough for headerless prefix recovery."""
+    priors = pipeline._load_configured_jpeg_priors(RecoveryConfig())
+
+    assert any(
+        prior.pack_id == "256bf4d1231d6b4fc02901443254a08929fcef1a7d2b99cb895a10903ddccffb"
+        and prior.record_id == "d3fda458a50ba48f4ee9f5a141c05368f0b7fd0501e39b567c4c37600f7846c0"
+        for prior in priors
+    )
+
+
+def test_batch_local_jpeg_priors_keep_only_complete_content_free_headers(tmp_path: Path) -> None:
+    """A batch may contribute decoder structure, but never donor image bytes."""
+    (tmp_path / "complete.jpg").write_bytes(baseline_jpeg(size=(32, 16), color=(31, 97, 151)))
+    (tmp_path / "incomplete.jpg").write_bytes(b"\xff\xd8\xff\xdb\x00\x04\x00\x01\xff\xd9")
+    nested = tmp_path / "previous-output"
+    nested.mkdir()
+    (nested / "ignored.jpg").write_bytes(baseline_jpeg(size=(16, 16), color=(77, 13, 211)))
+
+    priors = pipeline._batch_local_jpeg_priors(tmp_path)
+
+    assert len(priors) == 1
+    assert priors[0].data is None
+    assert priors[0].origin == "user_library"
+    assert priors[0].source_name == "batch-local complete JPEG headers"
+    assert priors[0].header.startswith(b"\xff\xd8")
+    assert b"\xff\xd9" not in priors[0].header
 
 
 def test_cli_accepts_repeatable_jpeg_prior_library(tmp_path: Path) -> None:
@@ -176,8 +215,8 @@ def test_cli_reports_formal_version(capsys: pytest.CaptureFixture[str]):
         main(["--version"])
 
     assert exit_info.value.code == 0
-    assert __version__ == "5.0.0"
-    assert capsys.readouterr().out.strip() == "recover-tool 5.0.0"
+    assert __version__ == "6.0.0"
+    assert capsys.readouterr().out.strip() == "recover-tool 6.0.0"
 
 
 def test_random_filename_does_not_change_detection_or_repair(tmp_path: Path):
@@ -279,6 +318,32 @@ def test_pipeline_merges_text_unlocked_by_selected_eml_repair_with_source_proven
     text_record = next(record for record in audit["artifacts"] if record["kind"] == "text")
     assert text_record["source_ranges"]
     assert any(b"Hello=20world" in source_bytes[start:end] for start, end in text_record["source_ranges"])
+
+
+def test_pipeline_repairs_a_loadable_eml_with_a_premature_separator(tmp_path: Path) -> None:
+    source = tmp_path / "mail"
+    body = b"Recovered body text.\r\n"
+    source_bytes = (
+        b"From: sender@example.test\r\n"
+        b"To: recipient@example.test\r\n"
+        b"Date: Wed, 1 Jan 2025 00:00:00 +0000\r\n"
+        b"Subject: Traditional message\r\n"
+        b"Message-ID: <example@test>\r\n\r\n"
+        b"Received: from relay.example.test by mailbox.example.test\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n"
+        b"Content-Transfer-Encoding: base64"
+        + base64.b64encode(body)
+        + b"\r\n"
+    )
+    source.write_bytes(source_bytes)
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+    audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+
+    assert audit["source_validations"]["EML"]["loadable"] is True
+    assert audit["selected"]["plan"]["name"] == "eml.merge_premature_separator_and_transfer_body"
+    text_path = next(path for path in outcome.artifact_paths if path.suffix == ".txt")
+    assert text_path.read_bytes() == body
 
 
 def test_pipeline_publishes_selected_repaired_jpeg_as_artifact_with_source_provenance(
@@ -774,7 +839,7 @@ def test_timeout_uses_a_buffered_worker_result_as_final_audit_progress(
     assert audit["detection"]["evidence"]
 
 
-def test_zero_budget_audit_retains_source_metadata_and_detection(tmp_path: Path):
+def test_zero_timeout_allows_single_file_recovery(tmp_path: Path):
     source = tmp_path / "source"
     source_bytes = _damaged_jpeg()
     source.write_bytes(source_bytes)
@@ -782,16 +847,16 @@ def test_zero_budget_audit_retains_source_metadata_and_detection(tmp_path: Path)
     outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=0.0))
     audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
 
-    assert outcome.file_type is FileType.UNKNOWN
-    assert outcome.detection_state is DecisionState.FINAL_UNKNOWN
+    assert outcome.file_type is FileType.JPEG
+    assert outcome.output_path is not None and outcome.output_path.is_file()
     assert audit["source_size"] == len(source_bytes)
     assert audit["source_sha256"]
     assert audit["detection"]["scores"]["JPEG"] > 0.7
     assert audit["detection"]["evidence"]
-    assert "per_file_deadline_exceeded" in audit["warnings"]
+    assert "per_file_deadline_exceeded" not in audit["warnings"]
 
 
-def test_zero_budget_audit_exposes_stage1_and_final_detection(tmp_path: Path):
+def test_zero_timeout_audit_records_completed_detection(tmp_path: Path):
     source = tmp_path / "source"
     source.write_bytes(baseline_jpeg()[2:])
 
@@ -799,7 +864,8 @@ def test_zero_budget_audit_exposes_stage1_and_final_detection(tmp_path: Path):
     audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
 
     assert audit["detection_stage1"]["selected"] == "JPEG"
-    assert audit["detection"]["state"] == "final_unknown"
+    assert audit["detection"]["state"] == "confident"
+    assert outcome.output_path is not None and outcome.output_path.is_file()
 
 
 def test_escalated_final_unknown_audit_retains_diagnostics_and_candidates(tmp_path: Path):
@@ -870,7 +936,29 @@ def test_batch_is_sorted_and_one_failure_does_not_stop_other_files(tmp_path: Pat
     assert all(outcome.audit_path.is_file() for outcome in outcomes)
 
 
-def test_batch_deadline_records_every_unscheduled_path(tmp_path: Path):
+def test_valid_jpeg_is_published_without_repair_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "complete.jpg"
+    source.write_bytes(baseline_jpeg(size=(16, 16), color=(10, 20, 30)))
+    destinations = pipeline._reserve_destinations((source,), tmp_path / "output", tmp_path / "output")[source]
+    monkeypatch.setattr(
+        pipeline,
+        "_diagnose_and_plan",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("repair search must not run")),
+    )
+
+    result = pipeline._recover_one_impl(
+        source, destinations, RecoveryConfig(per_file_seconds=20), time.monotonic() + 20
+    )
+    audit = json.loads(result.audit_json)
+
+    assert result.outcome.output_path == destinations.jpeg_path
+    assert audit["selected"]["plan"]["name"] == "source_passthrough"
+    assert not any(warning.startswith("candidate_build_error") for warning in result.outcome.warnings)
+
+
+def test_zero_batch_timeout_processes_every_path(tmp_path: Path):
     input_dir = tmp_path / "input"
     input_dir.mkdir()
     for name in ("c", "a", "b"):
@@ -883,7 +971,9 @@ def test_batch_deadline_records_every_unscheduled_path(tmp_path: Path):
     )
 
     assert [outcome.source_path.name for outcome in outcomes] == ["a", "b", "c"]
-    assert all(outcome.warnings == ("batch_deadline_exceeded",) for outcome in outcomes)
+    assert all(outcome.file_type is FileType.JPEG for outcome in outcomes)
+    assert all(outcome.output_path is not None and outcome.output_path.is_file() for outcome in outcomes)
+    assert all("batch_deadline_exceeded" not in outcome.warnings for outcome in outcomes)
     assert all(outcome.audit_path.is_file() for outcome in outcomes)
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import base64
 from hashlib import sha256
 from pathlib import Path
 
@@ -8,6 +9,8 @@ import pytest
 
 from recover_tool.cli import main
 from recover_tool.evaluation.content_ceiling import analyze_content_ceiling
+from recover_tool.formats.eml.parse import parse_eml
+from recover_tool.formats.eml.repair import generate_eml_plans
 from tests.builders.jpeg import baseline_jpeg
 
 
@@ -252,6 +255,64 @@ def test_multi_part_source_text_matches_single_published_text_artifact(tmp_path:
 
     assert [artifact["fingerprint"] for artifact in entry["source_artifacts"]] == [
         sha256(b"first\r\nsecond\r\n").hexdigest()
+    ]
+    assert entry["outcome"] == "at_ceiling"
+
+
+def test_premature_separator_eml_uses_the_audited_repaired_body_as_source_evidence(
+    tmp_path: Path,
+) -> None:
+    body = b"Recovered body text.\r\n"
+    source = (
+        b"From: sender@example.test\r\n"
+        b"To: recipient@example.test\r\n"
+        b"Date: Wed, 1 Jan 2025 00:00:00 +0000\r\n"
+        b"Subject: Traditional message\r\n"
+        b"Message-ID: <example@test>\r\n\r\n"
+        b"Received: from relay.example.test by mailbox.example.test\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n"
+        b"Content-Transfer-Encoding: base64"
+        + base64.b64encode(body)
+        + b"\r\n"
+    )
+    plan = next(
+        candidate
+        for candidate in generate_eml_plans(source, parse_eml(source))
+        if candidate.name == "eml.merge_premature_separator_and_transfer_body"
+    )
+    _write(tmp_path / "input" / "35", source)
+    _write(tmp_path / "recover" / "35.txt", body)
+    _write_audit(
+        tmp_path / "audit" / "35.audit.json",
+        "35",
+        source,
+        artifacts=[{"kind": "text", "path": "35.txt", "source_ranges": [[len(source) - len(base64.b64encode(body)) - 2, len(source) - 2]]}],
+    )
+    audit_path = tmp_path / "audit" / "35.audit.json"
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    audit["selected"] = {
+        "plan": {
+            "name": plan.name,
+            "operations": [
+                {
+                    "kind": operation.kind.value,
+                    "offset": operation.offset,
+                    "delete_length": operation.delete_length,
+                    "data_length": len(operation.data),
+                    "data_sha256": sha256(operation.data).hexdigest(),
+                }
+                for operation in plan.operations
+            ],
+        }
+    }
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
+
+    entry = analyze_content_ceiling(
+        tmp_path / "input", tmp_path / "audit", tmp_path / "recover"
+    )["entries"][0]
+
+    assert [artifact["fingerprint"] for artifact in entry["source_artifacts"]] == [
+        sha256(body).hexdigest()
     ]
     assert entry["outcome"] == "at_ceiling"
 

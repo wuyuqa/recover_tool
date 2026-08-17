@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from recover_tool.core.model import Evidence, FileType, FormatEvidence
+from recover_tool.core.model import Evidence, FileType, FormatEvidence, PatchPlan
+from recover_tool.formats.jpeg.evidence import profile_jpeg_evidence
 from recover_tool.formats.jpeg.model import JpegSegment, JpegStructure
 from recover_tool.formats.jpeg.parse import parse_jpeg
 
@@ -45,9 +46,79 @@ def _has_app_identifier(segment: JpegSegment) -> bool:
     )
 
 
+def _ooxml_local_entry_names(data: bytes) -> tuple[bytes, ...]:
+    """Return bounded OOXML ZIP local-entry names surviving in damaged bytes."""
+    names: list[bytes] = []
+    offset = 0
+    while len(names) < 32:
+        marker = data.find(b"PK\x03\x04", offset)
+        if marker < 0 or marker + 30 > len(data):
+            break
+        name_length = int.from_bytes(data[marker + 26 : marker + 28], "little")
+        extra_length = int.from_bytes(data[marker + 28 : marker + 30], "little")
+        name_start = marker + 30
+        name_end = name_start + name_length
+        if 0 < name_length <= 512 and name_end + extra_length <= len(data):
+            name = data[name_start:name_end]
+            if name.startswith(b"xl/"):
+                names.append(name)
+        offset = marker + 4
+    return tuple(names)
+
+
+def _validated_deleted_length_field_repair(data: bytes, structure: JpegStructure) -> tuple[PatchPlan, int] | None:
+    """Return one grammar- and codec-verified header-field insertion repair.
+
+    A few deleted two-byte segment lengths desynchronise the lightweight
+    parser, hiding intact SOF/SOS/DHT data.  This deliberately calls the
+    bounded structural planner only for a JFIF/Exif source with SOI/EOI and
+    multiple JPEG grammar markers in its header region.  No entropy byte or
+    pixel is inferred: the candidate must be reconstructed solely by segment
+    grammar and load strictly as a JPEG.
+    """
+    if (
+        not data.startswith(b"\xff\xd8")
+        or not data.endswith(b"\xff\xd9")
+        or any(frame.valid for frame in structure.frames)
+        and any(scan.valid for scan in structure.scans)
+    ):
+        return None
+    header = data[: min(len(data), 64 * 1024)]
+    marker_count = sum(
+        header.count(b"\xff" + bytes([marker]))
+        for marker in (0xDB, 0xC4, 0xC0, 0xC1, 0xC2, 0xDA)
+    )
+    if marker_count < 4:
+        return None
+    if not any(_has_app_identifier(segment) for segment in structure.segments):
+        return None
+
+    from recover_tool.core.patches import apply_patch_plan
+    from recover_tool.formats.jpeg.repair import generate_jpeg_plans
+    from recover_tool.formats.jpeg.validate import validate_jpeg_bytes
+
+    for plan in generate_jpeg_plans(data, structure, max_candidates=1):
+        if plan.name != "jpeg.inferred_missing_segment_bytes_repair" or not plan.operations:
+            continue
+        try:
+            repaired = apply_patch_plan(data, plan)
+        except ValueError:
+            continue
+        repaired_structure = parse_jpeg(repaired)
+        if not (
+            any(frame.valid for frame in repaired_structure.frames)
+            and any(scan.valid for scan in repaired_structure.scans)
+            and validate_jpeg_bytes(repaired).loadable
+        ):
+            continue
+        return plan, len(plan.operations)
+    return None
+
+
 def detect_jpeg(data: bytes) -> FormatEvidence:
     """Score JPEG signatures solely from internally coherent byte structure."""
     structure = parse_jpeg(data)
+    profile = profile_jpeg_evidence(data, structure)
     evidence: list[Evidence] = []
     conflicts: list[Evidence] = []
     segments = structure.segments
@@ -133,6 +204,21 @@ def detect_jpeg(data: bytes) -> FormatEvidence:
             "multiple format-specific markers form a coherent JPEG topology",
         )
 
+    if (
+        profile.entropy_start is not None
+        and profile.scan_count == 0
+        and profile.app_identifier
+        and profile.dqt_count >= 2
+        and profile.dht_count >= 1
+        and profile.eoi
+    ):
+        award(
+            "jpeg.headerless_entropy",
+            0.15,
+            profile.entropy_start,
+            f"{profile.source_entropy_bytes} source bytes form a large byte-stuffed JPEG entropy region",
+        )
+
     invalid_length_issue = next(
         (issue for issue in structure.issues if issue.category == "invalid_segment_length"), None
     )
@@ -146,7 +232,34 @@ def detect_jpeg(data: bytes) -> FormatEvidence:
     if app_segment is not None and all(item.code == "jpeg.app_identifier" for item in evidence):
         conflict("jpeg.identifier_only", -0.30, app_segment.offset, "no structural evidence beyond identifier")
 
+    ooxml_names = _ooxml_local_entry_names(data)
+    has_media = any(name.startswith(b"xl/media/") for name in ooxml_names)
+    has_worksheet = any(name.startswith(b"xl/worksheets/") for name in ooxml_names)
+    if has_media and has_worksheet:
+        conflict(
+            "jpeg.ooxml_zip_container",
+            -1.2,
+            data.find(b"PK\x03\x04"),
+            "validated OOXML ZIP local entries contain spreadsheet media and worksheet payloads",
+        )
+
+    # Do not promote an OOXML container merely because an embedded JPEG
+    # happens to be recoverable.  This is a repair-verified JPEG signature,
+    # not a filename or corpus-specific exception.
+    if not (has_media and has_worksheet):
+        repaired_length_fields = _validated_deleted_length_field_repair(data, structure)
+        if repaired_length_fields is not None:
+            _, operation_count = repaired_length_fields
+            award(
+                "jpeg.deleted_length_fields_recovered",
+                0.55,
+                0,
+                f"{operation_count} deleted JPEG segment-length fields restore a strictly loadable frame and scan",
+            )
+
     score = max(0.0, min(1.0, sum(item.weight for item in evidence) + sum(item.weight for item in conflicts)))
     covered = sum(segment.end_offset - segment.offset for segment in segments)
+    if profile.entropy_start is not None and profile.entropy_end is not None:
+        covered += profile.entropy_end - profile.entropy_start
     coverage = min(1.0, covered / len(data)) if data else 0.0
     return FormatEvidence(FileType.JPEG, score, tuple(evidence), tuple(conflicts), coverage)

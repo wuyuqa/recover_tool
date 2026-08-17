@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import base64
 import re
+from io import BytesIO
+
+from PIL import Image
 
 from recover_tool.core.model import (
     DamageIssue,
@@ -744,6 +748,130 @@ def _source_preservation(graph: PdfGraph, selected: tuple[CanonicalObject, ...])
     return min(1.0, numerator / denominator) if denominator else 0.0
 
 
+def _verified_image_xobjects(
+    data: bytes,
+    physical: dict[tuple[int, int], PdfObject],
+) -> tuple[tuple[bytes, int, int, bytes, tuple[int, int]], ...]:
+    """Return complete DCT image streams that can be rendered independently."""
+    images: list[tuple[bytes, int, int, bytes, tuple[int, int]]] = []
+    digests: set[bytes] = set()
+    for obj in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
+        entries = dict(obj.dictionary)
+        stream = obj.stream
+        if (
+            entries.get(b"Type") != b"XObject"
+            or entries.get(b"Subtype") != b"Image"
+            or stream is None
+            or not stream.valid
+            or not isinstance(entries.get(b"Width"), int)
+            or not isinstance(entries.get(b"Height"), int)
+            or entries.get(b"Width", 0) <= 0
+            or entries.get(b"Height", 0) <= 0
+            or entries.get(b"Width", 0) * entries.get(b"Height", 0) > 32_000_000
+            or entries.get(b"BitsPerComponent", 8) != 8
+            or stream.filters not in {(b"DCTDecode",), (b"ASCII85Decode", b"DCTDecode")}
+            or not (0 <= stream.data_offset < stream.data_end_offset <= len(data))
+        ):
+            continue
+        payload = data[stream.data_offset : stream.data_end_offset]
+        if stream.filters == (b"ASCII85Decode", b"DCTDecode"):
+            try:
+                payload = base64.a85decode(payload.strip(), adobe=True)
+            except (ValueError, base64.binascii.Error):
+                continue
+        start = payload.find(b"\xff\xd8")
+        end = payload.rfind(b"\xff\xd9")
+        if start < 0 or end <= start:
+            continue
+        payload = payload[start : end + 2]
+        try:
+            with Image.open(BytesIO(payload)) as image:
+                image.verify()
+            with Image.open(BytesIO(payload)) as image:
+                image.load()
+                width, height = image.size
+                colorspace = {"RGB": b"DeviceRGB", "L": b"DeviceGray", "CMYK": b"DeviceCMYK"}.get(image.mode)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        if (
+            colorspace is None
+            or (width, height) != (entries[b"Width"], entries[b"Height"])
+            or payload in digests
+        ):
+            continue
+        digests.add(payload)
+        images.append((payload, width, height, colorspace, (stream.data_offset, stream.data_end_offset)))
+    return tuple(images)
+
+
+def _image_xobject_reconstruction_plan(
+    data: bytes,
+    physical: dict[tuple[int, int], PdfObject],
+) -> PatchPlan | None:
+    """Build pages solely from complete, independently verified source images."""
+    images = _verified_image_xobjects(data, physical)
+    if not images:
+        return None
+    objects: list[CanonicalObject] = []
+    page_numbers: list[int] = []
+    for index, (payload, width, height, colorspace, _) in enumerate(images):
+        page_number = 3 + index * 3
+        content_number = page_number + 1
+        image_number = page_number + 2
+        page_numbers.append(page_number)
+        content = f"q {width} 0 0 {height} 0 0 cm /Im0 Do Q".encode("ascii")
+        page_body = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] ".encode("ascii")
+            + f"/Resources << /XObject << /Im0 {image_number} 0 R >> >> /Contents {content_number} 0 R >>".encode("ascii")
+        )
+        content_body = b"<< /Length " + str(len(content)).encode("ascii") + b" >>\nstream\n" + content + b"\nendstream"
+        image_body = (
+            b"<< /Type /XObject /Subtype /Image /Width "
+            + str(width).encode("ascii")
+            + b" /Height "
+            + str(height).encode("ascii")
+            + b" /ColorSpace /"
+            + colorspace
+            + b" /BitsPerComponent 8 /Filter /DCTDecode /Length "
+            + str(len(payload)).encode("ascii")
+            + b" >>\nstream\n"
+            + payload
+            + b"\nendstream"
+        )
+        objects.extend(
+            (
+                CanonicalObject(page_number, 0, page_body),
+                CanonicalObject(content_number, 0, content_body),
+                CanonicalObject(image_number, 0, image_body),
+            )
+        )
+    pages = b"<< /Type /Pages /Kids [" + b" ".join(f"{number} 0 R".encode("ascii") for number in page_numbers) + b"] /Count " + str(len(page_numbers)).encode("ascii") + b" >>"
+    objects.extend((CanonicalObject(1, 0, b"<< /Type /Catalog /Pages 2 0 R >>"), CanonicalObject(2, 0, pages)))
+    try:
+        output = serialize_canonical(tuple(objects), (1, 0))
+    except ValueError:
+        return None
+    preservation = sum(end - start for _, _, _, _, (start, end) in images) / len(data) if data else 0.0
+    return PatchPlan(
+        "pdf.image_xobject_reconstruction",
+        (
+            PatchOp(
+                PatchOpKind.REPLACE,
+                0,
+                len(data),
+                output,
+                "wrap only independently verified source JPEG XObjects in new PDF pages",
+            ),
+        ),
+        (
+            "each page contains one complete source JPEG image",
+            "no text, page layout, or image bytes are inferred",
+        ),
+        estimated_cost=1.0 - min(1.0, preservation),
+        source_preservation=min(1.0, preservation),
+    )
+
+
 def _generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     plans: list[PatchPlan] = []
     header_plan = _reportlab_header_repair(data)
@@ -772,6 +900,9 @@ def _generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
         )
     ]
     if not page_records:
+        image_plan = _image_xobject_reconstruction_plan(data, physical)
+        if image_plan is not None:
+            plans.append(image_plan)
         return tuple(plans)
 
     maximum = max((obj.number for obj in graph.objects), default=0)
