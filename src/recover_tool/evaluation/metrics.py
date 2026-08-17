@@ -17,8 +17,8 @@ def normalized_text_payload(payload: str) -> str:
     return _WHITESPACE.sub(" ", unicodedata.normalize("NFC", line_endings))
 
 
-def normalized_lcs(reference: str, recovered: str) -> float:
-    """Return the LCS score normalized by the reference text length."""
+def lcs_length(reference: str, recovered: str) -> int:
+    """Return the exact longest-common-subsequence length."""
     if len(reference) < len(recovered):
         columns, rows = reference, recovered
     else:
@@ -33,7 +33,17 @@ def normalized_lcs(reference: str, recovered: str) -> float:
             else:
                 current.append(max(previous[index], current[-1]))
         previous = current
-    return previous[-1] / max(1, len(reference))
+    return previous[-1]
+
+
+def normalized_lcs(reference: str, recovered: str) -> float:
+    """Return the LCS score normalized by the reference text length."""
+    return lcs_length(reference, recovered) / max(1, len(reference))
+
+
+def normalized_lcs_f1(reference: str, recovered: str) -> float:
+    """Return a symmetric LCS score that penalizes candidate-only text."""
+    return 2 * lcs_length(reference, recovered) / max(1, len(reference) + len(recovered))
 
 
 def pixel_match(reference_path: Path, recovered_path: Path) -> float:

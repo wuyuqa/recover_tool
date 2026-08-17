@@ -78,6 +78,14 @@ def test_normalized_lcs_tolerates_reordered_or_missing_text_only_by_lcs() -> Non
     assert metrics.normalized_lcs("abc", "abc") == 1.0
 
 
+def test_lcs_f1_penalizes_extra_page_furniture_without_changing_recall() -> None:
+    reference = "body"
+    recovered = "HEADER body FOOTER"
+
+    assert metrics.normalized_lcs(reference, recovered) == 1.0
+    assert metrics.normalized_lcs_f1(reference, recovered) == pytest.approx(8 / 22)
+
+
 def test_iter_training_pairs_matches_id_difficulty_and_reference_type(tmp_path: Path) -> None:
     damaged = tmp_path / "damaged"
     reference = tmp_path / "reference"
