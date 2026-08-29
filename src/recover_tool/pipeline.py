@@ -12,7 +12,7 @@ from importlib.resources import as_file, files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 from uuid import uuid4
 
 from recover_tool.core.audit import serialize_audit, write_audit_new
@@ -86,16 +86,35 @@ _WINDOWS_RESERVED = {
 _STEM_LIMIT = 80
 _PROCESS_CLEANUP_SECONDS = 0.25
 _BUNDLED_JPEG_PRIOR_PACK = "default-jpeg-structural-priors.json"
+_UNBOUNDED_CANDIDATE_LIMIT = (1 << 31) - 1
+_CandidateT = TypeVar("_CandidateT")
+
+
+def _candidate_generation_limit(configured: int) -> int:
+    """Map the public zero sentinel to an effectively unbounded generator limit."""
+
+    return _UNBOUNDED_CANDIDATE_LIMIT if configured <= 0 else configured
+
+
+def _limit_candidates(
+    items: tuple[_CandidateT, ...], configured: int
+) -> tuple[_CandidateT, ...]:
+    """Apply a positive candidate cap; zero preserves the complete finite tuple."""
+
+    return items if configured <= 0 else items[:configured]
 
 
 @dataclass(frozen=True, slots=True)
 class RecoveryConfig:
     # Competition recovery has no wall-clock budget: zero maps to an infinite
     # deadline, while callers may still set a finite operational limit.
-    per_file_seconds: float = 0.0
+    # Competition-safe default: enough time for deep structural recovery;
+    # explicitly passing 0 keeps the documented unlimited-search mode.
+    per_file_seconds: float = 300.0
     max_bytes: int = 256 * 1024 * 1024
-    # Structural prior matching needs a broad pool before source-entropy
-    # validation can distinguish viable JPEG topologies.
+    # Zero is the public convention for an unbounded candidate search.
+    # Keep candidate exploration useful by default while allowing explicit 0
+    # for an unbounded search.
     max_candidates: int = 1024
     workers: int = min(os.cpu_count() or 1, 4)
     batch_seconds: float = 0.0
@@ -682,10 +701,13 @@ class _PipelineAdapter(DiagnosticAdapter):
         if self.built is not None:
             return self.built
         self.issues, plans = _diagnose_and_plan(
-            self.file_type, data, self.max_candidates, self.jpeg_priors
+            self.file_type,
+            data,
+            _candidate_generation_limit(self.max_candidates),
+            self.jpeg_priors,
         )
         candidates: list[tuple[PatchPlan, bytes]] = []
-        for plan in plans[: self.max_candidates]:
+        for plan in _limit_candidates(plans, self.max_candidates):
             try:
                 candidate_data = apply_patch_plan(data, plan)
                 if self.file_type is FileType.JPEG and not any(
@@ -1192,7 +1214,9 @@ def _recover_one_impl(
                 else adapter.build_candidates(artifact.data)
             )
         materialized: list[CandidateResult] = []
-        for index, (plan, candidate_data) in enumerate(built[: max(0, config.max_candidates)]):
+        for index, (plan, candidate_data) in enumerate(
+            _limit_candidates(built, config.max_candidates)
+        ):
             if monotonic() >= deadline:
                 warnings.extend(adapter.warnings)
                 issues, _ = _diagnostic_records(adapters)

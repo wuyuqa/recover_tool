@@ -1,0 +1,14 @@
+{
+  "version": "1.0",
+  "default_enabled": true,
+  "packs": [
+    {
+      "path": "jpeg/default-jpeg-structural-priors.json",
+      "format": "jpeg",
+      "kind": "structural",
+      "contains_payload": false,
+      "origin": "RecoverTool offline structural prior corpus",
+      "sha256": "86BC98DC62BB21847C5A96E43571FAD36E241FCE1FD03987158ED4BC12E94536"
+    }
+  ]
+}

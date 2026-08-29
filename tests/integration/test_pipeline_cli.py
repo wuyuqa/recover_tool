@@ -25,11 +25,42 @@ from tests.builders.jpeg import baseline_jpeg
 from tests.builders.pdf import minimal_pdf
 
 
-def test_default_recovery_budget_has_no_time_limit() -> None:
-    """The normal CLI path must not cut off a valid long-running recovery."""
-    assert RecoveryConfig().per_file_seconds == 0.0
+def test_default_recovery_budget_is_competition_safe() -> None:
+    """Defaults provide a bounded, useful competition run."""
+    assert RecoveryConfig().per_file_seconds == 300.0
     assert RecoveryConfig().batch_seconds == 0.0
-    assert RecoveryConfig().max_candidates >= 1024
+    assert RecoveryConfig().max_candidates == 1024
+
+
+def test_zero_timeout_and_candidates_are_unlimited() -> None:
+    config = RecoveryConfig(per_file_seconds=0.0, max_candidates=0)
+    assert config.per_file_seconds == 0.0
+    assert config.max_candidates == 0
+
+
+def test_zero_candidate_limit_means_unbounded_cli_search() -> None:
+    from recover_tool.cli import _parser
+
+    repair = _parser().parse_args(["repair", "input.jpg", "--output", "out"])
+    batch = _parser().parse_args(
+        ["batch", "input", "--output", "out", "--audit", "audit"]
+    )
+    explicit = _parser().parse_args(
+        ["repair", "input.jpg", "--output", "out", "--max-candidates", "0"]
+    )
+
+    assert repair.max_candidates == 1024
+    assert batch.max_candidates == 1024
+    assert explicit.max_candidates == 0
+
+
+def test_negative_candidate_limit_is_rejected() -> None:
+    from recover_tool.cli import _parser
+
+    with pytest.raises(SystemExit):
+        _parser().parse_args(
+            ["repair", "input.jpg", "--output", "out", "--max-candidates", "-1"]
+        )
 
 
 def test_default_config_loads_bundled_content_free_jpeg_priors() -> None:
