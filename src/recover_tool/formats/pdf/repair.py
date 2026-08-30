@@ -40,6 +40,10 @@ _CONTENT_NUMBER = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
 _REPORTLAB_BINARY_COMMENT_PREFIX = b"%\x93\x8c\x8b\x9e"
 _REPORTLAB_HEADER_INSERTION = b"PDF-1.3\n%"
 _EOF_INSERTION = b"%%EOF\n"
+_ORPHAN_ASCII85_DCT_STREAM = re.compile(
+    rb"<<(?P<dictionary>(?:(?!>>).){0,32768})>>[ \t\r\n]*stream(?:\r\n|\n|\r)",
+    re.DOTALL,
+)
 
 
 def _entry(obj: PdfObject, key: bytes) -> PdfValue | None:
@@ -264,6 +268,32 @@ def _dependency_closure(
             pending.extend((reference.number, reference.generation) for reference in obj.references)
     if pending:
         return None
+    return tuple(selected.values())
+
+
+def _dependency_closure_relaxed(
+    seeds: tuple[tuple[int, int], ...],
+    physical: dict[tuple[int, int], PdfObject],
+    graph: PdfGraph,
+) -> tuple[PdfObject, ...]:
+    """Collect available dependencies while skipping damaged optional refs."""
+    pending = list(seeds)
+    selected: dict[tuple[int, int], PdfObject] = {}
+    while pending and len(selected) < _MAX_DEPENDENCIES:
+        key = pending.pop()
+        if key in selected:
+            continue
+        obj = physical.get(key)
+        if obj is None or not obj.standalone or not _safe_object_range(obj, graph):
+            continue
+        selected[key] = obj
+        if obj.body_kind == "DICT_START":
+            for name, value in obj.dictionary:
+                if obj.stream is not None and name == b"Length":
+                    continue
+                pending.extend(_references(value))
+        else:
+            pending.extend((reference.number, reference.generation) for reference in obj.references)
     return tuple(selected.values())
 
 
@@ -801,6 +831,58 @@ def _verified_image_xobjects(
             continue
         digests.add(payload)
         images.append((payload, width, height, colorspace, (stream.data_offset, stream.data_end_offset)))
+    # Object headers are commonly destroyed independently of their following
+    # dictionary and stream.  These candidates have no graph identity, so
+    # accept only a declared, bounded ASCII85+DCT stream that decodes and
+    # renders exactly at the dimensions stated by the surviving dictionary.
+    for match in _ORPHAN_ASCII85_DCT_STREAM.finditer(data):
+        dictionary = match.group("dictionary")
+        if not (
+            re.search(rb"/Type\s*/XObject\b", dictionary)
+            and re.search(rb"/Subtype\s*/Image\b", dictionary)
+            and re.search(rb"/Filter\s*\[\s*/ASCII85Decode\s*/DCTDecode\s*\]", dictionary)
+        ):
+            continue
+        width_match = re.search(rb"/Width\s+(\d+)\b", dictionary)
+        height_match = re.search(rb"/Height\s+(\d+)\b", dictionary)
+        length_match = re.search(rb"/Length\s+(\d+)\b", dictionary)
+        colorspace_match = re.search(rb"/ColorSpace\s*/(DeviceRGB|DeviceGray|DeviceCMYK)\b", dictionary)
+        if width_match is None or height_match is None or length_match is None or colorspace_match is None:
+            continue
+        width, height, length = (int(width_match.group(1)), int(height_match.group(1)), int(length_match.group(1)))
+        if width <= 0 or height <= 0 or width * height > 32_000_000 or length <= 0:
+            continue
+        start = match.end()
+        end = start + length
+        if end > len(data):
+            continue
+        try:
+            decoded = base64.a85decode(data[start:end], adobe=True)
+        except (ValueError, base64.binascii.Error):
+            continue
+        jpeg_start = decoded.find(b"\xff\xd8")
+        jpeg_end = decoded.rfind(b"\xff\xd9")
+        if jpeg_start < 0 or jpeg_end <= jpeg_start:
+            continue
+        payload = decoded[jpeg_start : jpeg_end + 2]
+        try:
+            with Image.open(BytesIO(payload)) as image:
+                image.verify()
+            with Image.open(BytesIO(payload)) as image:
+                image.load()
+                decoded_width, decoded_height = image.size
+                colorspace = {"RGB": b"DeviceRGB", "L": b"DeviceGray", "CMYK": b"DeviceCMYK"}.get(image.mode)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        if (
+            colorspace is None
+            or (decoded_width, decoded_height) != (width, height)
+            or colorspace != colorspace_match.group(1)
+            or payload in digests
+        ):
+            continue
+        digests.add(payload)
+        images.append((payload, width, height, colorspace, (start, end)))
     return tuple(images)
 
 
@@ -872,6 +954,119 @@ def _image_xobject_reconstruction_plan(
     )
 
 
+def _text_page_reconstruction_plan(
+    data: bytes,
+    graph: PdfGraph,
+    physical: dict[tuple[int, int], PdfObject],
+) -> PatchPlan | None:
+    """Rebuild text pages when only optional image/font-program resources are absent."""
+    records: list[tuple[PdfObject, PdfValue, tuple[PdfObject, ...]]] = []
+    dependencies: dict[tuple[int, int], PdfObject] = {}
+    content_objects: dict[tuple[int, int], PdfObject] = {}
+
+    for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
+        if _entry(page, b"Type") != b"Page":
+            continue
+        media_box = _inherited(page, b"MediaBox", physical)
+        resources = _inherited(page, b"Resources", physical)
+        resource_dict = _as_dictionary(resources, physical)
+        content_refs = _references(_entry(page, b"Contents"))
+        if not _is_media_box(media_box) or resource_dict is None or not content_refs:
+            continue
+        # XObjects are deliberately excluded here.  A missing image must not
+        # invalidate source-proven text and vector drawing operations.
+        text_resources = tuple((name, value) for name, value in resource_dict if name != b"XObject")
+        if not _usable_resource_names(text_resources, b"Font", physical):
+            continue
+        streams: list[PdfObject] = []
+        for reference in content_refs:
+            content = physical.get(reference)
+            if (
+                content is None
+                or content.stream is None
+                or not content.stream.valid
+                or content.stream.decoded is None
+                or not _content_has_rendering_evidence(content.stream.decoded, text_resources, physical)
+            ):
+                streams = []
+                break
+            streams.append(content)
+        if not streams:
+            continue
+
+        pending = list(_references(text_resources))
+        local: dict[tuple[int, int], PdfObject] = {}
+        while pending and len(local) < _MAX_DEPENDENCIES:
+            key = pending.pop()
+            if key in local:
+                continue
+            obj = physical.get(key)
+            if obj is None or not obj.standalone or not _safe_object_range(obj, graph):
+                # Missing embedded font programs are optional at render time;
+                # every other missing dependency rejects this page.
+                continue
+            local[key] = obj
+            for name, value in obj.dictionary:
+                if _entry(obj, b"Type") == b"FontDescriptor" and name in {b"FontFile", b"FontFile2", b"FontFile3"}:
+                    continue
+                if obj.stream is not None and name == b"Length":
+                    continue
+                pending.extend(_references(value))
+        if not local:
+            continue
+        dependencies.update(local)
+        for stream in streams:
+            content_objects[(stream.number, stream.generation)] = stream
+        records.append((page, media_box, text_resources))
+
+    if not records:
+        return None
+    maximum = max((obj.number for obj in graph.objects), default=0)
+    pages_number, catalog_number = maximum + 1, maximum + 2
+    if not valid_classic_object_key(catalog_number, 0):
+        return None
+    canonical: dict[int, CanonicalObject] = {}
+    for obj in dependencies.values():
+        drop = frozenset({b"FontFile", b"FontFile2", b"FontFile3"}) if _entry(obj, b"Type") == b"FontDescriptor" else frozenset()
+        canonical[obj.number] = (
+            CanonicalObject(obj.number, obj.generation, serialize_dictionary(obj.dictionary, drop=drop), ())
+            if drop
+            else canonical_object_from_source(graph, obj)
+        )
+    for stream in content_objects.values():
+        payload = re.sub(rb"/[^\s/<>\[\]()]+\s+Do\s*", b"", stream.stream.decoded or b"")
+        body = serialize_dictionary(
+            stream.dictionary,
+            overrides={b"Length": len(payload)},
+            drop=frozenset({b"Filter", b"DecodeParms"}),
+        ) + b"\nstream\n" + payload + b"\nendstream"
+        canonical[stream.number] = CanonicalObject(stream.number, stream.generation, body, ())
+    for page, media_box, resources in records:
+        body = serialize_dictionary(
+            page.dictionary,
+            overrides={b"Type": b"Page", b"Parent": (pages_number, 0, b"R"), b"MediaBox": media_box, b"Resources": resources},
+            drop=frozenset({b"Annots"}),
+        )
+        canonical[page.number] = CanonicalObject(page.number, page.generation, body, ())
+    canonical[pages_number] = CanonicalObject(
+        pages_number, 0,
+        serialize_dictionary((), overrides={b"Type": b"Pages", b"Kids": tuple((page.number, page.generation, b"R") for page, _, _ in records), b"Count": len(records)}),
+        (),
+    )
+    canonical[catalog_number] = CanonicalObject(catalog_number, 0, serialize_dictionary((), overrides={b"Type": b"Catalog", b"Pages": (pages_number, 0, b"R")}), ())
+    try:
+        output = serialize_canonical(tuple(canonical.values()), (catalog_number, 0))
+    except ValueError:
+        return None
+    return PatchPlan(
+        "pdf.text_page_reconstruction",
+        (PatchOp(PatchOpKind.REPLACE, 0, len(data), output, "rebuild source-proven text pages without unresolved optional image/font-program resources"),),
+        ("only verified text streams and resolvable font resources are retained", "unresolved XObject calls and optional embedded font programs are omitted rather than inferred"),
+        estimated_cost=1.0,
+        source_preservation=0.0,
+    )
+
+
 def _generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
     plans: list[PatchPlan] = []
     header_plan = _reportlab_header_repair(data)
@@ -879,12 +1074,31 @@ def _generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
         plans.append(header_plan)
     physical = _physical_objects(graph)
     page_records: list[tuple[PdfObject, PdfValue, PdfValue | None, tuple[PdfObject, ...]]] = []
+    fallback_pages: list[PdfObject] = []
     for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
         if _entry(page, b"Type") != b"Page":
             continue
         candidate = _page_candidate(graph, page, physical)
         if candidate is not None:
             page_records.append((page, *candidate))
+        else:
+            fallback_pages.append(page)
+    # Salvage pages whose MediaBox or rendering hints were damaged while their
+    # content stream and dependency graph remain intact. Reuse a verified
+    # sibling MediaBox, and retain only valid stream-backed pages.
+    fallback_media = page_records[0][1] if page_records else (0, 0, 612, 792)
+    for page in fallback_pages if len(data) > 1_000_000 else ():
+        refs = _references(_entry(page, b"Contents"))
+        if not refs or any((physical.get(ref) is None or physical[ref].stream is None or not physical[ref].stream.valid) for ref in refs):
+            continue
+        resources = _inherited(page, b"Resources", physical)
+        dependencies = (
+            _dependency_closure_relaxed(refs + _references(resources), physical, graph)
+            if len(data) > 1_000_000
+            else _dependency_closure(refs + _references(resources), physical, graph)
+        )
+        if dependencies is not None:
+            page_records.append((page, fallback_media, resources, dependencies))
     required = tuple(
         obj
         for page, _, _, dependencies in page_records
@@ -1034,6 +1248,13 @@ def _generate_pdf_plans(data: bytes, graph: PdfGraph) -> tuple[PatchPlan, ...]:
             source_preservation=preservation,
         ),
     )
+    # Always offer a loadable image-only fallback. A malformed page tree can
+    # leave canonical reconstruction with dangling optional font references;
+    # independently verified JPEG XObjects still provide valid PDF pages and
+    # preserve the highest-confidence visual payload.
+    image_plan = _image_xobject_reconstruction_plan(data, physical)
+    if image_plan is not None and image_plan not in plans:
+        plans.append(image_plan)
     return tuple(plans)
 
 

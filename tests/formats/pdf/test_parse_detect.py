@@ -1,3 +1,5 @@
+import zlib
+
 from recover_tool.core.model import FileType
 from recover_tool.formats.pdf.detect import detect_pdf
 from recover_tool.formats.pdf.parse import parse_pdf
@@ -170,6 +172,27 @@ def test_fallback_bounded_stream_resyncs_later_object_whose_endstream_was_swallo
 
     recovered = next(obj for obj in graph.orphan_objects if obj.number == 4)
     assert recovered.stream is not None and recovered.stream.valid
+
+
+def test_orphan_resync_uses_unique_stream_boundary_when_damaged_tail_blocks_tokenizer() -> None:
+    cmap = b"compressed-cmap"
+    compressed = zlib.compress(cmap)
+    source = (
+        b"1 0 obj << /Length 999 >>\nstream\nunterminated\n"
+        b"4 0 obj << /Filter /FlateDecode /Length 999 >>\n"
+        b"stream\n"
+        + compressed
+        + b"endstream\nendobj\n"
+        b"5 0 obj << /Length 999 >>\nstream\nunterminated"
+    )
+
+    graph = parse_pdf(source)
+
+    recovered = next(obj for obj in graph.orphan_objects if obj.number == 4)
+    assert recovered.stream is not None
+    assert recovered.stream.valid
+    assert recovered.stream.decoded == cmap
+    assert source[recovered.stream.data_offset : recovered.stream.data_end_offset] == compressed
 
 
 def test_parse_resynchronizes_contents_after_bad_preceding_stream() -> None:

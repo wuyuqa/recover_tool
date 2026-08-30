@@ -1287,12 +1287,24 @@ def _recover_one_impl(
             selected_sha256 = sha256(candidate_data).hexdigest()
             selected = replace(best, output_path=output_path)
             try:
+                # Re-extract artifacts from the selected repaired bytes. This
+                # is important for EML/PDF repairs that restore MIME/page
+                # structure: source extraction may have been truncated before
+                # the repair became parseable.
+                selected_data_artifacts = RecoveredArtifacts("", ())
+                try:
+                    selected_structure = _parse_structure(candidate_data, final_type)
+                    selected_data_artifacts = _extract_artifacts(candidate_data, final_type, selected_structure)
+                except Exception:
+                    selected_data_artifacts = RecoveredArtifacts("", ())
                 selected_artifacts = _selected_artifacts_with_source_provenance(
                     artifact.data,
                     candidate_data,
                     final_type,
                     best.plan,
                 )
+                if len(selected_data_artifacts.text.encode("utf-8")) > len(selected_artifacts.text.encode("utf-8")):
+                    selected_artifacts = selected_data_artifacts
                 merged_artifacts = _merge_artifacts(source_artifacts, selected_artifacts)
                 if merged_artifacts != source_artifacts and staged_artifacts is not None:
                     staged_artifacts = _restage_selected_artifacts(

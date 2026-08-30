@@ -146,6 +146,7 @@ def score_interleaved_y_mcu_groups(
     *,
     max_groups: int = 8,
     max_chroma_bits: int = 512,
+    minimum_chroma_bits: int = 4,
 ) -> InterleavedYGroupEvidence:
     """Find repeatable Y MCU groups while treating Cb/Cr bits as unknown.
 
@@ -165,6 +166,10 @@ def score_interleaved_y_mcu_groups(
         or isinstance(max_chroma_bits, bool)
         or not isinstance(max_chroma_bits, int)
         or max_chroma_bits < 0
+        or isinstance(minimum_chroma_bits, bool)
+        or not isinstance(minimum_chroma_bits, int)
+        or minimum_chroma_bits < 0
+        or minimum_chroma_bits > max_chroma_bits
     ):
         return InterleavedYGroupEvidence(0, ())
     bits = _entropy_bits(entropy)
@@ -207,7 +212,7 @@ def score_interleaved_y_mcu_groups(
         expanded: dict[int, tuple[int, ...]] = {}
         for previous_end, starts in frontier.items():
             stop = min(len(bits), previous_end + max_chroma_bits)
-            for candidate_start in range(previous_end, stop + 1):
+            for candidate_start in range(previous_end + minimum_chroma_bits, stop + 1):
                 next_end = y_group_end(candidate_start)
                 if next_end is None:
                     continue
@@ -830,6 +835,8 @@ def infer_ac_boundary_prefixes(
     allowed_symbols: tuple[int, ...] | None = None,
     ac_symbol_count: int | None = None,
     required_end: int | None = None,
+    initial_code_to_symbol: tuple[tuple[str, int], ...] = (),
+    initial_codeword_domains: tuple[tuple[str, frozenset[int]], ...] = (),
 ) -> tuple[AcBoundaryPrefix, ...]:
     """Infer sequential AC block ends before completing a Huffman table.
 
@@ -857,12 +864,45 @@ def infer_ac_boundary_prefixes(
         or ac_symbol_count is not None
         and (not 1 <= ac_symbol_count <= _MAX_AC_SYMBOLS)
         or required_end is not None and required_end < start_bit
+        or initial_code_to_symbol
+        and not can_extend_to_canonical_ac_table(
+            initial_code_to_symbol, symbol_count=ac_symbol_count
+        )
+        or initial_codeword_domains
+        and (
+            len({code for code, _ in initial_codeword_domains}) != len(initial_codeword_domains)
+            or any(
+                not code
+                or len(code) > _MAX_HUFFMAN_BITS
+                or any(bit not in "01" for bit in code)
+                or not domain
+                or any(symbol not in _LEGAL_AC_SYMBOLS for symbol in domain)
+                for code, domain in initial_codeword_domains
+            )
+            or any(
+                left != right and (left.startswith(right) or right.startswith(left))
+                for left, _ in initial_codeword_domains
+                for right, _ in initial_codeword_domains
+            )
+        )
     ):
         return ()
     bits = _entropy_bits(entropy)
     if bits is None or start_bit >= len(bits):
         return ()
-    states = (AcBoundaryPrefix((), start_bit, 0),)
+    seeded_domains = dict(initial_codeword_domains)
+    for code, symbol in initial_code_to_symbol:
+        domain = seeded_domains.get(code)
+        if domain is not None and symbol not in domain:
+            return ()
+        seeded_domains[code] = frozenset((symbol,))
+    states = (
+        AcBoundaryPrefix(
+            tuple(sorted(seeded_domains.items())),
+            start_bit,
+            0,
+        ),
+    )
     symbols = tuple(dict.fromkeys(allowed_symbols)) if allowed_symbols is not None else tuple(sorted(_LEGAL_AC_SYMBOLS))
     for _ in range(block_count):
         completed: dict[tuple[tuple[tuple[str, frozenset[int]], ...], int], AcBoundaryPrefix] = {}
@@ -952,6 +992,7 @@ def infer_chroma_boundary_prefixes(
     expected_end: int | None = None,
     ac_allowed_symbols: tuple[int, ...] | None = None,
     ac_symbol_count: int | None = None,
+    initial_states: tuple[ChromaBoundaryPrefix, ...] | None = None,
 ) -> tuple[ChromaBoundaryPrefix, ...]:
     """Infer bounded Cb/Cr DC+AC boundaries without completing AC symbols."""
     if (
@@ -959,12 +1000,17 @@ def infer_chroma_boundary_prefixes(
         or max_states <= 0
         or not 1 <= dc_symbol_count <= _MAX_DC_CATEGORY + 1
         or expected_end is not None and expected_end < start_bit
+        or initial_states is not None
+        and (
+            not initial_states
+            or any(state.next_bit != start_bit for state in initial_states)
+        )
     ):
         return ()
     bits = _entropy_bits(entropy)
     if bits is None or start_bit < 0 or start_bit >= len(bits):
         return ()
-    states = (ChromaBoundaryPrefix(start_bit, (), (), 0),)
+    states = initial_states or (ChromaBoundaryPrefix(start_bit, (), (), 0),)
     for _ in range(block_count):
         expanded: dict[tuple[object, ...], ChromaBoundaryPrefix] = {}
         for state in states:
@@ -994,6 +1040,15 @@ def infer_chroma_boundary_prefixes(
                     canonical = tuple(sorted(next_mapping.items()))
                     if not can_extend_to_canonical_dc_table(canonical, symbol_count=dc_symbol_count):
                         continue
+                    known_ac = tuple(
+                        (code, next(iter(domain)))
+                        for code, domain in state.ac_codeword_domains
+                        if len(domain) == 1
+                    )
+                    if not can_extend_to_canonical_ac_table(
+                        known_ac, symbol_count=ac_symbol_count
+                    ):
+                        known_ac = ()
                     for ac_state in infer_ac_boundary_prefixes(
                         entropy,
                         start_bit=ac_start,
@@ -1002,6 +1057,8 @@ def infer_chroma_boundary_prefixes(
                         maximum_end=expected_end,
                         allowed_symbols=ac_allowed_symbols,
                         ac_symbol_count=ac_symbol_count,
+                        initial_code_to_symbol=known_ac,
+                        initial_codeword_domains=state.ac_codeword_domains,
                         required_end=expected_end if state.completed_blocks + 1 == block_count else None,
                     ):
                         if expected_end is not None and ac_state.next_bit > expected_end:
@@ -1341,6 +1398,85 @@ def infer_ac_anchored_prefixes(
         if not completed:
             return ()
         states = _select_ac_state_beam(tuple(completed.values()), max_states=max_states)
+    return states
+
+
+def infer_known_dc_ac_prefixes(
+    entropy: bytes,
+    dc_table: HuffmanTable,
+    *,
+    block_count: int,
+    max_states: int = 128,
+    start_bit: int = 0,
+    ac_symbol_count: int | None = None,
+    initial_code_to_symbol: tuple[tuple[str, int], ...] = (),
+    allowed_symbols: tuple[int, ...] | None = None,
+) -> tuple[AcAnchoredPrefix, ...]:
+    """Infer a shared AC table after consecutive blocks with a known DC table.
+
+    Each DC code and its amplitude width are decoded from the surviving DHT
+    before the unknown AC parser runs.  Consequently every returned boundary
+    is anchored in source entropy, rather than in an assumed Annex-K AC table.
+    """
+    if (
+        dc_table.table_class != 0
+        or not dc_table.codes
+        or isinstance(block_count, bool)
+        or not isinstance(block_count, int)
+        or block_count <= 0
+        or isinstance(max_states, bool)
+        or not isinstance(max_states, int)
+        or max_states <= 0
+        or isinstance(start_bit, bool)
+        or not isinstance(start_bit, int)
+        or start_bit < 0
+        or initial_code_to_symbol
+        and not can_extend_to_canonical_ac_table(
+            initial_code_to_symbol,
+            symbol_count=ac_symbol_count,
+        )
+    ):
+        return ()
+    bits = _entropy_bits(entropy)
+    if bits is None or start_bit >= len(bits):
+        return ()
+    dc_lookup = {
+        f"{code.code:0{code.bit_length}b}": code.symbol
+        for code in dc_table.codes
+    }
+    states = (AcAnchoredPrefix(tuple(sorted(initial_code_to_symbol)), start_bit, 0),)
+    for _ in range(block_count):
+        expanded: list[AcAnchoredPrefix] = []
+        for state in states:
+            decoded_dc = _decode_symbol(bits, state.next_bit, dc_lookup)
+            if decoded_dc is None:
+                continue
+            category, dc_end = decoded_dc
+            ac_start = dc_end + category
+            if ac_start > len(bits):
+                continue
+            for ac_state in infer_ac_anchored_prefixes(
+                entropy,
+                block_count=1,
+                max_states=max_states,
+                start_bit=ac_start,
+                ac_symbol_count=ac_symbol_count,
+                initial_code_to_symbol=state.code_to_symbol,
+                allowed_symbols=allowed_symbols,
+            ):
+                expanded.append(
+                    AcAnchoredPrefix(
+                        ac_state.code_to_symbol,
+                        ac_state.next_bit,
+                        state.completed_blocks + 1,
+                        1,
+                        state.nonzero_count + ac_state.nonzero_count,
+                        state.weighted_energy + ac_state.weighted_energy,
+                    )
+                )
+        if not expanded:
+            return ()
+        states = _select_ac_state_beam(tuple(expanded), max_states=max_states)
     return states
 
 

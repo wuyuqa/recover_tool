@@ -39,12 +39,15 @@ _PYPDF_SCRIPT = r"""
 import json, sys, warnings
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
-result = {"opened": False, "completed": False, "page_count": 0, "dangling_refs": 0, "warnings": []}
+result = {"opened": False, "completed": False, "page_count": 0, "dangling_refs": 0, "visible_text_payload_bytes": 0, "warnings": []}
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
     try:
         reader = PdfReader(sys.argv[1], strict=False)
         result["page_count"] = len(reader.pages)
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            result["visible_text_payload_bytes"] += len(text.encode("utf-8"))
         seen = set()
         def walk(value):
             if isinstance(value, IndirectObject):
@@ -203,6 +206,7 @@ def validate_pdf(path: Path) -> ValidationResult:
         "orphan_object_count": 0,
         "resynchronized_page_count": 0,
         "rendered_nonblank_pages": 0,
+        "visible_text_payload_bytes": 0,
     }
     pike, pike_warnings = _run_child(_PIKEPDF_SCRIPT, path, "pikepdf")
     pypdf, pypdf_warnings = _run_child(_PYPDF_SCRIPT, path, "pypdf")
@@ -214,6 +218,7 @@ def validate_pdf(path: Path) -> ValidationResult:
         rendered_pages=int(rendered.get("rendered_pages", 0)),
         non_blank_pages=int(rendered.get("non_blank_pages", 0)),
         rendered_nonblank_pages=int(rendered.get("non_blank_pages", 0)),
+        visible_text_payload_bytes=max(0, int(pypdf.get("visible_text_payload_bytes", 0))),
         object_count=int(pike.get("object_count", 0)),
         dangling_refs=int(pypdf.get("dangling_refs", 0)),
         warning_count=len(warning_messages),

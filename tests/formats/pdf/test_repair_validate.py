@@ -478,6 +478,28 @@ def test_complete_unlinked_jpeg_is_wrapped_in_a_renderable_pdf(tmp_path: Path) -
     assert validate_pdf(output).loadable is True
 
 
+def test_headerless_complete_ascii85_jpeg_is_wrapped_in_a_renderable_pdf(tmp_path: Path) -> None:
+    jpeg = baseline_jpeg((12, 8))
+    encoded = base64.a85encode(jpeg, adobe=True)
+    source = (
+        b"%PDF-1.7\ncorrupted-prefix << /Type /XObject /Subtype /Image "
+        b"/Width 12 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+        b"/Filter [/ASCII85Decode /DCTDecode] /Length "
+        + str(len(encoded)).encode("ascii")
+        + b" >>\nstream\n"
+        + encoded
+        + b"\nendstream\n%%EOF\n"
+    )
+
+    plans = generate_pdf_plans(source, parse_pdf(source))
+
+    plan = next(plan for plan in plans if plan.name == "pdf.image_xobject_reconstruction")
+    output = tmp_path / "orphan-image-wrapper.pdf"
+    output.write_bytes(apply_patch_plan(source, plan))
+    assert jpeg in output.read_bytes()
+    assert validate_pdf(output).loadable is True
+
+
 def test_validator_captures_parser_repair_warnings_and_reduces_score(tmp_path: Path):
     clean = minimal_pdf(text="visible")
     damaged = re.sub(rb"(?<=startxref\n)\d+", b"1", clean)
@@ -489,6 +511,21 @@ def test_validator_captures_parser_repair_warnings_and_reduces_score(tmp_path: P
     assert result.metrics["warning_count"] >= 1
     assert result.structural_score < 1.0
     assert result.metrics["non_blank_pages"] == 1
+
+
+def test_validator_reports_visible_text_payload_bytes(tmp_path: Path):
+    path = tmp_path / "visible-text.pdf"
+    source, _, _ = _orphan_dependency_pdf()
+    canonical = next(
+        plan
+        for plan in generate_pdf_plans(source, parse_pdf(source))
+        if plan.name == "canonical_pdf_reconstruction"
+    )
+    path.write_bytes(apply_patch_plan(source, canonical))
+
+    result = validate_pdf(path)
+
+    assert result.metrics["visible_text_payload_bytes"] >= len("Recovered".encode("utf-8"))
 
 
 def test_generation_collision_keeps_one_page_and_matching_kids_reference():

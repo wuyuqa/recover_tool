@@ -12,6 +12,12 @@ from recover_tool.formats.jpeg.long_search import SearchEvidence
 
 
 class SearchStore:
+    """Checkpoint candidates, ranking coverage before raw bit count.
+
+    MCU coverage is the stronger signal for preserving image content. A
+    candidate with more decoded MCUs is therefore retained even when a
+    shorter candidate happens to consume more entropy bits.
+    """
     def __init__(self, path: Path, *, source_sha256: str, config_sha256: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(path)
@@ -31,16 +37,44 @@ class SearchStore:
                     identity TEXT PRIMARY KEY,
                     verified_bits INTEGER NOT NULL,
                     verified_mcus INTEGER NOT NULL,
-                    payload TEXT NOT NULL
+                    payload TEXT NOT NULL,
+                    loadable INTEGER NOT NULL DEFAULT 0,
+                    content_yield REAL NOT NULL DEFAULT 0,
+                    non_uniform_pixels INTEGER NOT NULL DEFAULT 0,
+                    decoded_pixels INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS best_output (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     verified_bits INTEGER NOT NULL,
                     verified_mcus INTEGER NOT NULL,
+                    loadable INTEGER NOT NULL DEFAULT 0,
+                    content_yield REAL NOT NULL DEFAULT 0,
+                    non_uniform_pixels INTEGER NOT NULL DEFAULT 0,
                     output BLOB NOT NULL
                 );
                 """
             )
+            columns = {row[1] for row in self._connection.execute("PRAGMA table_info(evidence)")}
+            for name, definition in (
+                ("loadable", "INTEGER NOT NULL DEFAULT 0"),
+                ("content_yield", "REAL NOT NULL DEFAULT 0"),
+                ("non_uniform_pixels", "INTEGER NOT NULL DEFAULT 0"),
+                ("decoded_pixels", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in columns:
+                    self._connection.execute(
+                        f"ALTER TABLE evidence ADD COLUMN {name} {definition}"
+                    )
+            best_columns = {row[1] for row in self._connection.execute("PRAGMA table_info(best_output)")}
+            for name, definition in (
+                ("loadable", "INTEGER NOT NULL DEFAULT 0"),
+                ("content_yield", "REAL NOT NULL DEFAULT 0"),
+                ("non_uniform_pixels", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in best_columns:
+                    self._connection.execute(
+                        f"ALTER TABLE best_output ADD COLUMN {name} {definition}"
+                    )
             self._bind_meta("source_sha256", source_sha256, "source hash")
             self._bind_meta("config_sha256", config_sha256, "configuration hash")
             self._connection.commit()
@@ -63,36 +97,51 @@ class SearchStore:
         identity = f"{evidence.topology_id}:{evidence.table_sha256}"
         self._connection.execute(
             """
-            INSERT INTO evidence(identity, verified_bits, verified_mcus, payload)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO evidence(
+                identity, verified_bits, verified_mcus, payload,
+                loadable, content_yield, non_uniform_pixels, decoded_pixels
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(identity) DO UPDATE SET
                 verified_bits=excluded.verified_bits,
                 verified_mcus=excluded.verified_mcus,
                 payload=excluded.payload
-            WHERE excluded.verified_bits > evidence.verified_bits
-               OR (excluded.verified_bits = evidence.verified_bits
-                   AND excluded.verified_mcus > evidence.verified_mcus)
+            WHERE excluded.verified_mcus > evidence.verified_mcus
+               OR (excluded.verified_mcus = evidence.verified_mcus
+                   AND excluded.verified_bits > evidence.verified_bits)
             """,
-            (identity, evidence.verified_bits, evidence.verified_mcus, payload),
+            (
+                identity,
+                evidence.verified_bits,
+                evidence.verified_mcus,
+                payload,
+                int(evidence.loadable),
+                evidence.content_yield,
+                evidence.non_uniform_pixels,
+                evidence.decoded_pixels,
+            ),
         )
         current = self._connection.execute(
-            "SELECT verified_bits, verified_mcus FROM best_output WHERE id = 1"
+            "SELECT verified_bits, verified_mcus, loadable, content_yield, non_uniform_pixels FROM best_output WHERE id = 1"
         ).fetchone()
-        if current is None or (
-            evidence.verified_bits > current[0]
-            or evidence.verified_bits == current[0]
-            and evidence.verified_mcus > current[1]
-        ):
+        # Entropy coverage is authoritative. Pixel metrics only break ties or
+        # reject visibly empty candidates; Pillow can decode a canvas beyond
+        # the independently verified MCU prefix.
+        candidate_key = (evidence.verified_mcus, int(evidence.loadable), evidence.content_yield, evidence.non_uniform_pixels, evidence.verified_bits)
+        current_key = None if current is None else (current[1], current[2], current[3], current[4], current[0])
+        if current_key is None or candidate_key > current_key:
             self._connection.execute(
                 """
-                INSERT INTO best_output(id, verified_bits, verified_mcus, output)
-                VALUES (1, ?, ?, ?)
+                INSERT INTO best_output(id, verified_bits, verified_mcus, loadable, content_yield, non_uniform_pixels, output)
+                VALUES (1, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     verified_bits=excluded.verified_bits,
                     verified_mcus=excluded.verified_mcus,
+                    loadable=excluded.loadable,
+                    content_yield=excluded.content_yield,
+                    non_uniform_pixels=excluded.non_uniform_pixels,
                     output=excluded.output
                 """,
-                (evidence.verified_bits, evidence.verified_mcus, output),
+                (evidence.verified_bits, evidence.verified_mcus, int(evidence.loadable), evidence.content_yield, evidence.non_uniform_pixels, output),
             )
         self._connection.commit()
 
@@ -100,7 +149,8 @@ class SearchStore:
         row = self._connection.execute(
             """
             SELECT payload FROM evidence
-            ORDER BY verified_bits DESC, verified_mcus DESC, identity ASC
+            ORDER BY verified_mcus DESC, loadable DESC, content_yield DESC,
+                     non_uniform_pixels DESC, verified_bits DESC, identity ASC
             LIMIT 1
             """
         ).fetchone()

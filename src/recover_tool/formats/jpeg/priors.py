@@ -10,6 +10,7 @@ import json
 from hashlib import sha256
 from itertools import product
 from pathlib import Path
+from typing import Mapping
 
 from recover_tool.formats.jpeg.coefficients import HuffmanTable, parse_huffman_tables
 from recover_tool.formats.jpeg.model import JpegFrame, JpegScan, JpegStructure
@@ -365,6 +366,42 @@ def _quantization_signature(payloads: tuple[bytes, ...]) -> tuple[tuple[int, int
     if not tables:
         return None
     return tuple((table_id, precision, values) for table_id, (precision, values) in sorted(tables.items()))
+
+
+def headerless_encoder_fingerprint(structure: JpegStructure) -> tuple[object, ...] | None:
+    """Identify sibling headerless streams without trusting damaged DHT bytes."""
+    if structure.frames or structure.scans:
+        return None
+    quantization = _quantization_signature(
+        tuple(segment.payload for segment in structure.quantization_segments)
+    )
+    if quantization is None:
+        return None
+    app_segments = tuple(
+        (segment.marker, segment.payload)
+        for segment in structure.segments
+        if 0xE0 <= segment.marker <= 0xEF
+    )
+    # Sibling damaged files may retain complementary DHT selectors. Keep those
+    # definitions as per-source hard constraints during candidate validation,
+    # not as a prerequisite for discovering the sibling group.
+    return app_segments, quantization
+
+
+def group_headerless_sources(
+    sources: Mapping[str, bytes],
+) -> tuple[tuple[str, ...], ...]:
+    groups: dict[tuple[object, ...], list[str]] = {}
+    for name, data in sorted(sources.items()):
+        fingerprint = headerless_encoder_fingerprint(parse_jpeg(data))
+        if fingerprint is not None:
+            groups.setdefault(fingerprint, []).append(name)
+    return tuple(
+        sorted(
+            (tuple(names) for names in groups.values() if len(names) >= 2),
+            key=lambda names: names,
+        )
+    )
 
 
 def _same_quantization(prior: JpegPrior, payloads: tuple[bytes, ...]) -> bool:

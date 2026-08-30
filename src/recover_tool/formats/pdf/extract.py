@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from collections import deque
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
+from pathlib import Path
 import zlib
 import base64
 import re
 
+from fontTools.pens.recordingPen import RecordingPen
+from fontTools.ttLib import TTFont
 from PIL import Image
 
 from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, RecoveredText
@@ -30,6 +34,12 @@ _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _MAX_CONTENT_NESTING = 64
 _MAX_WARNING_XOBJECTS = 4096
 _SUPPORTED_CONTENT_FILTERS = frozenset({b"ASCII85Decode", b"FlateDecode"})
+_WINDOWS_FONT_ALIASES = {
+    "simhei": "simhei.ttf",
+    "fangsong": "simfang.ttf",
+    "kaiti": "simkai.ttf",
+    "simsun": "simsun.ttc",
+}
 
 
 def _jpeg_decodes(payload: bytes) -> bool:
@@ -57,6 +67,117 @@ def _validated_dct_payload(stream_data: bytes) -> bytes | None:
     # structural and Pillow validation; no entropy bytes are invented.
     candidate = stream_data[start:] + b"\xff\xd9"
     return candidate if _jpeg_decodes(candidate) else None
+
+
+def _validated_truncated_dct_prefix(stream_data: bytes) -> bytes | None:
+    """Close a source-derived JPEG prefix only at the container boundary."""
+    start = stream_data.find(b"\xff\xd8")
+    if start < 0:
+        return None
+    candidate = stream_data[start:] + b"\xff\xd9"
+    return candidate if _jpeg_decodes(candidate) else None
+
+
+def _ascii85_prefix_before_corruption(encoded: bytes) -> tuple[bytes, int] | None:
+    """Decode source ASCII85 only through its first objectively invalid group.
+
+    The returned offset excludes the corrupt group.  This preserves a valid
+    JPEG prefix without treating an unknown ASCII85 value as recoverable data.
+    """
+    output = bytearray()
+    group = bytearray()
+    group_start = 0
+    cursor = 0
+    if encoded.startswith(b"<~"):
+        cursor = 2
+    while cursor < len(encoded):
+        byte = encoded[cursor]
+        if byte in b"\x00\x09\x0a\x0b\x0c\x0d\x20":
+            cursor += 1
+            continue
+        if byte == ord("~") and encoded[cursor + 1 : cursor + 2] == b">":
+            return None
+        if byte == ord("z"):
+            if group:
+                return bytes(output), group_start
+            output.extend(b"\x00\x00\x00\x00")
+            cursor += 1
+            continue
+        if not 33 <= byte <= 117:
+            return bytes(output), group_start if group else cursor
+        if not group:
+            group_start = cursor
+        group.append(byte)
+        cursor += 1
+        if len(group) != 5:
+            continue
+        value = 0
+        for digit in group:
+            value = value * 85 + digit - 33
+        if value > 0xFFFFFFFF:
+            return bytes(output), group_start
+        output.extend(value.to_bytes(4, "big"))
+        group.clear()
+    return None
+
+
+def _decode_complete_ascii85(encoded: bytes) -> bytes:
+    stripped = encoded.strip()
+    if stripped.startswith(b"<~"):
+        terminator = stripped.find(b"~>", 2)
+        if terminator >= 0:
+            stripped = stripped[: terminator + 2]
+        return base64.a85decode(stripped, adobe=True)
+    terminator = stripped.find(b"~>")
+    if terminator >= 0:
+        stripped = stripped[:terminator]
+    return base64.a85decode(stripped, adobe=False)
+
+
+def _ascii85_single_symbol_resync(encoded: bytes) -> tuple[bytes, int, int] | None:
+    """Remove one uniquely proven extra symbol from the first overflow group."""
+    group_positions: list[int] = []
+    cursor = 2 if encoded.startswith(b"<~") else 0
+    while cursor < len(encoded):
+        byte = encoded[cursor]
+        if byte in b"\x00\x09\x0a\x0b\x0c\x0d\x20":
+            cursor += 1
+            continue
+        if byte == ord("~") and encoded[cursor + 1 : cursor + 2] == b">":
+            return None
+        if byte == ord("z"):
+            if group_positions:
+                return None
+            cursor += 1
+            continue
+        if not 33 <= byte <= 117:
+            return None
+        group_positions.append(cursor)
+        cursor += 1
+        if len(group_positions) != 5:
+            continue
+        value = 0
+        for position in group_positions:
+            value = value * 85 + encoded[position] - 33
+        if value <= 0xFFFFFFFF:
+            group_positions.clear()
+            continue
+
+        valid: list[tuple[bytes, int, int]] = []
+        terminator = encoded.find(b"~>")
+        consumed = terminator + 2 if terminator >= 0 else len(encoded)
+        for position in group_positions:
+            candidate = encoded[:position] + encoded[position + 1 :]
+            try:
+                decoded = _decode_complete_ascii85(candidate)
+            except (ValueError, base64.binascii.Error):
+                continue
+            jpeg = _validated_dct_payload(decoded)
+            if jpeg is not None:
+                valid.append((jpeg, position, consumed))
+        unique = {(payload, position, end) for payload, position, end in valid}
+        return next(iter(unique)) if len(unique) == 1 else None
+    return None
 
 
 def _object_identity(image: PdfObject) -> str:
@@ -402,6 +523,68 @@ def _parse_tounicode_cmap(stream: bytes) -> dict[bytes, str]:
     return cmap
 
 
+def _glyph_signature(font: TTFont, glyph_name: str) -> bytes:
+    pen = RecordingPen()
+    font.getGlyphSet()[glyph_name].draw(pen)
+    return sha256(repr(pen.value).encode("utf-8")).digest()
+
+
+@lru_cache(maxsize=16)
+def _system_font_unicode_signatures(base_font: str) -> dict[bytes, str]:
+    normalized = re.sub(r"^[A-Z]{6}\+", "", base_font).lower().replace(" ", "")
+    filename = _WINDOWS_FONT_ALIASES.get(normalized)
+    if filename is None:
+        return {}
+    path = Path("C:/Windows/Fonts") / filename
+    if not path.is_file():
+        return {}
+    try:
+        font = TTFont(path, lazy=True)
+        matches: dict[bytes, set[str]] = {}
+        for codepoint, glyph_name in (font.getBestCmap() or {}).items():
+            matches.setdefault(_glyph_signature(font, glyph_name), set()).add(chr(codepoint))
+        return {signature: next(iter(values)) for signature, values in matches.items() if len(values) == 1}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def _font_program_unicode_map(
+    font_dictionary: tuple[tuple[bytes, PdfValue], ...],
+    physical: dict[tuple[int, int], PdfObject],
+) -> dict[bytes, str]:
+    entries = dict(font_dictionary)
+    base_font = entries.get(b"BaseFont")
+    descriptor_reference = _reference(entries.get(b"FontDescriptor"))
+    descriptor = physical.get(descriptor_reference) if descriptor_reference is not None else None
+    font_file_reference = _reference(_entry(descriptor, b"FontFile2")) if descriptor is not None else None
+    font_file = physical.get(font_file_reference) if font_file_reference is not None else None
+    payload = font_file.stream.decoded if font_file is not None and font_file.stream is not None else None
+    if not isinstance(base_font, bytes) or not payload:
+        return {}
+    try:
+        base_name = base_font.decode("ascii")
+    except UnicodeDecodeError:
+        return {}
+    signatures = _system_font_unicode_signatures(base_name)
+    if not signatures:
+        return {}
+    try:
+        subset = TTFont(BytesIO(payload), lazy=True)
+        code_to_glyph: dict[int, str] = {}
+        for table in subset["cmap"].tables:
+            code_to_glyph.update(table.cmap)
+        recovered: dict[bytes, str] = {}
+        for code, glyph_name in code_to_glyph.items():
+            if not 0 <= code <= 255:
+                continue
+            character = signatures.get(_glyph_signature(subset, glyph_name))
+            if character is not None:
+                recovered[bytes((code,))] = character
+        return recovered
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
 def _font_to_unicode_maps(
     resources: PdfValue | None,
     physical: dict[tuple[int, int], PdfObject],
@@ -429,6 +612,10 @@ def _font_to_unicode_maps(
             if parsed:
                 result[name] = parsed
                 continue
+        inferred = _font_program_unicode_map(font_dictionary, physical)
+        if inferred:
+            result[name] = inferred
+            continue
         # Type0 fonts may carry the mapping on a descendant font.
         descendants = entries.get(b"DescendantFonts")
         if isinstance(descendants, tuple):
@@ -560,6 +747,10 @@ def _text_from_tokens(
 def _text_to_string(payload: bytes) -> str:
     if payload.startswith(b"\xfe\xff"):
         return payload[2:].decode("utf-16-be", errors="replace")
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
     return payload.decode("latin-1", errors="replace")
 
 
@@ -610,10 +801,75 @@ def _extract_text(
             page_texts.append(
                 (
                     page_index,
-                    "".join(page_chunks),
+                    "\n".join(page_chunks),
                     (min(start for start, _ in page_ranges), max(end for _, end in page_ranges)),
                 )
             )
+    # Damaged page trees can leave valid Page objects orphaned from the
+    # catalog. Recover their directly referenced content streams as additional
+    # pages when they were not already visited above.
+    visited_pages = {id(page) for page, _, _ in pages}
+    orphan_index = len(pages) + 1
+    for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
+        if id(page) in visited_pages or _entry(page, b"Type") != b"Page":
+            continue
+        contents = _references(_entry(page, b"Contents"))
+        if not contents:
+            continue
+        resources = _entry(page, b"Resources")
+        page_chunks: list[str] = []
+        page_ranges: list[tuple[int, int]] = []
+        fonts = _usable_resource_names(resources, b"Font", physical)
+        font_maps = _font_to_unicode_maps(resources, physical)
+        for reference in contents:
+            content = physical.get(reference)
+            stream = content.stream if content is not None else None
+            if stream is None or not stream.valid or stream.decoded is None:
+                continue
+            tokens = _tokenize_content(stream.decoded)
+            extracted = _text_from_tokens(tokens, fonts, font_maps) if tokens is not None else None
+            if not extracted:
+                continue
+            remaining = _MAX_TEXT_BYTES - total
+            if remaining <= 0:
+                break
+            text_part = extracted.encode("utf-8")[:remaining].decode("utf-8", errors="ignore")
+            source_range = (stream.data_offset, stream.data_end_offset)
+            chunks.append(RecoveredText(text_part, (source_range,)))
+            page_chunks.append(text_part)
+            page_ranges.append(source_range)
+            total += len(text_part.encode("utf-8"))
+        if page_chunks and page_ranges:
+            page_texts.append((orphan_index, "\n".join(page_chunks), (min(a for a, _ in page_ranges), max(b for _, b in page_ranges))))
+            orphan_index += 1
+            warnings.append("orphan_page_recovered")
+    # Last-resort recovery for damaged page dictionaries: retain unreferenced
+    # content streams that contain a complete text section and decode to a
+    # meaningful amount of printable text. This is intentionally conservative
+    # and only activates when page-linked text is sparse.
+    if sum(len(chunk.text) for chunk in chunks) < 2048:
+        linked_ranges = {rng for chunk in chunks for rng in chunk.source_ranges}
+        for obj in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
+            stream = obj.stream
+            if stream is None or not stream.valid or stream.decoded is None:
+                continue
+            source_range = (stream.data_offset, stream.data_end_offset)
+            if source_range in linked_ranges or b"BT" not in stream.decoded or b"ET" not in stream.decoded:
+                continue
+            tokens = _tokenize_content(stream.decoded)
+            extracted = _text_from_tokens(tokens, (), {}) if tokens is not None else None
+            if not extracted or sum(ch.isalnum() for ch in extracted) < 24:
+                continue
+            remaining = _MAX_TEXT_BYTES - total
+            if remaining <= 0:
+                break
+            text_part = extracted.encode("utf-8")[:remaining].decode("utf-8", errors="ignore")
+            chunks.append(RecoveredText(text_part, (source_range,), ("orphan_text_stream_recovered",)))
+            page_texts.append((orphan_index, text_part, source_range))
+            orphan_index += 1
+            total += len(text_part.encode("utf-8"))
+            linked_ranges.add(source_range)
+            warnings.append("orphan_text_stream_recovered")
     full_text = "".join(chunk.text for chunk in chunks)
     selection = select_pdf_body(tuple(page_texts))
     if selection.full_text != full_text:
@@ -631,6 +887,8 @@ def _extract_text(
         warnings.append(
             f"text_exclusion:{exclusion.start}:{exclusion.end}:{exclusion.reason}:{encoded}"
         )
+    # Submission text follows the page-body selector so repeated headers,
+    # footers and standalone page numbers do not pollute the competition TXT.
     text = selection.submission_text if selection.exclusions else full_text
     ranges = tuple(source_range for chunk in chunks for source_range in chunk.source_ranges)
     if selection.exclusions and text:
@@ -646,6 +904,156 @@ def _extract_text(
 
 def _positive_integer(value: PdfValue | None) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+_ORPHAN_ASCII85_DCT_STREAM = re.compile(
+    rb"<<(?P<dictionary>(?:(?!>>).){0,32768})>>[ \t\r\n]*stream(?:\r\n|\n|\r)",
+    re.DOTALL,
+)
+
+
+def _orphan_ascii85_dct_images(
+    data: bytes,
+) -> tuple[tuple[RecoveredArtifact, bool, bool, bool], ...]:
+    """Recover complete image streams whose PDF object header was deleted.
+
+    This intentionally recognizes a narrow, self-contained shape: a complete
+    image dictionary, an exact declared stream length, Adobe ASCII85 decoding,
+    and a strictly loadable JPEG.  The stream itself remains the provenance
+    range; no boundary or image bytes are synthesized.
+    """
+    images: list[tuple[RecoveredArtifact, bool, bool, bool]] = []
+    for match in _ORPHAN_ASCII85_DCT_STREAM.finditer(data):
+        dictionary = match.group("dictionary")
+        if not (
+            re.search(rb"/Type\s*/XObject\b", dictionary)
+            and re.search(rb"/Subtype\s*/Image\b", dictionary)
+            and re.search(rb"/Filter\s*\[\s*/ASCII85Decode\s*/DCTDecode\s*\]", dictionary)
+        ):
+            continue
+        length_match = re.search(rb"/Length\s+(\d+)\b", dictionary)
+        if length_match is None:
+            continue
+        length = int(length_match.group(1))
+        start = match.end()
+        end = start + length
+        if length <= 0:
+            continue
+        encoded = data[start:min(end, len(data))]
+        source_ranges = ((start, min(end, len(data))),)
+        partial = False
+        length_recovered = False
+        ascii85_resynced = False
+        try:
+            payload = base64.a85decode(encoded, adobe=True)
+        except (ValueError, base64.binascii.Error):
+            # Some damaged PDFs retain a complete Adobe ASCII85 stream but
+            # have a corrupt /Length. Accept a physical terminator only when
+            # it is unique in a bounded neighborhood and the resulting JPEG
+            # independently validates.
+            boundary_window_end = min(len(data), max(end, start) + 32768)
+            boundaries = tuple(
+                boundary.start() + 2
+                for boundary in re.finditer(
+                    rb"~>[ \t\r\n]*endstream[ \t\r\n]*endobj\b",
+                    data[start:boundary_window_end],
+                )
+            )
+            recovered_payload = None
+            if len(boundaries) == 1:
+                recovered_end = start + boundaries[0]
+                recovered_encoded = data[start:recovered_end]
+                try:
+                    decoded = base64.a85decode(recovered_encoded, adobe=True)
+                except (ValueError, base64.binascii.Error):
+                    pass
+                else:
+                    if _validated_dct_payload(decoded) is not None:
+                        encoded = recovered_encoded
+                        end = recovered_end
+                        payload = decoded
+                        recovered_payload = decoded
+                        length_recovered = True
+            if recovered_payload is None:
+                resynced = _ascii85_single_symbol_resync(encoded)
+                if resynced is not None:
+                    payload, removed, consumed = resynced
+                    end = start + consumed
+                    source_ranges = (
+                        (start, start + removed),
+                        (start + removed + 1, end),
+                    )
+                    length_recovered = consumed != length
+                    ascii85_resynced = True
+                else:
+                    prefix = _ascii85_prefix_before_corruption(encoded)
+                    if prefix is None:
+                        continue
+                    payload, consumed = prefix
+                    end = start + consumed
+                    source_ranges = ((start, end),)
+                    partial = True
+            else:
+                source_ranges = ((start, end),)
+        # The declared PDF stream may include harmless bytes after JPEG EOI.
+        # Keep only the independently decodable JPEG, while retaining the full
+        # declared ASCII85 stream as provenance.
+        payload = (
+            _validated_truncated_dct_prefix(payload)
+            if partial
+            else _validated_dct_payload(payload)
+        )
+        if payload is None:
+            continue
+        images.append(
+            (
+                RecoveredArtifact("image", payload, "image/jpeg", source_ranges),
+                partial,
+                length_recovered,
+                ascii85_resynced,
+            )
+        )
+    return tuple(images)
+
+
+def _orphan_encoded_text_streams(data: bytes, physical: dict[tuple[int, int], PdfObject]) -> tuple[RecoveredText, ...]:
+    """Decode unreferenced ASCII85/Flate streams containing page text."""
+    result: list[RecoveredText] = []
+    pattern = re.compile(rb"<<(?P<dict>(?:(?!>>).){0,8192})>>\s*stream\r?\n", re.DOTALL)
+    for match in pattern.finditer(data):
+        dictionary = match.group("dict")
+        if b"/ASCII85Decode" not in dictionary or b"/FlateDecode" not in dictionary:
+            continue
+        end = data.find(b"endstream", match.end())
+        if end < 0 or end - match.end() > 2_000_000:
+            continue
+        encoded = data[match.end() : end].rstrip(b"\r\n")
+        try:
+            decoded = zlib.decompress(base64.a85decode(encoded, adobe=True))
+        except Exception:
+            continue
+        start_bt, end_et = decoded.find(b"BT"), decoded.rfind(b"ET")
+        if start_bt < 0 or end_et <= start_bt:
+            continue
+        payload = decoded[start_bt : end_et + 2]
+        # Reuse every surviving page font map; orphan streams commonly belong
+        # to a page whose dictionary was damaged, while the font object remains.
+        font_names: set[bytes] = set()
+        font_maps: dict[bytes, dict[bytes, str]] = {}
+        for page in physical.values():
+            if _entry(page, b"Type") != b"Page":
+                continue
+            resources = _inherited(page, b"Resources", physical)
+            font_names.update(_usable_resource_names(resources, b"Font", physical))
+            font_maps.update(_font_to_unicode_maps(resources, physical))
+        tokens = _tokenize_content(payload)
+        mapped = _text_from_tokens(tokens, frozenset(font_names), font_maps) if tokens is not None else None
+        if mapped and sum(ch.isalnum() for ch in mapped) >= 16:
+            result.append(RecoveredText(mapped, ((match.start(), end + len(b"endstream")),), ("orphan_encoded_text_stream",)))
+            continue
+        # Without a surviving font map, raw string tokens are often glyph
+        # indices rather than Unicode text. Do not emit them as readable text.
+    return tuple(result)
 
 
 def _extract_images(
@@ -707,6 +1115,7 @@ def _extract_images(
     )
     images: list[RecoveredArtifact] = []
     digests: set[bytes] = set()
+    processed_stream_ranges: list[tuple[int, int]] = []
     total = 0
     for image in candidates:
         stream = image.stream
@@ -721,9 +1130,13 @@ def _extract_images(
             warnings.append("ambiguous_image_stream")
             continue
         stream_payload = data[stream.data_offset : stream.data_end_offset]
+        processed_stream_ranges.append((stream.data_offset, stream.data_end_offset))
         payload = stream_payload
         source_range = (stream.data_offset, stream.data_end_offset)
+        source_ranges_override: tuple[tuple[int, int], ...] | None = None
         payload_is_source = True
+        partial_ascii85_prefix = False
+        ascii85_resynced = False
         is_dct = bool(stream.filters and stream.filters[-1:] == (b"DCTDecode",))
         if is_dct and stream.decoded is not None:
             payload = stream.decoded
@@ -733,16 +1146,37 @@ def _extract_images(
                 payload = base64.a85decode(payload.strip(), adobe=True)
                 payload_is_source = False
             except (ValueError, base64.binascii.Error):
-                payload = b""
+                resynced = _ascii85_single_symbol_resync(payload)
+                if resynced is not None:
+                    payload, removed, consumed = resynced
+                    source_ranges_override = (
+                        (stream.data_offset, stream.data_offset + removed),
+                        (stream.data_offset + removed + 1, stream.data_offset + consumed),
+                    )
+                    ascii85_resynced = True
+                else:
+                    prefix = _ascii85_prefix_before_corruption(payload)
+                    payload = prefix[0] if prefix is not None else b""
+                    if prefix is not None:
+                        source_range = (stream.data_offset, stream.data_offset + prefix[1])
+                        partial_ascii85_prefix = True
                 payload_is_source = False
         if is_dct:
             missing_eoi = payload.find(b"\xff\xd8") >= 0 and payload.rfind(b"\xff\xd9") < payload.find(b"\xff\xd8")
-            validated_payload = _validated_dct_payload(payload)
+            validated_payload = (
+                _validated_truncated_dct_prefix(payload)
+                if partial_ascii85_prefix
+                else _validated_dct_payload(payload)
+            )
             if validated_payload is None:
                 warnings.append(f"invalid_image_stream:{_object_identity(image)}")
                 continue
             if missing_eoi and validated_payload.endswith(b"\xff\xd9"):
                 warnings.append("jpeg.eoi_repaired")
+            if partial_ascii85_prefix:
+                warnings.append("jpeg.partial_ascii85_prefix")
+            if ascii85_resynced:
+                warnings.append("pdf.ascii85_single_symbol_resync")
             if payload_is_source and validated_payload != stream_payload:
                 start = stream_payload.find(validated_payload)
                 source_range = (
@@ -793,16 +1227,57 @@ def _extract_images(
                 "image",
                 payload,
                 media_type,
-                (source_range,),
+                source_ranges_override or (source_range,),
             )
         )
         if (image.number, image.generation) not in reachable_keys:
             warnings.append(f"unlinked_image_xobject:{_object_identity(image)}")
+    # A damaged object prefix may make a complete image invisible to the PDF
+    # graph. Scan only bounded, fully decodable ASCII85+DCT streams so this is
+    # an extraction of original evidence rather than a speculative repair.
+    for artifact, partial, length_recovered, ascii85_resynced in _orphan_ascii85_dct_images(data):
+        if partial and any(
+            start <= artifact.source_ranges[0][0]
+            and artifact.source_ranges[-1][1] <= end
+            for start, end in processed_stream_ranges
+        ):
+            continue
+        digest = sha256(artifact.data).digest()
+        if digest in digests:
+            continue
+        if len(images) >= _MAX_IMAGES:
+            warnings.append("image_limit")
+            break
+        if len(artifact.data) > _MAX_IMAGE_BYTES - total:
+            warnings.append("image_bytes_limit")
+            continue
+        digests.add(digest)
+        total += len(artifact.data)
+        images.append(artifact)
+        warnings.append("orphan_ascii85_dct_image")
+        if partial:
+            warnings.append("jpeg.partial_ascii85_prefix")
+        if length_recovered:
+            warnings.append("pdf.stream_length_recovered")
+        if ascii85_resynced:
+            warnings.append("pdf.ascii85_single_symbol_resync")
     return tuple(images)
 
 
 def _deduplicate(values: list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
+
+
+def _redundant_text_chunk(candidate: str, existing: tuple[RecoveredText, ...]) -> bool:
+    """Avoid appending an orphan stream that duplicates a page-linked chunk."""
+    normalized = "".join(candidate.split())
+    if len(normalized) < 64:
+        return False
+    for chunk in existing:
+        other = "".join(chunk.text.split())
+        if normalized in other or other in normalized:
+            return True
+    return False
 
 
 def extract_pdf_artifacts(data: bytes, graph: PdfGraph) -> RecoveredArtifacts:
@@ -813,7 +1288,37 @@ def extract_pdf_artifacts(data: bytes, graph: PdfGraph) -> RecoveredArtifacts:
     warnings: list[str] = []
     extractable_image_keys = _inspect_page_stream_warnings(graph, physical, warnings)
     pages = _eligible_pages(graph, physical)
+    if not pages:
+        # A missing optional XObject or embedded font program must not hide a
+        # separately verified page text stream.  Text extraction only needs a
+        # valid content stream and usable font/ToUnicode resources.
+        recovered_pages = []
+        for page in sorted(physical.values(), key=lambda item: (item.number, item.generation)):
+            if _entry(page, b"Type") != b"Page":
+                continue
+            resources = _inherited(page, b"Resources", physical)
+            if not _usable_resource_names(resources, b"Font", physical):
+                continue
+            refs = _references(_entry(page, b"Contents"))
+            if refs and all(
+                (content := physical.get(reference)) is not None
+                and content.stream is not None
+                and content.stream.valid
+                and content.stream.decoded is not None
+                for reference in refs
+            ):
+                recovered_pages.append((page, resources, ()))
+        pages = tuple(recovered_pages)
     text, text_ranges, text_chunks = _extract_text(pages, physical, warnings)
+    orphan_text = _orphan_encoded_text_streams(data, physical) if len(text.encode("utf-8")) < 4096 else ()
+    if orphan_text:
+        orphan_text = tuple(
+            chunk for chunk in orphan_text if not _redundant_text_chunk(chunk.text, text_chunks)
+        )
+        text_chunks = (*text_chunks, *orphan_text)
+        text = "\n".join(chunk.text for chunk in text_chunks)
+        text_ranges = tuple(range_ for chunk in text_chunks for range_ in chunk.source_ranges)
+        warnings.append("orphan_encoded_text_stream")
     images = _extract_images(
         pages,
         physical,

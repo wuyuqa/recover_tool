@@ -85,6 +85,36 @@ def test_repair_prefers_recovered_base64_text_over_qp_passthrough_when_padding_i
     assert not message.get_payload(decode=True).lstrip().startswith(b"UmVjb3ZlcmVk")
 
 
+def test_repair_rewraps_unframed_verified_jpeg_attachment_for_display() -> None:
+    from tests.builders.jpeg import baseline_jpeg
+
+    jpeg = baseline_jpeg(color=(20, 30, 40))
+    encoded = base64.b64encode(jpeg)
+    lines = b"\r\n".join(encoded[offset : offset + 76] for offset in range(0, len(encoded), 76))
+    damaged = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        b"Recovered note\r\n\r\n"
+        b"Content-Disposition: inline; filename=photo.jpg\r\n"
+        b"Content-ID: <photo@example.test>\r\n\r\n"
+        + lines
+        + b"\r\n"
+    )
+
+    plan = next(
+        candidate
+        for candidate in generate_eml_plans(damaged, parse_eml(damaged))
+        if candidate.name == "eml.rewrap_recovered_text_for_display"
+    )
+    message = BytesParser(policy=policy.default).parsebytes(apply_patch_plan(damaged, plan))
+
+    assert message.get_body(preferencelist=("plain",)) is not None
+    attachments = tuple(message.iter_attachments())
+    assert len(attachments) == 1
+    assert attachments[0].get_content_type() == "image/jpeg"
+    assert attachments[0].get_payload(decode=True) == jpeg
+
+
 def test_repair_drops_only_the_torn_qp_utf8_region_before_mime_rewrapping() -> None:
     """A syntactically valid but byte-corrupt QP record must not reach a UTF-8 client."""
     import quopri

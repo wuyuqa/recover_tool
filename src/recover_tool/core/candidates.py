@@ -102,6 +102,10 @@ def rank_candidates(
             ranked,
             key=lambda candidate: (
                 -(not candidate.validation.warnings),
+                # A PDF reconstructed from page content must retain visible
+                # source text rather than yielding to an image-only wrapper
+                # with a larger unrelated image payload.
+                -_metric(candidate.validation, "visible_text_payload_bytes"),
                 -_semantic_gain(source_validation, candidate.validation),
                 -max(0.0, _issue_count(source_validation) - _issue_count(candidate.validation)),
                 -_metric(candidate.validation, "full_stream_verified"),

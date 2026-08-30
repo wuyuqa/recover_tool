@@ -8,12 +8,45 @@ from recover_tool.formats.jpeg.priors import (
     build_optimized_jpeg_prior_pack,
     build_jpeg_prior_index,
     composite_headerless_jpeg_priors,
+    group_headerless_sources,
+    headerless_encoder_fingerprint,
     load_jpeg_prior_pack,
     matching_headerless_jpeg_priors,
     matching_jpeg_priors,
     matching_progressive_content_priors,
 )
 from tests.builders.jpeg import baseline_jpeg
+
+
+def _headerless_source(complete: bytes, *, entropy_suffix: bytes = b"") -> bytes:
+    parsed = parse_jpeg(complete)
+    scan = parsed.scans[0]
+    segments = tuple(
+        complete[segment.offset : segment.end_offset]
+        for segment in parsed.segments
+        if segment.marker in {0xE0, 0xE1, 0xDB, 0xC4}
+    )
+    return (
+        b"\xff\xd8"
+        + b"".join(segments)
+        + complete[scan.entropy_start : scan.entropy_end]
+        + entropy_suffix
+        + b"\xff\xd9"
+    )
+
+
+def test_groups_headerless_sources_by_surviving_encoder_evidence() -> None:
+    complete = baseline_jpeg(size=(32, 32))
+    first = _headerless_source(complete)
+    second = _headerless_source(complete, entropy_suffix=b"different-entropy")
+    changed = bytearray(first)
+    dqt = parse_jpeg(first).quantization_segments[0]
+    changed[dqt.offset + 5] ^= 1
+
+    assert headerless_encoder_fingerprint(parse_jpeg(first)) is not None
+    assert group_headerless_sources(
+        {"first": first, "changed": bytes(changed), "second": second}
+    ) == (("first", "second"),)
 
 
 def test_malformed_surviving_huffman_payload_is_ignored_not_raised() -> None:

@@ -278,6 +278,36 @@ def test_rank_candidates_prefers_higher_entropy_fidelity():
     assert rank_candidates(source, (low, high))[0].plan.name == "high"
 
 
+def test_rank_candidates_prefers_visible_pdf_text_over_image_only_wrapper():
+    source = ValidationResult(True, 1.0, 1.0, (), {"semantic_payload_bytes": 0})
+    image_only = CandidateResult(
+        plan("pdf.image_xobject_reconstruction", preservation=0.8),
+        Path("image-only.pdf"),
+        ValidationResult(
+            True,
+            1.0,
+            1.0,
+            (),
+            {"semantic_payload_bytes": 12_000, "visible_text_payload_bytes": 0},
+        ),
+        0,
+    )
+    text_page = CandidateResult(
+        plan("canonical_pdf_reconstruction", preservation=0.45),
+        Path("text-page.pdf"),
+        ValidationResult(
+            True,
+            1.0,
+            1.0,
+            (),
+            {"semantic_payload_bytes": 7_000, "visible_text_payload_bytes": 700},
+        ),
+        0,
+    )
+
+    assert rank_candidates(source, (image_only, text_page))[0].plan.name == "canonical_pdf_reconstruction"
+
+
 def test_rank_candidates_prefers_source_preserving_prefix_over_resized_headerless_preview():
     source = ValidationResult(True, 1.0, 1.0, (), {})
     partial = CandidateResult(

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import zlib
 import base64
+from io import BytesIO
+from pathlib import Path
 
+import pytest
+from PIL import Image
 from recover_tool.formats.pdf.extract import extract_pdf_artifacts
 from recover_tool.formats.pdf.extract import _decode_pdf_image
 
@@ -359,6 +363,90 @@ def test_extract_ascii85_dct_jpeg_with_missing_eoi_repairs_only_container_tail()
     assert "jpeg.eoi_repaired" in artifacts.warnings
 
 
+def test_extracts_substantial_ascii85_dct_prefix_up_to_first_corrupt_group() -> None:
+    buffer = BytesIO()
+    Image.effect_noise((256, 256), 80).convert("RGB").save(buffer, format="JPEG", quality=90)
+    jpeg = buffer.getvalue()
+    encoded = bytearray(base64.a85encode(jpeg, adobe=True))
+    # A five-character group whose base-85 value exceeds uint32 is a proven
+    # corruption point. All preceding bytes remain source-derived.
+    groups: list[int] = []
+    cursor = 2  # Adobe ASCII85 opening delimiter.
+    pending = 0
+    while cursor < len(encoded) - 2:
+        if encoded[cursor] == ord("z"):
+            cursor += 1
+            continue
+        if pending == 0:
+            groups.append(cursor)
+        pending = (pending + 1) % 5
+        cursor += 1
+    offset = groups[len(groups) // 2]
+    encoded[offset : offset + 5] = b"sT!tS"
+    source = _pdf_with_image(bytes(encoded), b"[/ASCII85Decode /DCTDecode]").replace(
+        b"/Width 16 /Height 16", b"/Width 256 /Height 256"
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert len(artifacts.images) == 1
+    assert artifacts.images[0].data.startswith(b"\xff\xd8")
+    assert artifacts.images[0].data.endswith(b"\xff\xd9")
+    assert len(artifacts.images[0].data) < len(jpeg)
+    start, end = artifacts.images[0].source_ranges[0]
+    assert source[start:end] == bytes(encoded[: end - start])
+    assert "jpeg.partial_ascii85_prefix" in artifacts.warnings
+
+
+@pytest.mark.parametrize("damaged_object_header", [False, True])
+def test_extracts_ascii85_dct_after_unique_single_symbol_resync(
+    damaged_object_header: bool,
+) -> None:
+    buffer = BytesIO()
+    Image.effect_noise((256, 256), 80).convert("RGB").save(
+        buffer,
+        format="JPEG",
+        quality=90,
+    )
+    jpeg = buffer.getvalue()
+    encoded = base64.a85encode(jpeg, adobe=False)
+    insertion = None
+    group_starts = []
+    pending = 0
+    for offset, byte in enumerate(encoded):
+        if byte == ord("z") and pending == 0:
+            continue
+        if pending == 0:
+            group_starts.append(offset)
+        pending = (pending + 1) % 5
+    for offset in group_starts[len(group_starts) // 3 :]:
+        group = b"s" + encoded[offset : offset + 4]
+        value = 0
+        for byte in group:
+            value = value * 85 + byte - 33
+        if value > 0xFFFFFFFF:
+            insertion = offset
+            break
+    assert insertion is not None
+    damaged = encoded[:insertion] + b"s" + encoded[insertion:] + b"~>"
+    source = _pdf_with_image(damaged, b"[/ASCII85Decode /DCTDecode]").replace(
+        b"/Width 16 /Height 16",
+        b"/Width 256 /Height 256",
+    )
+    if damaged_object_header:
+        source = source.replace(b"3 0 obj ", b"corrupted-object-prefix ")
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert [artifact.data for artifact in artifacts.images] == [jpeg]
+    stream_start = source.index(damaged)
+    assert artifacts.images[0].source_ranges == (
+        (stream_start, stream_start + insertion),
+        (stream_start + insertion + 1, stream_start + len(damaged)),
+    )
+    assert "pdf.ascii85_single_symbol_resync" in artifacts.warnings
+
+
 def test_extract_pdf_text_uses_tounicode_cmap_for_custom_font_codes() -> None:
     cmap = (
         b"/CIDInit /ProcSet findresource begin\n"
@@ -387,6 +475,34 @@ def test_extract_pdf_text_uses_tounicode_cmap_for_custom_font_codes() -> None:
     artifacts = extract_pdf_artifacts(source, parse_pdf(source))
 
     assert artifacts.text == "\u4f60\u597d"
+
+
+def test_extract_pdf_text_repairs_strict_utf8_read_as_latin1() -> None:
+    expected = "\u4e5f\u8bb8\u8fd9\u5c31\u662f\u5927\u81ea\u7136\u7684\u9b54\u529b"
+    content = b"BT /F1 12 Tf (" + expected.encode("utf-8") + b") Tj ET"
+    source = _pdf_with_resources(
+        content,
+        b"<< /Font << /F1 << /Type /Font /Subtype /TrueType /BaseFont /SimHei >> >> >>",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.text == expected
+
+
+@pytest.mark.integration
+def test_preliminary_03_recovers_missing_tounicode_from_embedded_font() -> None:
+    sample = Path("初赛数据集/damaged/03_20")
+    system_font = Path(r"C:\Windows\Fonts\simhei.ttf")
+    if not sample.exists() or not system_font.exists():
+        pytest.skip("preliminary sample or matching system font is unavailable")
+
+    source = sample.read_bytes()
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert artifacts.text
+    assert not any(0x7F <= ord(character) <= 0x9F for character in artifacts.text)
+    assert "也许这就是大自然的魔力" in artifacts.text
 
 
 def _pdf_with_unlinked_valid_and_truncated_dct() -> bytes:
@@ -475,3 +591,85 @@ def test_extracts_complete_unlinked_image_xobject_with_provenance() -> None:
     assert [artifact.data for artifact in artifacts.images] == [jpeg]
     assert artifacts.images[0].source_ranges
     assert "unlinked_image_xobject:3 0" in artifacts.warnings
+
+
+def test_extracts_complete_ascii85_dct_image_when_object_header_is_damaged() -> None:
+    jpeg = baseline_jpeg(color=(105, 115, 125))
+    encoded = base64.a85encode(jpeg, adobe=True)
+    # The image dictionary and bounded stream survive, but its ``N 0 obj``
+    # prefix is gone, so the regular object graph cannot own this image.
+    source = (
+        b"%PDF-1.7\n"
+        b"corrupted-object-prefix << /Type /XObject /Subtype /Image "
+        b"/Width 16 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+        b"/Filter [/ASCII85Decode /DCTDecode] /Length "
+        + str(len(encoded)).encode("ascii")
+        + b" >>\nstream\n"
+        + encoded
+        + b"\nendstream\n"
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert [artifact.data for artifact in artifacts.images] == [jpeg]
+    start, end = artifacts.images[0].source_ranges[0]
+    assert source[start:end] == encoded
+    assert "orphan_ascii85_dct_image" in artifacts.warnings
+
+
+def test_extracts_ascii85_dct_image_using_unique_terminator_when_length_is_wrong() -> None:
+    jpeg = baseline_jpeg(color=(125, 135, 145))
+    encoded = base64.a85encode(jpeg, adobe=True)
+    source = (
+        b"%PDF-1.7\ncorrupted-object-prefix << /Type /XObject /Subtype /Image "
+        b"/Width 16 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+        b"/Filter [/ASCII85Decode /DCTDecode] /Length "
+        + str(len(encoded) + 105).encode("ascii")
+        + b" >>\nstream\n"
+        + encoded
+        + b"endstream\nendobj\n"
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert [artifact.data for artifact in artifacts.images] == [jpeg]
+    start, end = artifacts.images[0].source_ranges[0]
+    assert source[start:end] == encoded
+    assert "pdf.stream_length_recovered" in artifacts.warnings
+
+
+def test_extracts_headerless_ascii85_dct_prefix_up_to_first_corrupt_group() -> None:
+    buffer = BytesIO()
+    Image.effect_noise((256, 256), 80).convert("RGB").save(buffer, format="JPEG", quality=90)
+    jpeg = buffer.getvalue()
+    encoded = bytearray(base64.a85encode(jpeg, adobe=True))
+    groups: list[int] = []
+    cursor = 2
+    pending = 0
+    while cursor < len(encoded) - 2:
+        if encoded[cursor] == ord("z"):
+            cursor += 1
+            continue
+        if pending == 0:
+            groups.append(cursor)
+        pending = (pending + 1) % 5
+        cursor += 1
+    offset = groups[len(groups) // 2]
+    encoded[offset : offset + 5] = b"sT!tS"
+    source = (
+        b"%PDF-1.7\ncorrupted-object-prefix << /Type /XObject /Subtype /Image "
+        b"/Width 256 /Height 256 /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+        b"/Filter [/ASCII85Decode /DCTDecode] /Length "
+        + str(len(encoded)).encode("ascii")
+        + b" >>\nstream\n"
+        + encoded
+        + b"\nendstream\n"
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert len(artifacts.images) == 1
+    assert artifacts.images[0].data.startswith(b"\xff\xd8")
+    assert artifacts.images[0].data.endswith(b"\xff\xd9")
+    assert len(artifacts.images[0].data) < len(jpeg)
+    assert "jpeg.partial_ascii85_prefix" in artifacts.warnings

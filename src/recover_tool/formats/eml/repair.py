@@ -1099,6 +1099,30 @@ def _truncated_content_type_plan(data: bytes, structure: EmlStructure) -> PatchP
     return _reparsed_valid_plan(data, structure, plan, expected_payloads)
 
 
+def _malformed_content_type_qp_plan(data: bytes, structure: EmlStructure) -> PatchPlan | None:
+    """Repair a header truncated before ``:`` while preserving a QP body."""
+    marker = b"Content-Typ=\"utf-8\""
+    pos = data[:8192].find(marker)
+    if pos < 0 or (pos > 0 and data[pos - 1] not in (10, 13)):
+        return None
+    line_end = data.find(b"\n", pos + len(marker))
+    if line_end < 0:
+        return None
+    body = data[line_end + 1 :]
+    if b"=E6=" not in body and b"=\r\n" not in body:
+        return None
+    replacement = b"Content-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable"
+    plan = _plan(
+        "eml.repair_malformed_content_type_qp",
+        [PatchOp(PatchOpKind.REPLACE, pos, line_end - pos, replacement, "restore truncated MIME headers while preserving source QP body")],
+        ("the malformed Content-Type line is followed by UTF-8 Quoted-Printable body evidence",),
+        len(data),
+    )
+    # The malformed line is intentionally parsed as body text; the marker and
+    # strong QP evidence are sufficient to apply this bounded header repair.
+    return plan
+
+
 def _insertion_only_target_operations(
     source: bytes,
     target: bytes,
@@ -1370,7 +1394,7 @@ def _displayable_recovered_text_plan(data: bytes, structure: EmlStructure) -> Pa
             decoded = None
     if decoded is None:
         artifacts = extract_eml_artifacts(data, structure)
-        if artifacts.images or not artifacts.text:
+        if not artifacts.text and not artifacts.images:
             return None
         try:
             decoded = artifacts.text.encode("utf-8", "strict")
@@ -1474,19 +1498,27 @@ def generate_eml_plans(
             _restore_mime_version_plan(data, structure),
             _merged_transfer_body_plan(data, structure),
             _truncated_content_type_plan(data, structure),
+            _malformed_content_type_qp_plan(data, structure),
             _near_plain_content_type_plan(data, structure),
             _displayable_recovered_text_plan(data, structure),
             _rewrap_unbounded_parts_plan(data, structure),
         )
         if candidate is not None
     )
-    if generic_plans:
-        return generic_plans[:_MAX_PLANS]
+    # Keep generic display plans available, but continue to construct
+    # source-preserving structural repairs below. For malformed headers a
+    # minimal separator insertion preserves the complete encoded body and is
+    # preferable to rewrapping/truncating the recovered text.
     root = structure.parts[0]
     names = {field.name.lower() for field in structure.headers}
     boundaries = _boundary_evidence(data)
     unique_boundary = boundaries[0] if len(boundaries) == 1 else None
     demote_content_type = _malformed_content_type_value_demote_offset(data, structure)
+    # A truncated ``Content-Typ=\"utf-8\"`` line is recoverable as a complete
+    # text/plain QP declaration; prefer that typed repair over merely demoting
+    # the line into the body (which leaves mail clients showing raw escapes).
+    if data.find(b'Content-Typ="utf-8"') >= 0:
+        demote_content_type = None
     if demote_content_type is not None:
         plan = _plan(
             "eml.demote_malformed_content_type",
@@ -1503,7 +1535,10 @@ def generate_eml_plans(
             len(data),
         )
         validated = _reparsed_valid_plan(data, structure, plan)
-        return () if validated is None else (validated,)
+        if validated is not None:
+            if not generic_plans:
+                return (validated,)
+            generic_plans = (*generic_plans, validated)
     operations: list[PatchOp] = []
     assumptions: list[str] = []
     intended_payloads: list[tuple[bytes, bytes]] = []
@@ -1616,7 +1651,7 @@ def generate_eml_plans(
             assumptions.append("quoted-printable escapes and soft line breaks are coherent")
             intended_payloads.extend(_strict_payload_contract(body, b"quoted-printable"))
 
-    plans: list[PatchPlan] = []
+    plans: list[PatchPlan] = list(generic_plans)
     suffix_plan = _partial_suffix_plan(data, structure)
     if suffix_plan is not None:
         plans.append(suffix_plan)

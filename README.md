@@ -1,164 +1,92 @@
-# RecoverTool 6.0
+# RecoverTool
 
-RecoverTool 是一款针对竞赛数据集的离线损坏文件恢复工具。它会分析每个源文件，将其识别为 PDF、JPG 或 EML，构建基于源文件的修复候选方案，使用标准解析器验证候选方案，并导出恢复内容及竞赛相关产物。
+离线文件修复与内容提取工具，支持 PDF、JPEG、EML。工具会先识别文件类型，再生成并验证多个修复候选，最后输出可打开的修复文件和可评分的文本/图片材料。
 
-该工具运行时无需参考文件。结构先验信息可作为离线库或数据包提供。先验信息可提供格式结构，但不得提供图像或文本载荷的字节内容。
+## 输入
 
-## 环境要求
+输入可以是单个受损文件，也可以是包含受损文件的目录。文件名不要求带扩展名，例如 `初赛数据集/damaged/09_20`。
 
-- Windows PowerShell
-- Python 3.11
-- 以可编辑模式安装项目：
+## 常用命令
 
 ```powershell
-py -3.11 -m pip install -e .
+# 检查文件类型和损坏特征
+py -3.11 -m recover_tool.cli inspect <受损文件>
+
+# 修复单个文件
+py -3.11 -m recover_tool.cli repair <受损文件> --output <输出目录>
+
+# 批量修复并生成审计记录
+py -3.11 -m recover_tool.cli batch <受损目录> `
+  --output <输出目录> --audit <审计目录>
+
+# 长时搜索困难 JPEG 的结构候选（可断点续跑）
+py -3.11 -m recover_tool.cli jpeg-long-search <受损文件> `
+  --store <search.sqlite> --output <best-prior.jpg> `
+  --prior-candidates 10000
 ```
 
-请在仓库根目录下执行命令。
-
-## 输入布局
-
-初赛数据集使用无扩展名的损坏文件。通常布局如下：
-
-```text
-初赛数据集/
-  README.txt
-  damaged/
-    01_6
-    02_20
-    ...
-```
-
-文件名仅为标识符。类型检测依据文件字节内容，而非文件扩展名。
-
-## 无限制或有限制恢复
-
-主命令 `repair` 和 `batch` 对 PDF、JPG 和 EML 应用相同的限制：
-
-- 默认 `--timeout` 为每文件 300 秒；传入 `--timeout 0` 表示不设每文件墙钟时间限制。
-- 默认 `--max-candidates` 为 1024；传入 `--max-candidates 0` 表示不设工具级候选方案数量限制。
-- 正数超时会在指定秒数后停止当前文件的处理。
-- 正数候选数量限制会在验证完指定数量候选后停止。
-- 达到限制时，会保留当前已验证的最佳候选方案，并在审计记录中记录限制警告。
-
-零值表示对所有格式均无限制，并非仅适用于 JPEG。某种格式也可能在以下情况提前结束：其有限证据支持的候选空间被穷举、找到完整证明，或不存在更多源证据。
-
-## 检查单个文件
+## 完整 CLI
 
 ```powershell
-py -3.11 -m recover_tool.cli inspect `
-  '.\初赛数据集\damaged\09_20'
-```
+# 构建离线 JPEG 先验包
+py -3.11 -m recover_tool.cli build-jpeg-prior-pack <JPEG目录> `
+  --output <priors.json> --origin user_library `
+  --license "自有数据" --source-name "my-library"
 
-该命令为只读操作，输出 JSON，包含检测到的类型、证据、损坏问题及源文件验证信息。
+# 估计可恢复内容上限（可选 reference）
+py -3.11 -m recover_tool.cli content-ceiling <受损目录> `
+  --audit <审计目录> --output <恢复目录> `
+  --report <ceiling.json> [--reference <reference目录>]
 
-## 恢复单个文件
-
-```powershell
-py -3.11 -m recover_tool.cli repair `
-  '.\初赛数据集\damaged\09_20' `
-  --output '.artifacts\single-09'
-```
-
-带限制示例：
-
-```powershell
-py -3.11 -m recover_tool.cli repair `
-  '.\初赛数据集\damaged\09_20' `
-  --output '.artifacts\single-09' `
-  --timeout 3600 `
-  --max-candidates 10000
-```
-
-输出文件按检测到的类型命名，例如 `09.jpg`、`09.pdf` 或 `09.eml`。审计 JSON 写入输出文件同目录，记录所选方案、哈希值、警告、验证指标及提取的产物。
-
-## 恢复完整初赛数据集
-
-```powershell
-py -3.11 -m recover_tool.cli batch `
-  '.\初赛数据集\damaged' `
-  --output '.artifacts\preliminary-recovery\recover' `
-  --audit '.artifacts\preliminary-recovery\audit' `
-  --workers 1
-```
-
-如需无限制运行，请显式传入 `--timeout 0 --max-candidates 0`。使用 `--workers 1` 可确保按文件逐一确定性执行；增加该值可在独立文件间并行处理。
-
-`batch` 命令返回：
-
-- 退出码 `0`：仅当每个请求的文件均生成主输出文件；
-- 退出码 `1`：当一个或多个文件仍为 UNKNOWN 或未能生成主输出文件。
-
-退出码 `1` 不会丢弃已成功处理的文件。请查看审计目录以了解每个失败的原因。
-
-## 离线 JPEG 长时搜索
-
-对于难以处理的无头 JPEG，专用命令可运行可恢复的结构先验阶段，并将状态存储于 SQLite：
-
-```powershell
-py -3.11 -m recover_tool.cli jpeg-long-search `
-  '.\初赛数据集\damaged\69_20' `
-  --store '.artifacts\jpeg-long-search\69\search.sqlite' `
-  --output '.artifacts\jpeg-long-search\69\best-prior.jpg'
-```
-
-该命令为调查性命令，非自动提交替换。候选方案仅在满足源哈希绑定、解析器验证、干净边界检查，且与当前已提交结果比较后确有严格改进时，才会复制到正式提交目录。使用相同存储路径重新运行可恢复已完成候选的断点续搜。
-
-可选的离线先验来源：
-
-```powershell
---jpeg-prior-library '.\my-jpeg-library'
---jpeg-prior-pack '.\my-priors.json'
-```
-
-## 竞赛输出
-
-竞赛提交目录必须包含：
-
-```text
-初赛正式提交_6.0/
-  results.xlsx
-  recover/
-    01.jpg / 01.pdf / 01.eml
-    01.txt
-    01-1.jpg, 01-2.jpg, ...
-```
-
-具体文件取决于检测到的类型和提取的产物。`results.xlsx` 中每一行对应一个样本，包含样本编号、检测类型、主恢复文件名及产物引用。生成工作簿后请勿手动重命名产物。
-
-从审计目录编译提交预览：
-
-```powershell
-py -3.11 -m recover_tool.cli content-ceiling `
-  '.\初赛数据集\damaged' `
-  --audit '.artifacts\preliminary-recovery\audit' `
-  --output '.artifacts\preliminary-recovery\recover' `
-  --report '.artifacts\preliminary-recovery\content-ceiling.json'
-
+# 按竞赛模板整理提交目录并生成 Excel
 py -3.11 -m recover_tool.cli compile-submission-preview `
-  --audit '.artifacts\preliminary-recovery\audit' `
-  --output '.artifacts\preliminary-recovery\recover' `
-  --manifest '.artifacts\preliminary-recovery\content-ceiling.json' `
-  --destination '.\初赛正式提交_6.0' `
-  --workbook '.\初赛正式提交_6.0\results.xlsx'
+  --audit <审计目录> --output <恢复目录> `
+  --destination <提交目录> --workbook <results.xlsx> `
+  --manifest <manifest.json>
 ```
 
-`content-ceiling` 是内部源证据审计。由于没有原始参考文件，它无法计算官方 LCS 或像素匹配得分。
+所有命令都会在标准输出打印 JSON 摘要；失败时返回非零退出码。
 
-## 验证内容
+`inspect` 输出检测类型、损坏区间和诊断信息；`repair` 输出单文件修复结果；`batch` 输出每个文件的结果并写入审计目录；`jpeg-long-search` 输出候选数量、验证证据和最佳 JPEG；`content-ceiling` 输出理论可恢复内容清单；`compile-submission-preview` 输出最终提交目录和工作簿路径。
 
-- JPG：解析器可加载性、尺寸、熵/MCU 证据、霍夫曼有效性，以及源文件/输出文件哈希。
-- PDF：严格解析器加载、页面存在性、文本产物，以及源流可恢复时的图像产物。
-- EML：CRLF 结构、MIME 解析器缺陷、字符集有效性、显示安全文本，以及 EML 正文与 TXT 产物之间的一致性。
+`repair` 和 `batch` 支持 `--timeout`、`--max-candidates`；设置为 `0` 表示不设上限。JPEG 先验库可通过 `--jpeg-prior-library` 或 `--jpeg-prior-pack` 指定。
 
-当字节确实从损坏源文件中缺失时，工具会记录理论恢复极限，而不会捏造载荷内容。
+### JPEG 先验引用
 
-## 开发检查
-
-使用 Python 3.11 解释器运行测试：
+工具每次运行都会自动加载随源码打包的内置先验包。还可以叠加外部先验：
 
 ```powershell
-py -3.11 -m pytest -q
+# 直接索引一个目录中的完整 JPEG（可重复指定多个目录）
+py -3.11 -m recover_tool.cli batch <受损目录> `
+  --output <输出目录> --audit <审计目录> `
+  --jpeg-prior-library .\priors\jpeg-library
+
+# 引用已经生成的 JSON 先验包（可重复指定多个包）
+py -3.11 -m recover_tool.cli repair <受损文件> --output <输出目录> `
+  --jpeg-prior-pack .\priors\public-pack.json
+
+# 长搜索同样支持这两个参数
+py -3.11 -m recover_tool.cli jpeg-long-search <受损文件> `
+  --store <search.sqlite> --output <best.jpg> `
+  --jpeg-prior-library .\priors\jpeg-library `
+  --jpeg-prior-pack .\priors\public-pack.json
 ```
 
-RecoverTool 6.0 基线在将任何新的长时搜索候选方案纳入正式提交之前，均已通过完整测试套件。
+目录库只提取 JPEG 头部、尺寸、采样和 Huffman/量化表等结构特征，不复制完整图片内容；JSON 包由 `build-jpeg-prior-pack` 生成。外部先验用于扩大候选覆盖率，所有最终输出仍必须通过源数据验证。
+
+## 输出
+
+修复输出目录包含：
+
+- 修复后的主文件（`.pdf`、`.jpg` 或 `.eml`）；
+- 提取出的文本（`.txt`）；
+- 从 PDF/EML 中抢救出的图片材料（按序号命名的 `.jpg`）；
+- `audit.json`：类型识别、候选、验证状态和源数据范围。
+
+批处理不会凭空补写无法由源数据证明的内容；对 JPEG 会优先保留可验证的完整候选，必要时保留可解码的局部扫描结果。
+
+## 竞赛提交
+
+将修复文件和材料按竞赛模板命名后，使用项目提供的结果预览/工作簿命令生成 `results.xlsx`。提交前检查工作簿引用的每个文件均存在，且图片可由标准查看器打开。
+
+运行环境要求 Python 3.11，并安装 `requirements.txt` 中的依赖。

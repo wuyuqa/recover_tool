@@ -165,6 +165,102 @@ def _verified_base64_prefix(raw: bytes) -> tuple[bytes, tuple[int, int]] | None:
     return None
 
 
+def _strict_utf8_text_fragment(data: bytes) -> bool:
+    if len(data) < 12 or b"\x00" in data:
+        return False
+    try:
+        text = data.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return False
+    return all(character.isprintable() or character in "\r\n\t" for character in text) and sum(
+        character.isalpha() for character in text
+    ) >= 4
+
+
+def _longest_utf8_prefix(data: bytes) -> tuple[bytes, int, int] | None:
+    best: tuple[bytes, int, int] | None = None
+    for start in range(min(3, len(data))):
+        try:
+            data[start:].decode("utf-8", "strict")
+            failure = len(data) - start
+        except UnicodeDecodeError as error:
+            failure = error.start
+        for end in range(start + failure, start, -1):
+            candidate = data[start:end]
+            if _strict_utf8_text_fragment(candidate):
+                if best is None or len(candidate) > len(best[0]):
+                    best = (candidate, start, end)
+                break
+    return best
+
+
+def _longest_utf8_suffix(data: bytes) -> tuple[bytes, int, int] | None:
+    best: tuple[bytes, int, int] | None = None
+    for end_trim in range(min(3, len(data))):
+        end = len(data) - end_trim
+        for start in range(end):
+            candidate = data[start:end]
+            if _strict_utf8_text_fragment(candidate):
+                if best is None or len(candidate) > len(best[0]):
+                    best = (candidate, start, end)
+                break
+    return best
+
+
+def _verified_base64_damaged_record_segments(
+    raw: bytes,
+) -> tuple[tuple[bytes, tuple[int, int]], ...]:
+    """Recover UTF-8 fragments anchored to both ends of one short Base64 record."""
+    lines: list[tuple[int, int]] = []
+    cursor = 0
+    while cursor < len(raw):
+        start = cursor
+        while cursor < len(raw) and raw[cursor] not in (10, 13):
+            cursor += 1
+        end = cursor
+        if cursor < len(raw):
+            cursor += 2 if raw[cursor] == 13 and cursor + 1 < len(raw) and raw[cursor + 1] == 10 else 1
+        lines.append((start, end))
+    recovered: list[tuple[bytes, tuple[int, int]]] = []
+    for index, (start, end) in enumerate(lines):
+        record = raw[start:end]
+        if not (
+            16 <= len(record) <= 152
+            and len(record) != 76
+            and re.fullmatch(rb"[A-Za-z0-9+/]+={0,2}", record) is not None
+            and index >= 3
+            and index + 1 < len(lines)
+            and all(
+                re.fullmatch(rb"[A-Za-z0-9+/]{76}", raw[left:right]) is not None
+                for left, right in lines[index - 3 : index]
+            )
+            and re.fullmatch(
+                rb"[A-Za-z0-9+/]{76}", raw[lines[index + 1][0] : lines[index + 1][1]]
+            )
+            is not None
+        ):
+            continue
+        aligned_end = len(record) - len(record) % 4
+        prefix_decoded = base64.b64decode(record[:aligned_end], validate=True)
+        prefix = _longest_utf8_prefix(prefix_decoded)
+        suffix_phase = len(record) % 4
+        suffix_record = record[suffix_phase:]
+        suffix_record = suffix_record[: len(suffix_record) - len(suffix_record) % 4]
+        suffix_decoded = base64.b64decode(suffix_record, validate=True)
+        suffix = _longest_utf8_suffix(suffix_decoded)
+        if prefix is not None:
+            prefix_data, decoded_start, decoded_end = prefix
+            source_start = start + (decoded_start // 3) * 4
+            source_end = min(end, start + ((decoded_end + 2) // 3) * 4)
+            recovered.append((prefix_data, (source_start, source_end)))
+        if suffix is not None and (prefix is None or suffix[0] != prefix[0]):
+            suffix_data, decoded_start, decoded_end = suffix
+            source_start = start + suffix_phase + (decoded_start // 3) * 4
+            source_end = min(end, start + suffix_phase + ((decoded_end + 2) // 3) * 4)
+            recovered.append((suffix_data, (source_start, source_end)))
+    return tuple(recovered)
+
+
 def _strict_unlabelled_quoted_printable_text(raw: bytes) -> bytes | None:
     """Return text only when repeated, fully valid QP syntax proves the encoding."""
     soft_breaks = raw.count(b"=\r\n") + raw.count(b"=\n")
@@ -636,6 +732,24 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
                 warnings.append("partial_base64_prefix")
                 if len(selected) < len(decoded):
                     warnings.append("text_limit")
+                for middle_decoded, (relative_start, relative_end) in _verified_base64_damaged_record_segments(raw):
+                    if text_bytes >= _MAX_TEXT_BYTES:
+                        warnings.append("text_limit")
+                        break
+                    middle_selected = middle_decoded[: _MAX_TEXT_BYTES - text_bytes]
+                    middle_text = middle_selected.decode("utf-8", "strict")
+                    middle_range = (part.body_offset + relative_start, part.body_offset + relative_end)
+                    text_chunks.append(middle_text)
+                    text_source_ranges.append(middle_range)
+                    recovered_text_chunks.append(
+                        RecoveredText(
+                            middle_text,
+                            (middle_range,),
+                            ("partial_base64_damaged_record",),
+                        )
+                    )
+                    text_bytes += len(middle_selected)
+                    warnings.append("partial_base64_damaged_record")
                 suffix = _verified_base64_suffix(raw)
                 if suffix is not None and text_bytes < _MAX_TEXT_BYTES:
                     suffix_decoded, (relative_start, relative_end) = suffix
@@ -742,13 +856,20 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
             )
         elif len(images) >= _MAX_IMAGES and _is_jpeg(decoded):
             warnings.append("image_limit")
-    if (
+    # A lost outer Content-Type must not hide an independently verifiable
+    # attachment.  Restrict this recovery to MIME roots without parsed child
+    # parts; each candidate still has to be a strict Base64 run containing a
+    # complete, loadable JPEG.
+    recover_unframed_runs = (
         root_has_mime_version
         and root is not None
-        and root.content_type is not None
-        and root.content_type.lower().startswith(b"multipart/")
         and not root.children
-    ):
+        and (
+            root.content_type is None
+            or root.content_type.lower().startswith(b"multipart/")
+        )
+    )
+    if recover_unframed_runs:
         raw = source[root.body_offset : root.body_end_offset]
         for decoded, (relative_start, relative_end) in _unframed_multipart_base64_runs(raw):
             source_range = (root.body_offset + relative_start, root.body_offset + relative_end)
@@ -758,7 +879,16 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
                     if len(images) >= _MAX_IMAGES:
                         break
                     images.append(RecoveredArtifact("image", image, "image/jpeg", (source_range,), ("embedded_unframed_run",)))
-                warnings.append("recovered_multipart_base64_run")
+                warnings.append(
+                    "recovered_multipart_base64_run"
+                    if root.content_type is not None
+                    else "recovered_unframed_base64_run"
+                )
+                continue
+            # With a lost root Content-Type, normal body text has already
+            # gone through the strict unlabelled-text path above.  This
+            # fallback exists solely to salvage otherwise invisible images.
+            if root.content_type is None:
                 continue
             try:
                 text = decoded.decode("utf-8", "strict")
@@ -770,9 +900,14 @@ def extract_eml_artifacts(source: bytes, structure: EmlStructure) -> RecoveredAr
             text_source_ranges.append(source_range)
             recovered_text_chunks.append(RecoveredText(text, (source_range,)))
             text_bytes += len(decoded)
-            warnings.append("recovered_multipart_base64_run")
+            warnings.append(
+                "recovered_multipart_base64_run"
+                if root.content_type is not None
+                else "recovered_unframed_base64_run"
+            )
+    final_text = "".join(text_chunks)
     return RecoveredArtifacts(
-        "".join(text_chunks),
+        final_text,
         tuple(images),
         tuple(warnings),
         tuple(text_source_ranges),

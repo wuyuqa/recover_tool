@@ -4,6 +4,7 @@ from recover_tool.formats.jpeg.coefficients import build_huffman_table, parse_hu
 from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.jpeg.huffman_inference import (
     AcAnchoredPrefix,
+    AcBoundaryPrefix,
     ChromaBoundaryPrefix,
     BaselineMcuPrefix,
     DcAnchoredPrefix,
@@ -19,6 +20,7 @@ from recover_tool.formats.jpeg.huffman_inference import (
     intersect_chroma_boundary_sequences,
     extend_chroma_boundary_prefixes,
     infer_ac_anchored_prefixes,
+    infer_known_dc_ac_prefixes,
     infer_baseline_mcu_prefixes,
     infer_dc_anchored_prefixes,
     infer_y_mcu_prefixes,
@@ -30,6 +32,7 @@ from recover_tool.formats.jpeg.huffman_inference import (
     screen_ac_table_candidates,
     screen_dc_table_candidates,
     screen_joint_mcu_candidates,
+    score_interleaved_y_mcu_groups,
     scan_baseline_entropy_mcus,
     verify_baseline_entropy,
     _mcu_state_rank,
@@ -93,6 +96,34 @@ def test_baseline_entropy_mcu_scan_is_independent_of_canvas_dimensions() -> None
     assert original == resized
     assert original.decoded_mcus == 2
     assert original.clean_end
+
+
+def test_y_group_scoring_rejects_a_zero_bit_chroma_interval() -> None:
+    dc_zero = build_huffman_table(b"\x00\x01" + b"\x00" * 15 + b"\x00")
+    ac_eob = build_huffman_table(b"\x10\x01" + b"\x00" * 15 + b"\x00")
+    # Four Y blocks consume eight bits.  A second group immediately follows,
+    # which is not a valid 4:2:0 MCU because Cb and Cr have no entropy bits.
+    entropy = bytes((0, 0))
+
+    permissive = score_interleaved_y_mcu_groups(
+        entropy,
+        dc_zero,
+        ac_eob,
+        max_groups=2,
+        max_chroma_bits=4,
+        minimum_chroma_bits=0,
+    )
+    constrained = score_interleaved_y_mcu_groups(
+        entropy,
+        dc_zero,
+        ac_eob,
+        max_groups=2,
+        max_chroma_bits=4,
+        minimum_chroma_bits=4,
+    )
+
+    assert permissive.group_count == 2
+    assert constrained.group_count == 1
 
 
 def test_baseline_entropy_mcu_scan_stops_at_an_explicit_candidate_screening_cap() -> None:
@@ -161,6 +192,18 @@ def test_ac_boundary_prefixes_accept_a_source_derived_symbol_pool() -> None:
     assert candidates[0].codeword_domains == (("0", frozenset((0x00,))),)
 
 
+def test_ac_boundary_prefixes_preserve_a_seeded_symbol_domain() -> None:
+    candidates = infer_ac_boundary_prefixes(
+        bytes((0b01111111,)),
+        start_bit=0,
+        block_count=1,
+        max_states=8,
+        initial_codeword_domains=(("0", frozenset((0x00,))),),
+    )
+
+    assert candidates == (AcBoundaryPrefix((("0", frozenset((0x00,))),), 1, 1),)
+
+
 def test_ac_boundary_prefixes_reject_code_shapes_outside_canonical_tree() -> None:
     # With two symbols a canonical JPEG tree cannot contain `0` and `11`
     # while reserving the mandatory all-ones padding path.
@@ -203,6 +246,21 @@ def test_chroma_boundary_prefixes_prune_past_proven_next_y_start() -> None:
 
     assert candidates
     assert all(candidate.next_bit <= 4 for candidate in candidates)
+
+
+def test_chroma_boundary_prefixes_continue_a_source_proven_seed_to_exact_end() -> None:
+    seed = ChromaBoundaryPrefix(0, (("0", 0),), (("1", frozenset((0x00,))),), 2)
+
+    candidates = infer_chroma_boundary_prefixes(
+        bytes((0b01010000,)),
+        start_bit=0,
+        block_count=2,
+        expected_end=4,
+        initial_states=(seed,),
+        max_states=16,
+    )
+
+    assert any(candidate.next_bit == 4 and candidate.completed_blocks == 4 for candidate in candidates)
 
 
 def test_chroma_sequence_intersection_keeps_only_shared_dc_and_ac_constraints() -> None:
@@ -418,6 +476,43 @@ def test_ac_anchored_inference_reuses_the_same_prefix_across_blocks() -> None:
         for candidate in candidates
     )
 
+
+def test_known_dc_ac_inference_preserves_one_ac_mapping_across_four_y_blocks() -> None:
+    dc_zero = build_huffman_table(b"\x00\x01" + b"\x00" * 15 + b"\x00")
+
+    candidates = infer_known_dc_ac_prefixes(
+        bytes((0b00000000,)),
+        dc_zero,
+        block_count=4,
+        max_states=16,
+        ac_symbol_count=1,
+    )
+
+    assert any(
+        candidate.completed_blocks == 4
+        and candidate.next_bit == 8
+        and dict(candidate.code_to_symbol) == {"0": 0x00}
+        for candidate in candidates
+    )
+
+
+def test_known_dc_ac_inference_extends_a_source_proven_ac_mapping() -> None:
+    dc_zero = build_huffman_table(b"\x00\x01" + b"\x00" * 15 + b"\x00")
+
+    candidates = infer_known_dc_ac_prefixes(
+        bytes((0b00000000,)),
+        dc_zero,
+        block_count=2,
+        max_states=16,
+        ac_symbol_count=1,
+        initial_code_to_symbol=(("0", 0x00),),
+    )
+
+    assert any(
+        candidate.completed_blocks == 2
+        and candidate.code_to_symbol == (("0", 0x00),)
+        for candidate in candidates
+    )
 
 def test_ac_anchored_inference_accepts_a_seed_codebook() -> None:
     candidates = infer_ac_anchored_prefixes(

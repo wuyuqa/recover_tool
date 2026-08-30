@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from io import BytesIO
+from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from recover_tool.formats.eml.analysis import analyze_eml_bytes
@@ -144,6 +146,58 @@ def test_extract_eml_artifacts_preserves_a_verified_base64_prefix_before_a_gap()
     assert "partial_base64_prefix" in artifacts.warnings
     assert "partial_base64_suffix" in artifacts.warnings
     assert artifacts.text_source_ranges
+
+
+def test_extract_eml_artifacts_recovers_utf8_from_both_sides_of_a_short_base64_record() -> None:
+    damaged_line_text = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申"
+    plain = b"A" * (57 * 5) + damaged_line_text.encode("utf-8") + b"B" * 500
+    encoded = __import__("base64").b64encode(plain)
+    lines = [encoded[index : index + 76] for index in range(0, len(encoded), 76)]
+    lines[5] = lines[5][:28] + lines[5][34:]
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n"
+        + b"\r\n".join(lines)
+        + b"\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert "甲乙丙丁戊己庚" in artifacts.text
+    assert "癸子丑寅卯辰巳午未申" in artifacts.text
+    assert artifacts.text.index("甲乙丙丁戊己庚") < artifacts.text.index("癸子丑寅卯辰巳午未申")
+    middle_ranges = [
+        chunk.source_ranges
+        for chunk in artifacts.text_chunks
+        if "partial_base64_damaged_record" in chunk.warnings
+    ]
+    assert middle_ranges[0] != middle_ranges[1]
+    assert "\ufffd" not in artifacts.text
+    assert "partial_base64_damaged_record" in artifacts.warnings
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("sample_name", "expected_fragments"),
+    [
+        ("04_12", ("我的手机相册变得更努", "和多元。它们")),
+        ("81_20", ("更多喜欢的作品。因为当我", "自由地去观察和")),
+        ("86_12", ("诱人的甜点、冒着热气的咖啡，",)),
+    ],
+)
+def test_preliminary_eml_recovers_text_inside_abnormal_base64_record(
+    sample_name: str,
+    expected_fragments: tuple[str, ...],
+) -> None:
+    sample = Path("初赛数据集/damaged") / sample_name
+    if not sample.exists():
+        pytest.skip("preliminary sample is unavailable")
+
+    source = sample.read_bytes()
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert all(fragment in artifacts.text for fragment in expected_fragments)
+    assert "\ufffd" not in artifacts.text
+    assert "partial_base64_damaged_record" in artifacts.warnings
 
 
 def test_extract_eml_artifacts_preserves_a_verified_base64_prefix_before_a_long_damaged_record() -> None:
@@ -428,3 +482,25 @@ def test_extract_eml_artifacts_splits_embedded_jpeg_from_unframed_run():
     source = b"MIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\r\n" + b"\r\n".join(encoded[i:i+76] for i in range(0, len(encoded), 76))
     artifacts = extract_eml_artifacts(source, parse_eml(source))
     assert len(artifacts.images) == 1
+
+
+def test_extract_eml_artifacts_recovers_unframed_jpeg_when_outer_content_type_is_lost():
+    import base64
+
+    jpeg = _jpeg_bytes()
+    encoded = base64.b64encode(jpeg)
+    lines = b"\r\n".join(encoded[index : index + 76] for index in range(0, len(encoded), 76))
+    source = (
+        b"From: sender@example.test\r\nMIME-Version: 1.0\r\n\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        b"partial text transfer\r\n\r\n"
+        b"Content-Disposition: inline; filename=photo.jpg\r\n"
+        b"Content-ID: <photo@example.test>\r\n\r\n"
+        + lines
+        + b"\r\n"
+    )
+
+    artifacts = extract_eml_artifacts(source, parse_eml(source))
+
+    assert [image.data for image in artifacts.images] == [jpeg]
+    assert "recovered_unframed_base64_run" in artifacts.warnings

@@ -391,6 +391,47 @@ def _bounded_stream_boundaries(data: bytes, payload_start: int, stop: int) -> tu
     return tuple(boundaries)
 
 
+def _filtered_stream_boundary(
+    data: bytes,
+    payload_start: int,
+    stop: int,
+    filters: tuple[bytes, ...],
+) -> tuple[int, int, int, bytes] | None:
+    """Prove a swallowed stream boundary from a complete filtered payload."""
+    if not filters:
+        return None
+    accepted: list[tuple[int, int, int, bytes]] = []
+    cursor = payload_start
+    for _ in range(128):
+        marker = data.find(b"endstream", cursor, stop)
+        if marker < 0:
+            break
+        marker_end = marker + 9
+        cursor = marker_end
+        if marker_end < len(data) and data[marker_end] not in _PDF_WHITESPACE + _PDF_DELIMITERS:
+            continue
+        endobj = _skip_source_space_and_comments(data, marker_end, stop)
+        if not data.startswith(b"endobj", endobj) or (
+            endobj + 6 < len(data) and data[endobj + 6] not in _PDF_WHITESPACE + _PDF_DELIMITERS
+        ):
+            continue
+        payload_end = marker
+        if payload_end > payload_start and data[payload_end - 1] == 0x0A:
+            payload_end -= 1
+            if payload_end > payload_start and data[payload_end - 1] == 0x0D:
+                payload_end -= 1
+        elif payload_end > payload_start and data[payload_end - 1] == 0x0D:
+            payload_end -= 1
+        try:
+            decoded = _decode_stream_filters(data[payload_start:payload_end], filters)
+        except (NotImplementedError, ValueError, zlib.error):
+            continue
+        accepted.append((payload_end, marker, endobj, decoded))
+        if len(accepted) > 1:
+            return None
+    return accepted[0] if len(accepted) == 1 else None
+
+
 def _parse_resynchronized_object(
     data: bytes,
     offset: int,
@@ -415,65 +456,98 @@ def _parse_resynchronized_object(
         return None
 
     dictionary = _dictionary_for(tokens, 3, value_end)
-    endobj_index: int
+    endobj_index: int | None
+    endobj_token: PdfToken
     stream: PdfStream | None = None
     if tokens[value_end].value == b"endobj":
         endobj_index = value_end
+        endobj_token = tokens[value_end]
     elif tokens[value_end].value == b"stream":
         stream_index = value_end
-        if tokens[3].kind != "DICT_START" or stream_index + 3 >= len(tokens):
-            return None
-        payload = tokens[stream_index + 1]
-        endstream = tokens[stream_index + 2]
-        endobj = tokens[stream_index + 3]
-        if payload.kind != "STREAM_DATA" or endstream.value != b"endstream" or endobj.value != b"endobj":
+        if tokens[3].kind != "DICT_START":
             return None
         payload_start = _stream_payload_source_start(data, tokens[stream_index].end_offset, window_stop)
-        if payload_start is None or payload.offset != payload_start:
+        if payload_start is None:
             return None
         declared_length = _entry(dictionary, b"Length")
-        direct_marker = None
-        if isinstance(declared_length, int) and declared_length >= 0 and payload_start + declared_length <= window_stop:
-            direct_marker = _direct_endstream_offset(data, payload_start + declared_length, window_stop)
-        if direct_marker != endstream.offset:
-            boundaries = _bounded_stream_boundaries(data, payload_start, window_stop)
-            if len(boundaries) != 1 or boundaries[0] != (endstream.offset, endobj.offset):
-                return None
-        endobj_index = stream_index + 3
-        stream = _stream_for(tokens, 3, endobj_index, dictionary)
-        if stream is None or not stream.valid:
-            return None
-        raw = data[stream.data_offset : stream.data_end_offset]
-        try:
-            decoded = _decode_stream_filters(raw, stream.filters) if stream.filters else raw
-        except ValueError as error:
-            category = "flate_expansion_bound" if "bound" in str(error) else "flate_decode"
-            _add_issue(issues, _issue(category, stream.data_offset, stream.data_end_offset, str(error)))
-            decoded = None
-        except (NotImplementedError, zlib.error):
-            decoded = None
-        stream = PdfStream(
-            stream.marker_offset,
-            stream.end_marker_offset,
-            stream.data_offset,
-            stream.data_end_offset,
-            stream.declared_length,
-            stream.valid,
-            stream.filters,
-            decoded,
+        filters = _entry(dictionary, b"Filter")
+        stream_filters = (
+            (filters,)
+            if isinstance(filters, bytes)
+            else tuple(item for item in filters if isinstance(item, bytes))
+            if isinstance(filters, tuple)
+            else ()
         )
+        tokenized_stream = stream_index + 3 < len(tokens)
+        if tokenized_stream:
+            payload = tokens[stream_index + 1]
+            endstream = tokens[stream_index + 2]
+            endobj_token = tokens[stream_index + 3]
+            tokenized_stream = (
+                payload.kind == "STREAM_DATA"
+                and payload.offset == payload_start
+                and endstream.value == b"endstream"
+                and endobj_token.value == b"endobj"
+            )
+        if tokenized_stream:
+            direct_marker = None
+            if isinstance(declared_length, int) and declared_length >= 0 and payload_start + declared_length <= window_stop:
+                direct_marker = _direct_endstream_offset(data, payload_start + declared_length, window_stop)
+            if direct_marker != endstream.offset:
+                boundaries = _bounded_stream_boundaries(data, payload_start, window_stop)
+                if len(boundaries) != 1 or boundaries[0] != (endstream.offset, endobj_token.offset):
+                    return None
+            endobj_index = stream_index + 3
+            stream = _stream_for(tokens, 3, endobj_index, dictionary)
+            if stream is None or not stream.valid:
+                return None
+            raw = data[stream.data_offset : stream.data_end_offset]
+            try:
+                decoded = _decode_stream_filters(raw, stream.filters) if stream.filters else raw
+            except ValueError as error:
+                category = "flate_expansion_bound" if "bound" in str(error) else "flate_decode"
+                _add_issue(issues, _issue(category, stream.data_offset, stream.data_end_offset, str(error)))
+                decoded = None
+            except (NotImplementedError, zlib.error):
+                decoded = None
+            stream = PdfStream(
+                stream.marker_offset,
+                stream.end_marker_offset,
+                stream.data_offset,
+                stream.data_end_offset,
+                stream.declared_length,
+                stream.valid,
+                stream.filters,
+                decoded,
+            )
+        else:
+            boundary = _filtered_stream_boundary(data, payload_start, window_stop, stream_filters)
+            if boundary is None:
+                return None
+            payload_end, marker, endobj_offset, decoded = boundary
+            endobj_index = None
+            endobj_token = PdfToken("KEYWORD", b"endobj", endobj_offset, endobj_offset + 6)
+            stream = PdfStream(
+                tokens[stream_index].offset,
+                marker,
+                payload_start,
+                payload_end,
+                declared_length if isinstance(declared_length, int) else None,
+                True,
+                stream_filters,
+                decoded,
+            )
     else:
         return None
 
-    references = _references_for(tokens, 3, endobj_index)
-    endobj = tokens[endobj_index]
+    references = _references_for(tokens, 3, endobj_index if endobj_index is not None else value_end)
     return PdfObject(
         number,
         generation,
         offset,
-        endobj.end_offset,
+        endobj_token.end_offset,
         tokens[2].end_offset,
-        endobj.offset,
+        endobj_token.offset,
         dictionary,
         references,
         stream,
