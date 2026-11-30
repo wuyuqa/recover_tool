@@ -14,6 +14,7 @@ from fontTools.ttLib import TTFont
 from PIL import Image
 
 from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, RecoveredText
+from recover_tool.formats.jpeg.parse import parse_jpeg
 from recover_tool.formats.pdf.model import PdfGraph, PdfObject, PdfToken, PdfValue
 from recover_tool.formats.pdf.text_select import select_pdf_body
 from recover_tool.formats.pdf.repair import (
@@ -34,6 +35,7 @@ _MAX_TEXT_BYTES = 4 * 1024 * 1024
 _MAX_CONTENT_NESTING = 64
 _MAX_WARNING_XOBJECTS = 4096
 _SUPPORTED_CONTENT_FILTERS = frozenset({b"ASCII85Decode", b"FlateDecode"})
+_RESERVED_JPEG_MARKER = re.compile(rb"\xff+[\x02-\xbf]")
 _WINDOWS_FONT_ALIASES = {
     "simhei": "simhei.ttf",
     "fangsong": "simfang.ttf",
@@ -69,16 +71,9 @@ def _validated_dct_payload(stream_data: bytes) -> bytes | None:
     return candidate if _jpeg_decodes(candidate) else None
 
 
-def _validated_truncated_dct_prefix(stream_data: bytes) -> bytes | None:
-    """Close a source-derived JPEG prefix only at the container boundary."""
-    start = stream_data.find(b"\xff\xd8")
-    if start < 0:
-        return None
-    candidate = stream_data[start:] + b"\xff\xd9"
-    return candidate if _jpeg_decodes(candidate) else None
-
-
-def _ascii85_prefix_before_corruption(encoded: bytes) -> tuple[bytes, int] | None:
+def _ascii85_prefix_before_corruption(
+    encoded: bytes, *, byte_limit: int | None = None
+) -> tuple[bytes, int] | None:
     """Decode source ASCII85 only through its first objectively invalid group.
 
     The returned offset excludes the corrupt group.  This preserves a valid
@@ -91,6 +86,10 @@ def _ascii85_prefix_before_corruption(encoded: bytes) -> tuple[bytes, int] | Non
     if encoded.startswith(b"<~"):
         cursor = 2
     while cursor < len(encoded):
+        if byte_limit is not None and len(output) >= byte_limit:
+            # A group can encode up to four bytes. Its entire encoded range
+            # is needed even when the last retained byte falls inside it.
+            return bytes(output[:byte_limit]), cursor
         byte = encoded[cursor]
         if byte in b"\x00\x09\x0a\x0b\x0c\x0d\x20":
             cursor += 1
@@ -119,6 +118,37 @@ def _ascii85_prefix_before_corruption(encoded: bytes) -> tuple[bytes, int] | Non
         output.extend(value.to_bytes(4, "big"))
         group.clear()
     return None
+
+
+def _validated_ascii85_jpeg_prefix(encoded: bytes) -> tuple[bytes, int] | None:
+    """Return a loadable partial JPEG and the encoded extent supporting it."""
+    prefix = _ascii85_prefix_before_corruption(encoded)
+    if prefix is None:
+        return None
+    data, consumed = prefix
+    start = data.find(b"\xff\xd8")
+    if start < 0:
+        return None
+    jpeg = data[start:]
+    candidate = jpeg + b"\xff\xd9"
+    if _jpeg_decodes(candidate):
+        return candidate, consumed
+
+    # Misaligned ASCII85 digits can produce illegal JPEG entropy *before*
+    # the first ASCII85 overflow. Close a baseline scan at the first
+    # reserved marker proven by the JPEG parser, then verify the result.
+    structure = parse_jpeg(jpeg)
+    if len(structure.frames) != 1 or structure.frames[0].marker != 0xC0 or len(structure.scans) != 1:
+        return None
+    scan = structure.scans[0]
+    end = scan.entropy_end
+    if not scan.valid or end <= scan.entropy_start or not _RESERVED_JPEG_MARKER.match(jpeg, end):
+        return None
+    candidate = jpeg[:end] + b"\xff\xd9"
+    if not _jpeg_decodes(candidate):
+        return None
+    bounded = _ascii85_prefix_before_corruption(encoded, byte_limit=start + end)
+    return (candidate, bounded[1]) if bounded is not None else None
 
 
 def _decode_complete_ascii85(encoded: bytes) -> bytes:
@@ -721,6 +751,8 @@ def _text_from_tokens(
                             active_font = operands[-2][1]  # type: ignore[assignment]
                     except (TypeError, ValueError):
                         pass
+            elif in_text and operator == b"T*":
+                output.append("\n")
             elif in_text and active_font is not None:
                 if operator in {b"Tj", b"'"} and operands and operands[-1][0] == "TEXT":
                     output.append(_decode_text_with_cmap(operands[-1][1], (font_maps or {}).get(active_font)))  # type: ignore[arg-type]
@@ -889,7 +921,7 @@ def _extract_text(
         )
     # Submission text follows the page-body selector so repeated headers,
     # footers and standalone page numbers do not pollute the competition TXT.
-    text = selection.submission_text if selection.exclusions else full_text
+    text = selection.submission_text
     ranges = tuple(source_range for chunk in chunks for source_range in chunk.source_ranges)
     if selection.exclusions and text:
         chunks = [
@@ -986,7 +1018,7 @@ def _orphan_ascii85_dct_images(
                     length_recovered = consumed != length
                     ascii85_resynced = True
                 else:
-                    prefix = _ascii85_prefix_before_corruption(encoded)
+                    prefix = _validated_ascii85_jpeg_prefix(encoded)
                     if prefix is None:
                         continue
                     payload, consumed = prefix
@@ -998,16 +1030,19 @@ def _orphan_ascii85_dct_images(
         # The declared PDF stream may include harmless bytes after JPEG EOI.
         # Keep only the independently decodable JPEG, while retaining the full
         # declared ASCII85 stream as provenance.
-        payload = (
-            _validated_truncated_dct_prefix(payload)
-            if partial
-            else _validated_dct_payload(payload)
-        )
+        if not partial:
+            payload = _validated_dct_payload(payload)
         if payload is None:
             continue
         images.append(
             (
-                RecoveredArtifact("image", payload, "image/jpeg", source_ranges),
+                RecoveredArtifact(
+                    "image",
+                    payload,
+                    "image/jpeg",
+                    source_ranges,
+                    ("jpeg.partial_ascii85_prefix",) if partial else (),
+                ),
                 partial,
                 length_recovered,
                 ascii85_resynced,
@@ -1155,19 +1190,16 @@ def _extract_images(
                     )
                     ascii85_resynced = True
                 else:
-                    prefix = _ascii85_prefix_before_corruption(payload)
+                    prefix = _validated_ascii85_jpeg_prefix(payload)
                     payload = prefix[0] if prefix is not None else b""
                     if prefix is not None:
                         source_range = (stream.data_offset, stream.data_offset + prefix[1])
                         partial_ascii85_prefix = True
                 payload_is_source = False
         if is_dct:
-            missing_eoi = payload.find(b"\xff\xd8") >= 0 and payload.rfind(b"\xff\xd9") < payload.find(b"\xff\xd8")
-            validated_payload = (
-                _validated_truncated_dct_prefix(payload)
-                if partial_ascii85_prefix
-                else _validated_dct_payload(payload)
-            )
+            soi = payload.find(b"\xff\xd8")
+            missing_eoi = partial_ascii85_prefix or (soi >= 0 and payload.rfind(b"\xff\xd9") < soi)
+            validated_payload = payload if partial_ascii85_prefix else _validated_dct_payload(payload)
             if validated_payload is None:
                 warnings.append(f"invalid_image_stream:{_object_identity(image)}")
                 continue
@@ -1228,6 +1260,7 @@ def _extract_images(
                 payload,
                 media_type,
                 source_ranges_override or (source_range,),
+                ("jpeg.partial_ascii85_prefix",) if partial_ascii85_prefix else (),
             )
         )
         if (image.number, image.generation) not in reachable_keys:

@@ -77,6 +77,37 @@ def test_extract_pdf_text_from_verified_page_content() -> None:
     assert all(source[start:end] == content for start, end in artifacts.text_source_ranges)
 
 
+def test_pdf_text_preserves_line_feed_operators() -> None:
+    content = b"BT /F1 12 Tf 10 20 Tm (first) Tj T* (second) Tj ET"
+    source = _pdf_with_resources(
+        content,
+        b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
+    )
+
+    artifacts = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert "first\nsecond" in artifacts.text
+
+
+def test_pdf_text_preserves_page_boundaries_without_header_exclusions() -> None:
+    import pikepdf
+
+    buffer = BytesIO()
+    with pikepdf.Pdf.new() as pdf:
+        font = pdf.make_indirect(
+            pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica)
+        )
+        for value in (b"first", b"second"):
+            page = pdf.add_blank_page(page_size=(72, 72))
+            page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+            page.Contents = pdf.make_stream(b"BT /F1 12 Tf (" + value + b") Tj ET")
+        pdf.save(buffer)
+
+    artifacts = extract_pdf_artifacts(buffer.getvalue(), parse_pdf(buffer.getvalue()))
+
+    assert artifacts.text == "first\nsecond"
+
+
 def test_extract_pdf_jpeg_xobject_without_publishable_container() -> None:
     jpeg = baseline_jpeg()
     source = _pdf_with_image(jpeg, b"/DCTDecode")
@@ -396,6 +427,38 @@ def test_extracts_substantial_ascii85_dct_prefix_up_to_first_corrupt_group() -> 
     start, end = artifacts.images[0].source_ranges[0]
     assert source[start:end] == bytes(encoded[: end - start])
     assert "jpeg.partial_ascii85_prefix" in artifacts.warnings
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+def test_reserved_jpeg_marker_before_ascii85_failure_keeps_source_pixels(orphan: bool) -> None:
+    from random import Random
+
+    buffer = BytesIO()
+    Image.frombytes("RGB", (96, 96), Random(17).randbytes(96 * 96 * 3)).save(buffer, "JPEG")
+    original = buffer.getvalue()
+    cut = (len(original) // 8) * 4
+    assert original[cut - 1] != 0xFF
+    encoded_prefix = base64.a85encode(original[:cut])
+    # A syntactically valid ASCII85 group puts a reserved marker in the JPEG
+    # scan. The next group is invalid even at the ASCII85 layer.
+    stream = b"<~" + encoded_prefix + base64.a85encode(b"\xff\x5e\x4a\x7e") + b"v!!!!~>"
+    source = _pdf_with_image(stream, b"[/ASCII85Decode /DCTDecode]").replace(
+        b"/Width 16 /Height 16", b"/Width 96 /Height 96"
+    )
+    if orphan:
+        source = source.replace(b"3 0 obj << /Type /XObject", b"broken << /Type /XObject")
+
+    result = extract_pdf_artifacts(source, parse_pdf(source))
+
+    assert len(result.images) == 1
+    image = result.images[0]
+    assert image.data == original[:cut] + b"\xff\xd9"
+    start, end = image.source_ranges[0]
+    assert source[start:end] == b"<~" + encoded_prefix
+    assert "jpeg.partial_ascii85_prefix" in result.warnings
+    with Image.open(BytesIO(original)) as expected, Image.open(BytesIO(image.data)) as recovered:
+        assert recovered.size == expected.size
+        assert recovered.crop((0, 0, 96, 16)).tobytes() == expected.crop((0, 0, 96, 16)).tobytes()
 
 
 @pytest.mark.parametrize("damaged_object_header", [False, True])

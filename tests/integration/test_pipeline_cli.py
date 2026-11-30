@@ -8,6 +8,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import pikepdf
 import pytest
 
 from recover_tool import __version__
@@ -426,6 +427,21 @@ def test_artifact_merge_unions_distinct_text_chunks_in_source_order_without_dupl
     assert merged.text_chunks == (source_chunk, selected_chunk)
     assert merged.text_source_ranges == ((10, 20), (30, 40))
     assert audit_records[0]["source_ranges"] == ((10, 20), (30, 40))
+
+
+def test_artifact_merge_preserves_additional_repeated_selected_text() -> None:
+    source_chunk = RecoveredText("same\n", ((10, 20),))
+    selected_chunks = (
+        RecoveredText("same\n", ((100, 110),)),
+        RecoveredText("same\n", ((200, 210),)),
+    )
+    source = RecoveredArtifacts("same\n", (), text_chunks=(source_chunk,))
+    selected = RecoveredArtifacts("same\nsame\n", (), text_chunks=selected_chunks)
+
+    merged = pipeline._merge_artifacts(source, selected)
+
+    assert merged.text == "same\nsame\n"
+    assert merged.text_source_ranges == ((10, 20), (200, 210))
 
 
 def test_artifact_text_union_truncates_only_final_chunk_at_utf8_boundary_and_publishes(
@@ -1153,3 +1169,96 @@ def test_temporary_cleanup_failure_is_retained_as_an_audit_warning(
     assert "temporary_cleanup_error:PermissionError" in outcome.warnings
     audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
     assert "temporary_cleanup_error:PermissionError" in audit["warnings"]
+
+
+@pytest.mark.integration
+def test_preliminary_hard_pdf_page_and_artifact_baseline(tmp_path: Path) -> None:
+    from recover_tool.evaluation.metrics import normalized_lcs, normalized_text_payload, pixel_match
+
+    expected = {
+        "03": ((1, 0, 1, 1, 1), (595.2756, 841.8898)),
+        "49": ((1, 0, 1, 1, 1), (595.2756, 841.8898)),
+        "64": ((1, 0, 1, 1, 1), (595.2756, 841.8898)),
+        "79": ((1, 0, 1, 1), (612.0, 792.0)),
+    }
+    if any(not Path(f"初赛数据集/damaged/{ident}_20").is_file() for ident in expected):
+        pytest.skip("preliminary competition dataset is unavailable")
+
+    text_coverage = {"03": 1.0, "49": 0.999, "64": 1.0, "79": 1.0}
+    baseline_order = {
+        "03": (1, 2, 4, 3),
+        "49": (2, 3, 1, 4),
+        "64": (2, 1, 3, 4),
+        "79": (1, 2, 3),
+    }
+    page_total = 0
+    image_total = 0
+    for ident, (image_pages, page_size) in expected.items():
+        outcome = recover_one(
+            Path(f"初赛数据集/damaged/{ident}_20"),
+            tmp_path / ident,
+            RecoveryConfig(per_file_seconds=0),
+        )
+        audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
+        assert outcome.output_path is not None
+        assert audit["selected"]["plan"]["name"] == "pdf.source_page_layout"
+        assert audit["selected"]["validation"]["loadable"] is True
+        assumptions = audit["selected"]["plan"]["assumptions"]
+        assert any(item.startswith("partial_page_programs=") for item in assumptions)
+        assert any(item.startswith("images_with_estimated_placement=") for item in assumptions)
+
+        records = [record for record in audit["artifacts"] if record["kind"] == "image"]
+        published = [
+            (outcome.output_path.parent / record["path"]).read_bytes()
+            for record in records
+        ]
+        with pikepdf.open(outcome.output_path) as pdf:
+            assert len(pdf.pages) == len(image_pages)
+            actual_pages = []
+            embedded = []
+            for page in pdf.pages:
+                assert float(page.MediaBox[2]) == pytest.approx(page_size[0])
+                assert float(page.MediaBox[3]) == pytest.approx(page_size[1])
+                images = [
+                    value.read_raw_bytes()
+                    for value in page.Resources.get("/XObject", {}).values()
+                ]
+                actual_pages.append(len(images))
+                embedded.extend(images)
+        assert tuple(actual_pages) == image_pages
+        assert embedded == published
+        assert all(record["source_ranges"] for record in records)
+        for new_index, old_index in enumerate(baseline_order[ident], 1):
+            baseline_image = Path(f"WWD-初赛结果/recover/{ident}-{old_index}.jpg")
+            if not baseline_image.is_file():
+                continue
+            recovered_image = outcome.output_path.parent / records[new_index - 1]["path"]
+            rate = pixel_match(baseline_image, recovered_image)
+            minimum = 0.4009 if (ident, new_index) == ("03", 3) else 1.0
+            assert rate >= minimum
+        page_total += len(actual_pages)
+        image_total += len(records)
+
+        text_record = next(
+            record for record in audit["artifacts"] if record["kind"] == "text"
+        )
+        published_text = (outcome.output_path.parent / text_record["path"]).read_text(
+            encoding="utf-8"
+        )
+        baseline_text = Path(f"WWD-初赛结果/recover/{ident}.txt").read_text(encoding="utf-8")
+        assert normalized_lcs(
+            normalized_text_payload(baseline_text), normalized_text_payload(published_text)
+        ) >= text_coverage[ident]
+
+        if ident == "03":
+            partial = [
+                record for record in records
+                if "jpeg.partial_ascii85_prefix" in record["warnings"]
+            ]
+            assert [record["path"] for record in partial] == ["03_20-3.jpg"]
+            assert partial[0]["source_ranges"] == [[13056415, 14583606]]
+            assert published_text.count("IMG_20240802_115204.jpg") == 1
+        if ident == "49":
+            assert "images_with_estimated_placement=1" in assumptions
+
+    assert (page_total, image_total) == (19, 15)

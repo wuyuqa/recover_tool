@@ -60,6 +60,7 @@ from recover_tool.formats.pdf.detect import detect_pdf
 from recover_tool.formats.pdf.extract import extract_pdf_artifacts
 from recover_tool.formats.pdf.parse import parse_pdf
 from recover_tool.formats.pdf.repair import diagnose_pdf, generate_pdf_plans
+from recover_tool.formats.pdf.page_layout import recover_page_layout
 from recover_tool.generic_priors import (
     generic_prior_catalog,
     generic_prior_ids_for_plan,
@@ -590,15 +591,35 @@ def _bounded_text_chunks(
 def _merge_artifacts(
     source: RecoveredArtifacts,
     selected: RecoveredArtifacts,
+    *,
+    prefer_selected_text: bool = False,
 ) -> RecoveredArtifacts:
-    text_chunks = list(_text_chunks(source))
-    for selected_chunk in _text_chunks(selected):
+    selected_text_chunks = _text_chunks(selected)
+    if prefer_selected_text and selected.text:
+        text_ranges = source.text_source_ranges or selected.text_source_ranges
+        chunk_warnings = _deduplicate([
+            warning for chunk in selected_text_chunks for warning in chunk.warnings
+        ])
+        text_chunks = [RecoveredText(selected.text, text_ranges, chunk_warnings)]
+        selected_text_chunks = ()
+    else:
+        text_chunks = list(_text_chunks(source))
+    matched_identical: set[int] = set()
+    for selected_chunk in selected_text_chunks:
         overlapping = [
             index
             for index, source_chunk in enumerate(text_chunks)
             if _ranges_overlap(source_chunk.source_ranges, selected_chunk.source_ranges)
         ]
-        if any(text_chunks[index].text == selected_chunk.text for index in overlapping):
+        identical = [
+            index
+            for index, source_chunk in enumerate(text_chunks)
+            if source_chunk.text == selected_chunk.text and id(source_chunk) not in matched_identical
+        ]
+        if identical:
+            overlapping_identical = next((index for index in identical if index in overlapping), None)
+            matched = overlapping_identical if overlapping_identical is not None else identical[0]
+            matched_identical.add(id(text_chunks[matched]))
             continue
         for index in reversed(overlapping):
             del text_chunks[index]
@@ -618,10 +639,18 @@ def _merge_artifacts(
     )
     images: list[RecoveredArtifact] = []
     seen: set[tuple[bytes, str | None]] = set()
+    source_images = {(image.data, image.media_type): image for image in source.images}
     for image in (*selected.images, *source.images):
         key = (image.data, image.media_type)
         if key not in seen:
             seen.add(key)
+            source_image = source_images.get(key)
+            if source_image is not None:
+                image = replace(
+                    image,
+                    source_ranges=source_image.source_ranges,
+                    warnings=_deduplicate([*source_image.warnings, *image.warnings]),
+                )
             images.append(image)
     warnings = _deduplicate([*source.warnings, *selected.warnings])
     if text_was_truncated:
@@ -1213,6 +1242,13 @@ def _recover_one_impl(
                 if source_validation.loadable
                 else adapter.build_candidates(artifact.data)
             )
+        if final_type is FileType.PDF and not source_validation.loadable:
+            try:
+                layout = recover_page_layout(artifact.data, structure, source_artifacts)
+                if layout is not None:
+                    built = ((layout, layout.operations[0].data), *built)
+            except Exception as error:
+                warnings.append(f"page_layout_unavailable:{type(error).__name__}")
         materialized: list[CandidateResult] = []
         for index, (plan, candidate_data) in enumerate(
             _limit_candidates(built, config.max_candidates)
@@ -1305,7 +1341,11 @@ def _recover_one_impl(
                 )
                 if len(selected_data_artifacts.text.encode("utf-8")) > len(selected_artifacts.text.encode("utf-8")):
                     selected_artifacts = selected_data_artifacts
-                merged_artifacts = _merge_artifacts(source_artifacts, selected_artifacts)
+                merged_artifacts = _merge_artifacts(
+                    source_artifacts,
+                    selected_artifacts,
+                    prefer_selected_text=best.plan.name == "pdf.source_page_layout",
+                )
                 if merged_artifacts != source_artifacts and staged_artifacts is not None:
                     staged_artifacts = _restage_selected_artifacts(
                         staged_artifacts,
