@@ -116,13 +116,13 @@ def _available_ordinal(output_dir: Path, stem: str, image_count: int, has_text: 
 
 
 def publish_artifacts_new(
-    output_dir: Path, stem: str, artifacts: RecoveredArtifacts
+    output_dir: Path, stem: str, artifacts: RecoveredArtifacts, *, text_bom: bool = False
 ) -> tuple[tuple[Path, ...], tuple[str, ...]]:
     """Publish bounded source-derived artifacts without replacing user files."""
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
     staging_dir = destination_dir / f".{stem}.{uuid4().hex}.artifacts"
-    staged = stage_artifacts_new(staging_dir, destination_dir, stem, artifacts)
+    staged = stage_artifacts_new(staging_dir, destination_dir, stem, artifacts, text_bom=text_bom)
     published = publish_staged_artifacts_new(destination_dir, staged)
     return tuple(entry.path for entry in published.entries), published.warnings
 
@@ -132,13 +132,15 @@ def stage_artifacts_new(
     output_dir: Path,
     stem: str,
     artifacts: RecoveredArtifacts,
+    *,
+    text_bom: bool = False,
 ) -> StagedArtifacts:
     """Filter and stage source-derived artifacts in a worker-owned directory."""
     stage_root = Path(staging_dir)
     destination_dir = Path(output_dir)
     stage_root.mkdir(parents=True, exist_ok=False)
     warnings = list(artifacts.warnings)
-    text_data = artifacts.text.encode("utf-8", errors="replace") if artifacts.text else b""
+    text_data = artifacts.text.encode("utf-8-sig" if text_bom else "utf-8", errors="replace") if artifacts.text else b""
     if len(text_data) > _MAX_TEXT_BYTES:
         warnings.append("text artifact exceeds 4 MiB and was omitted")
         text_data = b""

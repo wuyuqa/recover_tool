@@ -5,6 +5,7 @@ import base64
 from hashlib import sha256
 from pathlib import Path
 
+import pikepdf
 import pytest
 
 from recover_tool.cli import main
@@ -236,6 +237,34 @@ def test_duplicate_audit_records_are_not_used_for_source_artifact_matching(tmp_p
 
     assert entry["published_artifacts"] == []
     assert entry["outcome"] == "below_ceiling"
+
+
+def test_pdf_bom_text_artifact_matches_source_at_content_ceiling(tmp_path: Path) -> None:
+    from io import BytesIO
+
+    buffer = BytesIO()
+    with pikepdf.Pdf.new() as pdf:
+        font = pdf.make_indirect(
+            pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica)
+        )
+        page = pdf.add_blank_page(page_size=(72, 72))
+        page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+        page.Contents = pdf.make_stream(b"BT /F1 12 Tf (hello) Tj ET")
+        pdf.save(buffer)
+    source = _write(tmp_path / "input" / "03", buffer.getvalue())
+    _write(tmp_path / "recover" / "03.txt", b"\xef\xbb\xbfhello")
+    _write_audit(
+        tmp_path / "audit" / "03.audit.json",
+        "03",
+        buffer.getvalue(),
+        artifacts=[{"kind": "text", "path": "03.txt", "source_ranges": [[1, 2]]}],
+    )
+
+    entry = analyze_content_ceiling(
+        tmp_path / "input", tmp_path / "audit", tmp_path / "recover"
+    )["entries"][0]
+
+    assert entry["outcome"] == "at_ceiling"
 
 
 def test_multi_part_source_text_matches_single_published_text_artifact(tmp_path: Path) -> None:

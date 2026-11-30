@@ -922,6 +922,8 @@ def _extract_text(
     # Submission text follows the page-body selector so repeated headers,
     # footers and standalone page numbers do not pollute the competition TXT.
     text = selection.submission_text
+    if text and full_text.endswith(("\r", "\n")):
+        text += "\n"
     ranges = tuple(source_range for chunk in chunks for source_range in chunk.source_ranges)
     if selection.exclusions and text:
         chunks = [

@@ -663,9 +663,11 @@ def _restage_selected_artifacts(
     output_dir: Path,
     stem: str,
     artifacts: RecoveredArtifacts,
+    *,
+    text_bom: bool = False,
 ) -> StagedArtifacts:
     selected_dir = staged.staging_dir / ".selected"
-    selected = stage_artifacts_new(selected_dir, output_dir, stem, artifacts)
+    selected = stage_artifacts_new(selected_dir, output_dir, stem, artifacts, text_bom=text_bom)
     return StagedArtifacts(staged.staging_dir, selected.entries, selected.warnings)
 
 
@@ -1137,6 +1139,7 @@ def _recover_one_impl(
             ),
         )
         final_type = detection.selected if detection.selected in _TYPE_ORDER else FileType.UNKNOWN
+        text_bom = final_type is FileType.PDF
         if final_type is FileType.UNKNOWN:
             cleanup_attempted = True
             try:
@@ -1181,6 +1184,7 @@ def _recover_one_impl(
                 destinations.jpeg_path.parent,
                 destinations.jpeg_path.stem,
                 source_artifacts,
+                text_bom=text_bom,
             )
             warnings.extend(staged_artifacts.warnings)
         except Exception as error:
@@ -1352,6 +1356,7 @@ def _recover_one_impl(
                         destinations.jpeg_path.parent,
                         destinations.jpeg_path.stem,
                         merged_artifacts,
+                        text_bom=text_bom,
                     )
                     warnings.extend(staged_artifacts.warnings)
             except Exception as error:

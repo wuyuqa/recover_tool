@@ -62,14 +62,16 @@ def _artifact_record(
     }
 
 
-def _artifact_records(artifacts: RecoveredArtifacts) -> list[dict[str, object]]:
+def _artifact_records(
+    artifacts: RecoveredArtifacts, *, text_bom: bool = False
+) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     if artifacts.text and artifacts.text_source_ranges:
         records.append(
             _artifact_record(
                 name="source.txt",
                 kind="text",
-                data=artifacts.text.encode("utf-8"),
+                data=artifacts.text.encode("utf-8-sig" if text_bom else "utf-8"),
                 source_ranges=artifacts.text_source_ranges,
             )
         )
@@ -109,7 +111,7 @@ def _source_artifact_records(data: bytes, file_type: FileType) -> list[dict[str,
     except (OSError, ValueError):
         return []
 
-    return _artifact_records(artifacts)
+    return _artifact_records(artifacts, text_bom=file_type is FileType.PDF)
 
 
 def _matches_audited_plan(plan: object, audited_plan: object) -> bool:

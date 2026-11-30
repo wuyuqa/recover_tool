@@ -319,6 +319,26 @@ def test_pipeline_integrates_pdf_and_eml_repair_modules(
     assert outcome.selected_sha256 is not None
 
 
+def test_pipeline_publishes_pdf_text_with_utf8_bom(tmp_path: Path) -> None:
+    buffer = __import__("io").BytesIO()
+    with pikepdf.Pdf.new() as pdf:
+        font = pdf.make_indirect(
+            pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica)
+        )
+        page = pdf.add_blank_page(page_size=(72, 72))
+        page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+        page.Contents = pdf.make_stream(b"BT /F1 12 Tf (hello) Tj T* ET")
+        pdf.save(buffer)
+    source = tmp_path / "document"
+    source.write_bytes(buffer.getvalue())
+
+    outcome = recover_one(source, tmp_path / "output", RecoveryConfig(per_file_seconds=20))
+
+    assert outcome.output_path is not None
+    text_path = next(path for path in outcome.artifact_paths if path.suffix == ".txt")
+    assert text_path.read_bytes() == b"\xef\xbb\xbfhello\n"
+
+
 def test_pipeline_publishes_eml_text_and_jpeg_artifacts(tmp_path: Path) -> None:
     source = tmp_path / "mail"
     source.write_bytes(_multipart_eml_with_jpeg())
