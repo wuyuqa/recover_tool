@@ -1217,7 +1217,7 @@ def test_preliminary_hard_pdf_page_and_artifact_baseline(tmp_path: Path) -> None
         outcome = recover_one(
             Path(f"初赛数据集/damaged/{ident}_20"),
             tmp_path / ident,
-            RecoveryConfig(per_file_seconds=0),
+            RecoveryConfig(per_file_seconds=300),
         )
         audit = json.loads(outcome.audit_path.read_text(encoding="utf-8"))
         assert outcome.output_path is not None
@@ -1271,12 +1271,13 @@ def test_preliminary_hard_pdf_page_and_artifact_baseline(tmp_path: Path) -> None
         ) >= text_coverage[ident]
 
         if ident == "03":
-            partial = [
+            inserted = [
                 record for record in records
-                if "jpeg.partial_ascii85_prefix" in record["warnings"]
+                if "pdf.ascii85_single_symbol_insert:14583508:0x55" in record["warnings"]
             ]
-            assert [record["path"] for record in partial] == ["03_20-3.jpg"]
-            assert partial[0]["source_ranges"] == [[13056415, 14583606]]
+            assert [record["path"] for record in inserted] == ["03_20-3.jpg"]
+            assert inserted[0]["source_ranges"] == [[13056415, 14583508], [14583508, 18160312]]
+            assert "jpeg.partial_ascii85_prefix" not in inserted[0]["warnings"]
             assert published_text.count("IMG_20240802_115204.jpg") == 1
         if ident == "49":
             assert "images_with_estimated_placement=1" in assumptions

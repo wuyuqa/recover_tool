@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
 from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
@@ -11,7 +12,7 @@ import re
 
 from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTFont
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 from recover_tool.core.model import RecoveredArtifact, RecoveredArtifacts, RecoveredText
 from recover_tool.formats.jpeg.parse import parse_jpeg
@@ -36,6 +37,7 @@ _MAX_CONTENT_NESTING = 64
 _MAX_WARNING_XOBJECTS = 4096
 _SUPPORTED_CONTENT_FILTERS = frozenset({b"ASCII85Decode", b"FlateDecode"})
 _RESERVED_JPEG_MARKER = re.compile(rb"\xff+[\x02-\xbf]")
+_ASCII85_INSERT_LOOKBACK = 100
 _WINDOWS_FONT_ALIASES = {
     "simhei": "simhei.ttf",
     "fangsong": "simfang.ttf",
@@ -120,8 +122,128 @@ def _ascii85_prefix_before_corruption(
     return None
 
 
-def _validated_ascii85_jpeg_prefix(encoded: bytes) -> tuple[bytes, int] | None:
-    """Return a loadable partial JPEG and the encoded extent supporting it."""
+def _ascii85_groups(encoded: bytes) -> Iterator[tuple[int, int, bytes | None]]:
+    cursor = 2 if encoded.startswith(b"<~") else 0
+    output_offset = 0
+    group: list[int] = []
+    group_start = 0
+    while cursor < len(encoded):
+        byte = encoded[cursor]
+        if byte in b"\x00\x09\x0a\x0b\x0c\x0d\x20":
+            cursor += 1
+            continue
+        if byte == ord("~") and encoded[cursor + 1 : cursor + 2] == b">":
+            return
+        if byte == ord("z"):
+            if group:
+                return
+            yield cursor, output_offset, None
+            output_offset += 4
+            cursor += 1
+            continue
+        if not 33 <= byte <= 117:
+            return
+        if not group:
+            group_start = cursor
+        group.append(byte)
+        cursor += 1
+        if len(group) != 5:
+            continue
+        value = 0
+        for digit in group:
+            value = value * 85 + digit - 33
+        if value > 0xFFFFFFFF:
+            return
+        yield group_start, output_offset, bytes(group)
+        output_offset += 4
+        group.clear()
+
+
+def _ascii85_group_start_for_offset(encoded: bytes, offset: int) -> int | None:
+    for group_start, output_offset, _ in _ascii85_groups(encoded):
+        if output_offset + 4 > offset:
+            return group_start
+    return None
+
+
+def _ascii85_group_for_position(encoded: bytes, position: int) -> tuple[int, int] | None:
+    for group_start, output_offset, group in _ascii85_groups(encoded):
+        if group is not None and group_start <= position < group_start + 5:
+            return group_start, output_offset
+    return None
+
+
+def _jpeg_row_discontinuity(payload: bytes) -> tuple[float, float]:
+    with Image.open(BytesIO(payload)) as image:
+        image.draft("RGB", (1024, 768))
+        image.load()
+        width, height = image.size
+        first_row = height // 3
+        last_row = max(first_row + 1, height * 11 // 24)
+        previous = image.crop((0, first_row, width, first_row + 1))
+        maximum = 0.0
+        total = 0.0
+        for row in range(first_row + 1, last_row + 1):
+            current = image.crop((0, row, width, row + 1))
+            difference = sum(ImageStat.Stat(ImageChops.difference(previous, current)).mean) / 3
+            maximum = max(maximum, difference)
+            total += difference
+            previous = current
+    return maximum, total
+
+
+def _ascii85_single_symbol_insert(
+    encoded: bytes, group_start: int
+) -> tuple[bytes, int, int] | None:
+    candidates = []
+    anchor = max(0, group_start - _ASCII85_INSERT_LOOKBACK)
+    for position in range(anchor - 5, min(len(encoded), anchor + 10)):
+        group_location = _ascii85_group_for_position(encoded, position)
+        if group_location is None:
+            continue
+        original_group_start, decoded_offset = group_location
+        inserted = encoded[:position] + b"!" + encoded[position:]
+        try:
+            decoded = _decode_complete_ascii85(inserted)
+        except (ValueError, base64.binascii.Error):
+            continue
+        start = decoded.find(b"\xff\xd8")
+        end = decoded.rfind(b"\xff\xd9")
+        relative_offset = decoded_offset - start
+        if start < 0 or end <= start or relative_offset < 0 or relative_offset + 4 > end + 2 - start:
+            continue
+        base_jpeg = decoded[start : end + 2]
+        for value in range(33, 118):
+            group = encoded[original_group_start:position] + bytes((value,)) + encoded[position : original_group_start + 4]
+            if len(group) != 5:
+                continue
+            group_value = 0
+            for digit in group:
+                group_value = group_value * 85 + digit - 33
+            if group_value > 0xFFFFFFFF:
+                continue
+            jpeg = bytearray(base_jpeg)
+            jpeg[relative_offset : relative_offset + 4] = group_value.to_bytes(4, "big")
+            try:
+                maximum, total = _jpeg_row_discontinuity(jpeg)
+            except (OSError, SyntaxError, ValueError):
+                continue
+            candidate = (maximum, total, position, value, bytes(jpeg))
+            if len(candidates) < 4 or candidate[:4] < candidates[-1][:4]:
+                candidates.append(candidate)
+                candidates.sort(key=lambda item: item[:4])
+                del candidates[4:]
+    if not candidates or (len(candidates) > 1 and candidates[0][:2] == candidates[1][:2]):
+        return None
+    for _, _, position, value, jpeg in candidates:
+        validated = _validated_dct_payload(jpeg)
+        if validated is not None:
+            return validated, position, value
+    return None
+
+
+def _validated_ascii85_jpeg_prefix(encoded: bytes) -> tuple[bytes, int, tuple[int, int] | None] | None:
+    """Return a source-derived JPEG and any inserted ASCII85 position and value."""
     prefix = _ascii85_prefix_before_corruption(encoded)
     if prefix is None:
         return None
@@ -132,11 +254,8 @@ def _validated_ascii85_jpeg_prefix(encoded: bytes) -> tuple[bytes, int] | None:
     jpeg = data[start:]
     candidate = jpeg + b"\xff\xd9"
     if _jpeg_decodes(candidate):
-        return candidate, consumed
+        return candidate, consumed, None
 
-    # Misaligned ASCII85 digits can produce illegal JPEG entropy *before*
-    # the first ASCII85 overflow. Close a baseline scan at the first
-    # reserved marker proven by the JPEG parser, then verify the result.
     structure = parse_jpeg(jpeg)
     if len(structure.frames) != 1 or structure.frames[0].marker != 0xC0 or len(structure.scans) != 1:
         return None
@@ -144,11 +263,21 @@ def _validated_ascii85_jpeg_prefix(encoded: bytes) -> tuple[bytes, int] | None:
     end = scan.entropy_end
     if not scan.valid or end <= scan.entropy_start or not _RESERVED_JPEG_MARKER.match(jpeg, end):
         return None
-    candidate = jpeg[:end] + b"\xff\xd9"
-    if not _jpeg_decodes(candidate):
+
+    partial = jpeg[:end] + b"\xff\xd9"
+    if not _jpeg_decodes(partial):
         return None
+    group_start = _ascii85_group_start_for_offset(encoded, start + end)
+    if group_start is not None:
+        inserted = _ascii85_single_symbol_insert(encoded, group_start)
+        if inserted is not None:
+            payload, position, value = inserted
+            if len(payload) > len(partial) and _jpeg_row_discontinuity(payload) < _jpeg_row_discontinuity(partial):
+                consumed = encoded.find(b"~>")
+                return payload, consumed + 2 if consumed >= 0 else len(encoded), (position, value)
+
     bounded = _ascii85_prefix_before_corruption(encoded, byte_limit=start + end)
-    return (candidate, bounded[1]) if bounded is not None else None
+    return (partial, bounded[1], None) if bounded is not None else None
 
 
 def _decode_complete_ascii85(encoded: bytes) -> bytes:
@@ -978,6 +1107,8 @@ def _orphan_ascii85_dct_images(
         partial = False
         length_recovered = False
         ascii85_resynced = False
+        ascii85_inserted_at = None
+        ascii85_inserted_value = None
         try:
             payload = base64.a85decode(encoded, adobe=True)
         except (ValueError, base64.binascii.Error):
@@ -1023,10 +1154,17 @@ def _orphan_ascii85_dct_images(
                     prefix = _validated_ascii85_jpeg_prefix(encoded)
                     if prefix is None:
                         continue
-                    payload, consumed = prefix
+                    payload, consumed, insertion = prefix
+                    ascii85_inserted_at = insertion[0] if insertion is not None else None
+                    ascii85_inserted_value = insertion[1] if insertion is not None else None
                     end = start + consumed
-                    source_ranges = ((start, end),)
-                    partial = True
+                    source_ranges = (
+                        ((start, start + ascii85_inserted_at), (start + ascii85_inserted_at, end))
+                        if ascii85_inserted_at is not None
+                        else ((start, end),)
+                    )
+                    partial = insertion is None
+                    length_recovered = insertion is not None and consumed != length
             else:
                 source_ranges = ((start, end),)
         # The declared PDF stream may include harmless bytes after JPEG EOI.
@@ -1036,6 +1174,11 @@ def _orphan_ascii85_dct_images(
             payload = _validated_dct_payload(payload)
         if payload is None:
             continue
+        artifact_warnings = []
+        if partial:
+            artifact_warnings.append("jpeg.partial_ascii85_prefix")
+        if ascii85_inserted_at is not None:
+            artifact_warnings.append(f"pdf.ascii85_single_symbol_insert:{start + ascii85_inserted_at}:0x{ascii85_inserted_value:02x}")
         images.append(
             (
                 RecoveredArtifact(
@@ -1043,7 +1186,7 @@ def _orphan_ascii85_dct_images(
                     payload,
                     "image/jpeg",
                     source_ranges,
-                    ("jpeg.partial_ascii85_prefix",) if partial else (),
+                    tuple(artifact_warnings),
                 ),
                 partial,
                 length_recovered,
@@ -1174,6 +1317,8 @@ def _extract_images(
         payload_is_source = True
         partial_ascii85_prefix = False
         ascii85_resynced = False
+        ascii85_inserted_at = None
+        ascii85_inserted_value = None
         is_dct = bool(stream.filters and stream.filters[-1:] == (b"DCTDecode",))
         if is_dct and stream.decoded is not None:
             payload = stream.decoded
@@ -1196,7 +1341,14 @@ def _extract_images(
                     payload = prefix[0] if prefix is not None else b""
                     if prefix is not None:
                         source_range = (stream.data_offset, stream.data_offset + prefix[1])
-                        partial_ascii85_prefix = True
+                        insertion = prefix[2]
+                        partial_ascii85_prefix = insertion is None
+                        if insertion is not None:
+                            ascii85_inserted_at, ascii85_inserted_value = insertion
+                            source_ranges_override = (
+                                (stream.data_offset, stream.data_offset + ascii85_inserted_at),
+                                (stream.data_offset + ascii85_inserted_at, stream.data_offset + prefix[1]),
+                            )
                 payload_is_source = False
         if is_dct:
             soi = payload.find(b"\xff\xd8")
@@ -1211,6 +1363,8 @@ def _extract_images(
                 warnings.append("jpeg.partial_ascii85_prefix")
             if ascii85_resynced:
                 warnings.append("pdf.ascii85_single_symbol_resync")
+            if ascii85_inserted_at is not None:
+                warnings.append(f"pdf.ascii85_single_symbol_insert:{stream.data_offset + ascii85_inserted_at}:0x{ascii85_inserted_value:02x}")
             if payload_is_source and validated_payload != stream_payload:
                 start = stream_payload.find(validated_payload)
                 source_range = (
@@ -1256,13 +1410,18 @@ def _extract_images(
             continue
         digests.add(digest)
         total += len(payload)
+        artifact_warnings = []
+        if partial_ascii85_prefix:
+            artifact_warnings.append("jpeg.partial_ascii85_prefix")
+        if ascii85_inserted_at is not None:
+            artifact_warnings.append(f"pdf.ascii85_single_symbol_insert:{stream.data_offset + ascii85_inserted_at}:0x{ascii85_inserted_value:02x}")
         images.append(
             RecoveredArtifact(
                 "image",
                 payload,
                 media_type,
                 source_ranges_override or (source_range,),
-                ("jpeg.partial_ascii85_prefix",) if partial_ascii85_prefix else (),
+                tuple(artifact_warnings),
             )
         )
         if (image.number, image.generation) not in reachable_keys:
@@ -1296,6 +1455,10 @@ def _extract_images(
             warnings.append("pdf.stream_length_recovered")
         if ascii85_resynced:
             warnings.append("pdf.ascii85_single_symbol_resync")
+        warnings.extend(
+            warning for warning in artifact.warnings
+            if warning.startswith("pdf.ascii85_single_symbol_insert:")
+        )
     return tuple(images)
 
 

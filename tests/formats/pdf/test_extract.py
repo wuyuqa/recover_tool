@@ -78,7 +78,7 @@ def test_extract_pdf_text_from_verified_page_content() -> None:
 
 
 def test_pdf_text_preserves_line_feed_operators() -> None:
-    content = b"BT /F1 12 Tf 10 20 Tm (first) Tj T* (second) Tj ET"
+    content = b"BT /F1 12 Tf 10 20 Tm (first) Tj T* (second) Tj T* ET"
     source = _pdf_with_resources(
         content,
         b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>",
@@ -86,7 +86,7 @@ def test_pdf_text_preserves_line_feed_operators() -> None:
 
     artifacts = extract_pdf_artifacts(source, parse_pdf(source))
 
-    assert "first\nsecond" in artifacts.text
+    assert artifacts.text == "first\nsecond\n"
 
 
 def test_pdf_text_preserves_page_boundaries_without_header_exclusions() -> None:
@@ -459,6 +459,35 @@ def test_reserved_jpeg_marker_before_ascii85_failure_keeps_source_pixels(orphan:
     with Image.open(BytesIO(original)) as expected, Image.open(BytesIO(image.data)) as recovered:
         assert recovered.size == expected.size
         assert recovered.crop((0, 0, 96, 16)).tobytes() == expected.crop((0, 0, 96, 16)).tobytes()
+
+
+@pytest.mark.integration
+def test_preliminary_03_recovers_dct_without_gray_tail_or_color_band() -> None:
+    import re
+
+    from recover_tool.formats.pdf.extract import (
+        _ORPHAN_ASCII85_DCT_STREAM,
+        _jpeg_row_discontinuity,
+        _validated_ascii85_jpeg_prefix,
+    )
+
+    sample = Path("初赛数据集/damaged/03_20")
+    if not sample.is_file():
+        pytest.skip("preliminary competition dataset is unavailable")
+    source = sample.read_bytes()
+    match = next(
+        match for match in _ORPHAN_ASCII85_DCT_STREAM.finditer(source)
+        if match.end() == 13056415
+    )
+    length = int(re.search(rb"/Length\s+(\d+)\b", match.group("dictionary")).group(1))
+    result = _validated_ascii85_jpeg_prefix(source[match.end():match.end() + length])
+    assert result is not None
+
+    with Image.open(BytesIO(result[0])) as image:
+        image.load()
+        tail = image.convert("RGB").crop((0, image.height // 2, image.width, image.height))
+        assert tail.getextrema() != ((128, 128), (128, 128), (128, 128))
+        assert _jpeg_row_discontinuity(result[0])[0] < 30.0
 
 
 @pytest.mark.parametrize("damaged_object_header", [False, True])
